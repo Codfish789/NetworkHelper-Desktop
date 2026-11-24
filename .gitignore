@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+dist/
+
+# Rust build artifacts
+target/
+Cargo.lock
+src-tauri/gen/
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
