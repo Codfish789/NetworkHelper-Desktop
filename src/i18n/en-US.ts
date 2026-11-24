@@ -247,6 +247,19 @@ export const enUS = {
   "toast.groupUpdated": "Group '{group}' updated",
   "toast.benchStarted": "DNS resolver benchmark started",
   "toast.langUpdated": "Language switched to {name}",
+  "toast.backupRestored": "Restored hosts backup {id}",
+  "toast.bundleCopied": "Redacted diagnostic support bundle copied to clipboard",
+  "toast.subPreviewed": "Preview {id}: +{added} / ~{updated} / -{removed} rules",
+  "subs.shaPlaceholder": "Optional SHA-256 checksum pin (64 hex)",
+  "subs.previewBtn": "Preview",
+  "subs.editBtn": "Edit",
+  "service.pinnedSha": "Pinned Core SHA-256",
+  "service.ipcTransport": "OS Local IPC",
+  "overview.backupsTitle": "Hosts Backup History",
+  "overview.restoreBackupBtn": "Restore",
+  "overview.noBackups": "No retained hosts backups yet.",
+  "doctor.exportBundleBtn": "Copy Support Bundle",
+  "logs.auditTitle": "Privileged Audit Trail ({count})",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

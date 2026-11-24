@@ -1,14 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AuditEntry,
   CoreSnapshot,
   DoctorReport,
   EndpointConfig,
+  HostsBackupInfo,
   JobSnapshot,
   LogEntry,
   Rule,
   ServiceBridgeStatus,
   Subscription,
+  SubscriptionPreviewResult,
   SubscriptionSyncResult,
 } from "../types/api";
 
@@ -32,6 +35,10 @@ export const desktopApi = {
   snapshot: () => call<CoreSnapshot>("core_snapshot"),
   doctor: () => call<DoctorReport>("core_doctor"),
   logs: (level?: string, limit = 200) => call<LogEntry[]>("core_logs", { level, limit }),
+  auditLogs: (limit = 100) => call<AuditEntry[]>("core_audit_logs", { limit }),
+  supportBundle: () => call<Record<string, unknown>>("core_support_bundle"),
+  hostsBackups: () => call<HostsBackupInfo[]>("core_hosts_backups"),
+  restoreBackup: (backupId: string) => call<Record<string, unknown>>("core_restore_backup", { backupId }),
 
   startProbe: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
     call<JobSnapshot>("core_start_probe", { ruleIds, fresh, withSpeed }),
@@ -61,6 +68,7 @@ export const desktopApi = {
   upsertSubscription: (subscription: Subscription) => call("core_upsert_subscription", { subscription }),
   patchSubscription: (id: string, patch: Record<string, unknown>) => call("core_patch_subscription", { id, patch }),
   deleteSubscription: (id: string, removeRules = true) => call("core_delete_subscription", { id, removeRules }),
+  previewSubscription: (id: string) => call<SubscriptionPreviewResult>("core_preview_subscription", { id }),
   syncSubscription: (id: string, force = false, apply = false) =>
     call<SubscriptionSyncResult>("core_sync_subscription", { id, force, apply }),
   syncAllSubscriptions: (force = false, apply = false) =>
@@ -71,7 +79,7 @@ export const desktopApi = {
   serviceStatus: () => call<ServiceBridgeStatus>("service_status"),
   serviceInstall: () => call<string>("service_install"),
   serviceUninstall: () => call<string>("service_uninstall"),
-  serviceStartCore: (coreBinary?: string) => call("service_start_core", { coreBinary }),
+  serviceStartCore: () => call("service_start_core"),
   serviceStopCore: () => call("service_stop_core"),
   serviceRestartCore: () => call("service_restart_core"),
   sidecarStartCore: (coreBinary?: string) => call<string>("sidecar_start_core", { coreBinary }),

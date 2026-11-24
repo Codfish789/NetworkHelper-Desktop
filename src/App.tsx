@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ListChecks,
@@ -19,9 +19,12 @@ import { desktopApi } from "./lib/bridge";
 import { SUPPORTED_LOCALES, useI18n, type Locale, type MessageKey } from "./i18n";
 import type {
   ApplyPlan,
+  AuditEntry,
   CoreSnapshot,
   DoctorReport,
   EndpointConfig,
+  HostsBackupInfo,
+  JobSnapshot,
   LogEntry,
   ResolverNodeResult,
   ServiceBridgeStatus,
@@ -77,9 +80,12 @@ export default function App() {
   const [endpoint, setEndpoint] = useState<EndpointConfig | null>(null);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditEntry[]>([]);
+  const [backups, setBackups] = useState<HostsBackupInfo[]>([]);
   const [resolvers, setResolvers] = useState<ResolverNodeResult[]>([]);
   const [previewPlan, setPreviewPlan] = useState<ApplyPlan | null>(null);
   const [toasts, setToasts] = useState<{ id: number; msg: string; err?: boolean }[]>([]);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const notify = useCallback((msg: string, err = false) => {
     const id = Date.now() + Math.random();
@@ -99,13 +105,25 @@ export default function App() {
       // Browser-only dev mode fallback
     }
     try {
-      const snap = await desktopApi.snapshot();
+      const [snap, bks] = await Promise.all([
+        desktopApi.snapshot(),
+        desktopApi.hostsBackups().catch(() => [] as HostsBackupInfo[]),
+      ]);
       setSnapshot(snap);
+      setBackups(bks);
       setConnected(true);
     } catch {
       setConnected(false);
     }
   }, []);
+
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimerRef.current) return;
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      refreshAll();
+    }, 250);
+  }, [refreshAll]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -133,14 +151,23 @@ export default function App() {
         setLogs((prev) => [...prev.slice(-400), payload as unknown as LogEntry]);
         return;
       }
-      refreshAll();
+      // Patch activeJob progress inline without hammering snapshot HTTP endpoints.
+      if (type === "job.progress" && payload) {
+        setSnapshot((prev) => (prev ? { ...prev, activeJob: payload as unknown as JobSnapshot } : prev));
+        return;
+      }
+      scheduleRefresh();
     }).then((fn) => { unlistenEv = fn; });
     desktopApi.onCoreConnection((c) => setConnected(c)).then((fn) => { unlistenConn = fn; });
     return () => {
+      if (refreshTimerRef.current) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       unlistenEv();
       unlistenConn();
     };
-  }, [refreshAll]);
+  }, [refreshAll, scheduleRefresh]);
 
   const handleLocaleSwitch = async (nextLocale: Locale) => {
     setPreference(nextLocale);
@@ -198,7 +225,11 @@ export default function App() {
                   try { setDoctor(await desktopApi.doctor()); } catch {}
                 }
                 if (key === "logs") {
-                  try { setLogs(await desktopApi.logs()); } catch {}
+                  try {
+                    const [ls, au] = await Promise.all([desktopApi.logs(), desktopApi.auditLogs()]);
+                    setLogs(ls);
+                    setAuditLogs(au);
+                  } catch {}
                 }
               }}
               className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
@@ -322,7 +353,7 @@ export default function App() {
               </button>
             </div>
           ) : nav === "overview" ? (
-            <OverviewPage snapshot={snapshot} onRefresh={refreshAll} onNotify={notify} />
+            <OverviewPage snapshot={snapshot} backups={backups} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "rules" ? (
             <RulesPage rules={snapshot.rules} groups={snapshot.groups} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "subscriptions" ? (
@@ -336,9 +367,9 @@ export default function App() {
           ) : nav === "scheduler" ? (
             <SchedulerPage snapshot={snapshot} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "doctor" ? (
-            <DoctorPage report={doctor} onRun={async () => setDoctor(await desktopApi.doctor())} />
+            <DoctorPage report={doctor} onRun={async () => setDoctor(await desktopApi.doctor())} onNotify={notify} />
           ) : nav === "logs" ? (
-            <LogsPage logs={logs} />
+            <LogsPage logs={logs} auditLogs={auditLogs} />
           ) : (
             <SettingsPage snapshot={snapshot} onRefresh={refreshAll} onNotify={notify} />
           )}

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ShieldCheck, Play, Square, RotateCw, Download, Trash2, Cpu } from "lucide-react";
 import type { EndpointConfig, ServiceBridgeStatus } from "../types/api";
 import { desktopApi } from "../lib/bridge";
@@ -14,9 +14,25 @@ interface Props {
 export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefresh, onNotify }) => {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  const [customCoreBin, setCustomCoreBin] = useState(serviceStatus?.coreBinaryPath ?? "");
+  const [sidecarCoreBin, setSidecarCoreBin] = useState(serviceStatus?.coreBinaryPath ?? "");
   const [manualUrl, setManualUrl] = useState(endpoint?.httpUrl ?? "http://127.0.0.1:35566");
   const [manualSecret, setManualSecret] = useState(endpoint?.secret ?? "");
+
+  // Keep form fields synchronized when async discovery resolves after initial mount.
+  useEffect(() => {
+    if (serviceStatus?.coreBinaryPath && !sidecarCoreBin) {
+      setSidecarCoreBin(serviceStatus.coreBinaryPath);
+    }
+  }, [serviceStatus?.coreBinaryPath]);
+
+  useEffect(() => {
+    if (endpoint?.httpUrl) {
+      setManualUrl(endpoint.httpUrl);
+    }
+    if (endpoint?.secret !== undefined) {
+      setManualSecret(endpoint.secret ?? "");
+    }
+  }, [endpoint?.httpUrl, endpoint?.secret]);
 
   async function runAction(label: string, fn: () => Promise<unknown>) {
     setBusy(true);
@@ -55,7 +71,7 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
           </span>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-3">
+        <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-4">
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
             <div className="text-[var(--muted)]">{t("service.platform")}</div>
             <div className="mt-1 font-semibold">
@@ -71,21 +87,17 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
             </div>
           </div>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
-            <div className="text-[var(--muted)]">{t("service.serviceBinary")}</div>
+            <div className="text-[var(--muted)]">{t("service.ipcTransport")}</div>
             <div className="mt-1 truncate font-mono text-[11px]">
-              {serviceStatus?.serviceBinaryPath ?? t("service.notDetected")}
+              {serviceStatus?.serviceInfo?.ipcEndpoint ?? "--"}
             </div>
           </div>
-        </div>
-
-        <div className="mt-4">
-          <label className="block text-xs text-[var(--muted)] mb-1">{t("service.coreBinLabel")}</label>
-          <input
-            value={customCoreBin}
-            onChange={(e) => setCustomCoreBin(e.target.value)}
-            placeholder={serviceStatus?.coreBinaryPath ?? "/usr/local/bin/networkhelper-core"}
-            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
-          />
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
+            <div className="text-[var(--muted)]">{t("service.pinnedSha")}</div>
+            <div className="mt-1 truncate font-mono text-[11px]" title={serviceStatus?.serviceInfo?.coreSha256 ?? ""}>
+              {serviceStatus?.serviceInfo?.coreSha256 ? serviceStatus.serviceInfo.coreSha256.slice(0, 16) + "..." : "--"}
+            </div>
+          </div>
         </div>
 
         <div className="mt-4 flex flex-wrap gap-2">
@@ -105,11 +117,7 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
           </button>
           <button
             disabled={busy || !serviceStatus?.serviceReachable}
-            onClick={() =>
-              runAction(t("service.startCoreBtn"), () =>
-                desktopApi.serviceStartCore(customCoreBin || undefined)
-              )
-            }
+            onClick={() => runAction(t("service.startCoreBtn"), () => desktopApi.serviceStartCore())}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
           >
             <Play className="h-3.5 w-3.5" /> {t("service.startCoreBtn")}
@@ -132,18 +140,24 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
       </div>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <div className="flex items-center gap-2 mb-2">
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-3">
+          <div className="flex items-center gap-2">
             <Cpu className="h-4 w-4 text-emerald-400" />
             <h3 className="text-sm font-semibold">{t("service.sidecarTitle")}</h3>
           </div>
-          <p className="text-xs text-[var(--muted)] mb-4">{t("service.sidecarDesc")}</p>
+          <p className="text-xs text-[var(--muted)]">{t("service.sidecarDesc")}</p>
+          <input
+            value={sidecarCoreBin}
+            onChange={(e) => setSidecarCoreBin(e.target.value)}
+            placeholder={serviceStatus?.coreBinaryPath ?? "/usr/local/bin/networkhelper-core"}
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
+          />
           <div className="flex gap-2">
             <button
               disabled={busy}
               onClick={() =>
                 runAction(t("service.startSidecarBtn"), () =>
-                  desktopApi.sidecarStartCore(customCoreBin || undefined)
+                  desktopApi.sidecarStartCore(sidecarCoreBin || undefined)
                 )
               }
               className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"

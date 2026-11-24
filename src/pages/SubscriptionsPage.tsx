@@ -14,8 +14,19 @@ export const SubscriptionsPage: React.FC<{
   const [url, setUrl] = useState("");
   const [intervalSec, setIntervalSec] = useState(3600);
   const [groupPrefix, setGroupPrefix] = useState("");
+  const [expectedSha256, setExpectedSha256] = useState("");
   const [autoApply, setAutoApply] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+
+  function loadForEdit(sub: Subscription) {
+    setId(sub.id);
+    setName(sub.name || "");
+    setUrl(sub.url);
+    setIntervalSec(sub.updateIntervalSec);
+    setGroupPrefix(sub.groupPrefix || "");
+    setExpectedSha256(sub.expectedSha256 || "");
+    setAutoApply(sub.autoApply);
+  }
 
   async function saveSubscription(e: React.FormEvent) {
     e.preventDefault();
@@ -32,11 +43,13 @@ export const SubscriptionsPage: React.FC<{
         updateIntervalSec: Math.max(0, Number(intervalSec) || 0),
         autoApply,
         groupPrefix: groupPrefix.trim(),
+        expectedSha256: expectedSha256.trim() || undefined,
       });
       setId("");
       setName("");
       setUrl("");
       setGroupPrefix("");
+      setExpectedSha256("");
       await onRefresh();
       onNotify(t("toast.subSaved"));
     } catch (err) {
@@ -106,7 +119,13 @@ export const SubscriptionsPage: React.FC<{
             placeholder={t("subs.prefixPlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-1"
           />
-          <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-6">
+          <input
+            value={expectedSha256}
+            onChange={(e) => setExpectedSha256(e.target.value)}
+            placeholder={t("subs.shaPlaceholder")}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 font-mono md:col-span-4"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-2">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -194,7 +213,38 @@ export const SubscriptionsPage: React.FC<{
                         <span className="text-[var(--muted)]">{t("subs.neverSynced")}</span>
                       )}
                     </td>
-                    <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
+                    <td className="py-2.5 text-right space-x-1 whitespace-nowrap">
+                      <button
+                        disabled={busyId !== null}
+                        onClick={() => loadForEdit(sub)}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1 text-[11px] font-semibold"
+                      >
+                        {t("subs.editBtn")}
+                      </button>
+                      <button
+                        disabled={busyId !== null}
+                        onClick={async () => {
+                          setBusyId(sub.id);
+                          try {
+                            const prev = await desktopApi.previewSubscription(sub.id);
+                            onNotify(
+                              t("toast.subPreviewed", {
+                                id: prev.subscriptionId,
+                                added: prev.addedIds?.length ?? 0,
+                                updated: prev.updatedIds?.length ?? 0,
+                                removed: prev.removedIds?.length ?? 0,
+                              })
+                            );
+                          } catch (err) {
+                            onNotify(String(err), true);
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                        className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1 text-[11px] font-semibold"
+                      >
+                        {t("subs.previewBtn")}
+                      </button>
                       <button
                         disabled={busyId !== null}
                         onClick={async () => {

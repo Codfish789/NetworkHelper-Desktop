@@ -1,13 +1,14 @@
-import React, { useState } from "react";
-import type { CoreSnapshot, DoctorReport, LogEntry, ResolverNodeResult } from "../types/api";
+import React, { useEffect, useState } from "react";
+import type { AuditEntry, CoreSnapshot, DoctorReport, HostsBackupInfo, LogEntry, ResolverNodeResult } from "../types/api";
 import { desktopApi } from "../lib/bridge";
 import { SUPPORTED_LOCALES, useI18n, type LanguagePreference, type MessageKey } from "../i18n";
 
 export const OverviewPage: React.FC<{
   snapshot: CoreSnapshot;
+  backups?: HostsBackupInfo[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
-}> = ({ snapshot, onRefresh, onNotify }) => {
+}> = ({ snapshot, backups = [], onRefresh, onNotify }) => {
   const { t } = useI18n();
   const enabledRules = snapshot.rules.filter((r) => r.enabled).length;
   const modes = snapshot.modes ?? { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
@@ -112,6 +113,35 @@ export const OverviewPage: React.FC<{
             </tbody>
           </table>
         </div>
+      </div>
+
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h3 className="text-sm font-semibold mb-3">{t("overview.backupsTitle")}</h3>
+        {backups.length === 0 ? (
+          <div className="text-xs text-[var(--muted)]">{t("overview.noBackups")}</div>
+        ) : (
+          <div className="space-y-1.5 text-xs">
+            {backups.slice(0, 6).map((b) => (
+              <div key={b.id} className="flex items-center justify-between rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2">
+                <div className="font-mono">{b.id} <span className="text-[var(--muted)]">({b.sizeBytes} B · {b.createdAt.slice(0, 19).replace("T", " ")})</span></div>
+                <button
+                  onClick={async () => {
+                    try {
+                      await desktopApi.restoreBackup(b.id);
+                      await onRefresh();
+                      onNotify(t("toast.backupRestored", { id: b.id }));
+                    } catch (e) {
+                      onNotify(String(e), true);
+                    }
+                  }}
+                  className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  {t("overview.restoreBackupBtn")}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -258,6 +288,20 @@ export const SchedulerPage: React.FC<{
   const [ipProbe, setIpProbe] = useState(ipu.probeOnUpdate);
   const [ipApply, setIpApply] = useState(ipu.applyOnUpdate);
   const [ipFeeds, setIpFeeds] = useState((ipu.customFeedUrls ?? []).join("\n"));
+
+  // Keep local form controls synchronized when config changes externally or from another view.
+  useEffect(() => {
+    setRefreshSec(snapshot.scheduler.refreshIntervalSec);
+    setHealthSec(snapshot.scheduler.healthCheckSec);
+    setIpEnabled(ipu.enabled);
+    setIpInterval(ipu.intervalSec);
+    setIpAttempts(ipu.attemptsPerInterval);
+    setIpBackoff(ipu.retryBackoffSec);
+    setIpRefreshCF(ipu.refreshCloudflarePool);
+    setIpProbe(ipu.probeOnUpdate);
+    setIpApply(ipu.applyOnUpdate);
+    setIpFeeds((ipu.customFeedUrls ?? []).join("\n"));
+  }, [snapshot.configVersion]);
 
   const computedSpacing = Math.max(1, Math.floor(Math.max(1, ipInterval) / Math.max(1, ipAttempts)));
 
@@ -448,13 +492,30 @@ export const SchedulerPage: React.FC<{
 export const DoctorPage: React.FC<{
   report: DoctorReport | null;
   onRun: () => Promise<void>;
-}> = ({ report, onRun }) => {
+  onNotify?: (msg: string, isErr?: boolean) => void;
+}> = ({ report, onRun, onNotify }) => {
   const { t } = useI18n();
   return (
     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">{t("doctor.title")}</h3>
-        <button onClick={onRun} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white">{t("doctor.runBtn")}</button>
+        <div className="flex gap-2">
+          <button
+            onClick={async () => {
+              try {
+                const bundle = await desktopApi.supportBundle();
+                await navigator.clipboard?.writeText(JSON.stringify(bundle, null, 2));
+                onNotify?.(t("toast.bundleCopied"));
+              } catch (e) {
+                onNotify?.(String(e), true);
+              }
+            }}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold"
+          >
+            {t("doctor.exportBundleBtn")}
+          </button>
+          <button onClick={onRun} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white">{t("doctor.runBtn")}</button>
+        </div>
       </div>
       <table className="w-full text-left text-xs">
         <thead>
@@ -481,16 +542,26 @@ export const DoctorPage: React.FC<{
   );
 };
 
-export const LogsPage: React.FC<{ logs: LogEntry[] }> = ({ logs }) => {
+export const LogsPage: React.FC<{ logs: LogEntry[]; auditLogs?: AuditEntry[] }> = ({ logs, auditLogs = [] }) => {
   const { t } = useI18n();
   return (
-    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-      <h3 className="text-sm font-semibold mb-3">{t("logs.title", { count: logs.length })}</h3>
-      <pre className="rounded-lg bg-[#070c0b] p-4 font-mono text-[11px] text-emerald-100/90 max-h-[540px] overflow-auto whitespace-pre-wrap">
-        {logs.length === 0
-          ? t("logs.waiting")
-          : logs.map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.component}: ${l.message}`).join("\n")}
-      </pre>
+    <div className="space-y-5">
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h3 className="text-sm font-semibold mb-3">{t("logs.title", { count: logs.length })}</h3>
+        <pre className="rounded-lg bg-[#070c0b] p-4 font-mono text-[11px] text-emerald-100/90 max-h-[380px] overflow-auto whitespace-pre-wrap">
+          {logs.length === 0
+            ? t("logs.waiting")
+            : logs.map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.component}: ${l.message}`).join("\n")}
+        </pre>
+      </div>
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+        <h3 className="text-sm font-semibold mb-3">{t("logs.auditTitle", { count: auditLogs.length })}</h3>
+        <pre className="rounded-lg bg-[#070c0b] p-4 font-mono text-[11px] text-amber-100/90 max-h-[260px] overflow-auto whitespace-pre-wrap">
+          {auditLogs.length === 0
+            ? "--"
+            : auditLogs.map((a) => `${a.timestamp} [${a.outcome.toUpperCase()}] ${a.action} (${a.actor}) ${a.detail || ""}`).join("\n")}
+        </pre>
+      </div>
     </div>
   );
 };
@@ -505,6 +576,16 @@ export const SettingsPage: React.FC<{
   const [hostsOptimize, setHostsOptimize] = useState(snapshot.modes?.hostsOptimize ?? true);
   const [sniGuard, setSniGuard] = useState(snapshot.modes?.sniGuard ?? false);
   const [langPref, setLangPref] = useState<LanguagePreference>(preference);
+
+  useEffect(() => {
+    setCfCustom((snapshot.cloudflare.customIps ?? []).join("\n"));
+    setHostsOptimize(snapshot.modes?.hostsOptimize ?? true);
+    setSniGuard(snapshot.modes?.sniGuard ?? false);
+  }, [snapshot.configVersion]);
+
+  useEffect(() => {
+    setLangPref(preference);
+  }, [preference]);
 
   async function save() {
     try {

@@ -1,32 +1,64 @@
 mod ipc;
+mod manifest;
 mod platform;
 mod protocol;
 mod supervisor;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+
+fn parse_core_src(args: &[String]) -> Option<PathBuf> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--core-src" && i + 1 < args.len() {
+            return Some(PathBuf::from(&args[i + 1]));
+        }
+        if let Some(rest) = args[i].strip_prefix("--core-src=") {
+            return Some(PathBuf::from(rest));
+        }
+        i += 1;
+    }
+    None
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
         .init();
 
-    let cmd = std::env::args().nth(1).unwrap_or_else(|| "run".to_string());
-    match cmd.as_str() {
-        "install" => match platform::install_service() {
-            Ok(()) => {
-                println!("Installed and started SYSTEM service ({}).", protocol::SERVICE_NAME);
-                ExitCode::SUCCESS
+    let all_args: Vec<String> = std::env::args().collect();
+    let cmd = all_args.get(1).map(|s| s.as_str()).unwrap_or("run");
+    let extra = if all_args.len() > 2 {
+        &all_args[2..]
+    } else {
+        &[]
+    };
+
+    match cmd {
+        "install" => {
+            let core_src = parse_core_src(extra);
+            match platform::install_service(core_src.as_deref()) {
+                Ok(()) => {
+                    println!(
+                        "Installed and started pinned SYSTEM service ({}).",
+                        protocol::SERVICE_NAME
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Service install failed: {}", e);
+                    ExitCode::FAILURE
+                }
             }
-            Err(e) => {
-                eprintln!("Service install failed: {}", e);
-                ExitCode::FAILURE
-            }
-        },
+        }
         "uninstall" | "remove" => match platform::uninstall_service() {
             Ok(()) => {
-                println!("Uninstalled SYSTEM service ({}).", protocol::SERVICE_NAME);
+                println!(
+                    "Uninstalled SYSTEM service ({}).",
+                    protocol::SERVICE_NAME
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -52,7 +84,7 @@ fn main() -> ExitCode {
             let res = rt.block_on(async {
                 let (tx, rx) = watch::channel(false);
                 tokio::spawn(async move {
-                    let _ = tokio::signal::ctrl_c().await;
+                    ipc::wait_shutdown_signal().await;
                     let _ = tx.send(true);
                 });
                 ipc::serve_ipc(supervisor::CoreSupervisor::new(None), rx).await
@@ -77,7 +109,7 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!(
-                "Unknown command '{}'. Usage: networkhelper-service [install|uninstall|run|service-main|version]",
+                "Unknown command '{}'. Usage: networkhelper-service [install [--core-src <path>]|uninstall|run|service-main|version]",
                 other
             );
             ExitCode::from(2)

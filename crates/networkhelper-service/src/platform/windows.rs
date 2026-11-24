@@ -1,7 +1,9 @@
 use crate::ipc::serve_ipc;
+use crate::manifest::install_pinned_binaries;
 use crate::protocol::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
 use crate::supervisor::CoreSupervisor;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -13,18 +15,23 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
-/// Registers and starts NetworkHelperService in the Windows Service Control Manager (SCM)
-/// running under the LocalSystem account (SYSTEM-level privilege).
-pub fn install_service() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {}", e))?;
-    let bin_path = format!("\"{}\" service-main", exe.display());
+fn sc_exe_path() -> PathBuf {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    PathBuf::from(root).join("System32").join("sc.exe")
+}
 
-    // Stop and remove any previous definition idempotently.
-    let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).output();
-    let _ = Command::new("sc.exe").args(["delete", SERVICE_NAME]).output();
-    std::thread::sleep(Duration::from_millis(400));
+/// Installs pinned binaries into C:\Program Files\NetworkHelper\bin and registers
+/// NetworkHelperService under the LocalSystem account using absolute System32\sc.exe.
+pub fn install_service(core_src: Option<&Path>) -> Result<(), String> {
+    let sc = sc_exe_path();
+    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
+    let _ = Command::new(&sc).args(["delete", SERVICE_NAME]).output();
+    std::thread::sleep(Duration::from_millis(500));
 
-    let out = Command::new("sc.exe")
+    let (installed_svc, _manifest) = install_pinned_binaries(core_src)?;
+    let bin_path = format!("\"{}\" service-main", installed_svc.display());
+
+    let out = Command::new(&sc)
         .args([
             "create",
             SERVICE_NAME,
@@ -47,12 +54,11 @@ pub fn install_service() -> Result<(), String> {
         ));
     }
 
-    let _ = Command::new("sc.exe")
+    let _ = Command::new(&sc)
         .args(["description", SERVICE_NAME, SERVICE_DESCRIPTION])
         .output();
 
-    // Configure automatic restart on service crash.
-    let _ = Command::new("sc.exe")
+    let _ = Command::new(&sc)
         .args([
             "failure",
             SERVICE_NAME,
@@ -63,7 +69,7 @@ pub fn install_service() -> Result<(), String> {
         ])
         .output();
 
-    let start_out = Command::new("sc.exe")
+    let start_out = Command::new(&sc)
         .args(["start", SERVICE_NAME])
         .output()
         .map_err(|e| format!("failed to run sc.exe start: {}", e))?;
@@ -78,9 +84,10 @@ pub fn install_service() -> Result<(), String> {
 }
 
 pub fn uninstall_service() -> Result<(), String> {
-    let _ = Command::new("sc.exe").args(["stop", SERVICE_NAME]).output();
+    let sc = sc_exe_path();
+    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
     std::thread::sleep(Duration::from_millis(400));
-    let out = Command::new("sc.exe")
+    let out = Command::new(&sc)
         .args(["delete", SERVICE_NAME])
         .output()
         .map_err(|e| format!("sc.exe delete failed: {}", e))?;

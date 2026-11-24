@@ -1,5 +1,6 @@
 use crate::core_client::CoreClient;
 use crate::i18n::Locale;
+use crate::service_bridge::ServiceBridge;
 use reqwest::Method;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -29,7 +30,11 @@ pub fn update_tray_locale(app: &AppHandle, locale_tag: &str) -> Result<(), Strin
     Ok(())
 }
 
-pub fn setup_tray(app: &AppHandle, core: CoreClient) -> tauri::Result<()> {
+pub fn setup_tray(
+    app: &AppHandle,
+    core: CoreClient,
+    service: ServiceBridge,
+) -> tauri::Result<()> {
     let initial_locale = Locale::detect_system();
     let s = initial_locale.tray_strings();
     let menu = build_tray_menu(app, initial_locale)?;
@@ -43,6 +48,7 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient) -> tauri::Result<()> {
     }
 
     let core_menu = core.clone();
+    let svc_menu = service.clone();
     builder
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open" => {
@@ -77,7 +83,14 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient) -> tauri::Result<()> {
                 });
             }
             "quit" => {
-                app.exit(0);
+                // Gracefully stop any user sidecar child before exiting so no orphan process remains.
+                let app_handle = app.clone();
+                let c = core_menu.clone();
+                let s = svc_menu.clone();
+                tauri::async_runtime::spawn(async move {
+                    s.stop_user_sidecar_graceful(&c).await;
+                    app_handle.exit(0);
+                });
             }
             _ => {}
         })

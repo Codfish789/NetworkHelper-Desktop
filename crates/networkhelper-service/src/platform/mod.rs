@@ -13,7 +13,7 @@ pub use linux::*;
 pub use macos::*;
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-pub fn install_service() -> Result<(), String> {
+pub fn install_service(_core_src: Option<&std::path::Path>) -> Result<(), String> {
     Err("SYSTEM service installation unsupported on this platform".into())
 }
 

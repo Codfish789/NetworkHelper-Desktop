@@ -8,12 +8,14 @@ export interface ServiceInfo {
   serviceName: string;
   version: string;
   protocolVersion: string;
+  ipcEndpoint?: string;
   os: string;
   arch: string;
   pid: number;
   coreRunning: boolean;
   corePid?: number | null;
   coreBinary?: string | null;
+  coreSha256?: string | null;
   dataDir: string;
   coreHttpUrl?: string | null;
   coreIpcPath?: string | null;
@@ -322,6 +324,9 @@ export interface Subscription {
   updateIntervalSec: number;
   autoApply: boolean;
   groupPrefix?: string;
+  expectedSha256?: string;
+  ed25519PublicKey?: string;
+  signature?: string;
   lastSyncAt?: string;
   lastSuccessAt?: string;
   nextSyncAt?: string;
@@ -330,6 +335,34 @@ export interface Subscription {
   lastHash?: string;
   ruleCount?: number;
   lastError?: string;
+}
+
+export interface SubscriptionPreviewResult {
+  subscriptionId: string;
+  sha256: string;
+  signatureValid?: boolean;
+  incomingRules: number;
+  addedIds?: string[];
+  updatedIds?: string[];
+  removedIds?: string[];
+  customIpsCount?: number;
+  checkedAt: string;
+}
+
+export interface HostsBackupInfo {
+  id: string;
+  createdAt: string;
+  sizeBytes: number;
+  entryCount: number;
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  action: string;
+  actor: string;
+  outcome: string;
+  detail?: string;
+  meta?: Record<string, unknown>;
 }
 
 export interface SubscriptionSyncResult {

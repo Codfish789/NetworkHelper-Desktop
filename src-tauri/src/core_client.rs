@@ -8,6 +8,9 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
+use url::Url;
+
+const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,11 +38,32 @@ struct EndpointFile {
     mode: Option<String>,
 }
 
+struct ManagedEndpoint {
+    config: EndpointConfig,
+    manual_override: bool,
+}
+
+/// Validates and normalizes an endpoint URL (http/https only, no embedded credentials).
+pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid Core URL: {}", e))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Core endpoint URL must use http:// or https://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Core endpoint URL must not contain embedded credentials".into());
+    }
+    if parsed.host_str().is_none() {
+        return Err("Core endpoint URL missing hostname".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Async typed client for NetworkHelper-Core Control API v1.
 #[derive(Clone)]
 pub struct CoreClient {
     http: reqwest::Client,
-    endpoint: Arc<RwLock<EndpointConfig>>,
+    endpoint: Arc<RwLock<ManagedEndpoint>>,
     locale: Arc<RwLock<String>>,
 }
 
@@ -53,7 +77,10 @@ impl CoreClient {
         let initial_locale = crate::i18n::Locale::detect_system().as_str().to_string();
         Self {
             http,
-            endpoint: Arc::new(RwLock::new(initial)),
+            endpoint: Arc::new(RwLock::new(ManagedEndpoint {
+                config: initial,
+                manual_override: false,
+            })),
             locale: Arc::new(RwLock::new(initial_locale)),
         }
     }
@@ -78,7 +105,9 @@ impl CoreClient {
         }
         #[cfg(target_os = "windows")]
         {
-            candidates.push(PathBuf::from(r"C:\ProgramData\NetworkHelper\core\core-endpoint.json"));
+            candidates.push(PathBuf::from(
+                r"C:\ProgramData\NetworkHelper\core\core-endpoint.json",
+            ));
             if let Ok(appdata) = std::env::var("APPDATA") {
                 candidates.push(
                     PathBuf::from(appdata)
@@ -101,11 +130,12 @@ impl CoreClient {
         }
         #[cfg(target_os = "linux")]
         {
-            candidates.push(PathBuf::from("/var/lib/networkhelper-core/core-endpoint.json"));
+            candidates.push(PathBuf::from(
+                "/var/lib/networkhelper-core/core-endpoint.json",
+            ));
             if let Ok(home) = std::env::var("HOME") {
                 candidates.push(
-                    PathBuf::from(home)
-                        .join(".config/networkhelper-core/core-endpoint.json"),
+                    PathBuf::from(home).join(".config/networkhelper-core/core-endpoint.json"),
                 );
             }
         }
@@ -114,9 +144,9 @@ impl CoreClient {
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(parsed) = serde_json::from_str::<EndpointFile>(&raw) {
                     if let Some(url) = parsed.http_url {
-                        if !url.trim().is_empty() {
+                        if let Ok(valid_url) = validate_endpoint_url(&url) {
                             return Some(EndpointConfig {
-                                http_url: url.trim_end_matches('/').to_string(),
+                                http_url: valid_url,
                                 secret: parsed.secret,
                                 mode: parsed.mode.unwrap_or_else(|| "external".into()),
                             });
@@ -128,18 +158,36 @@ impl CoreClient {
         None
     }
 
-    pub async fn set_endpoint(&self, ep: EndpointConfig) {
+    pub async fn set_endpoint(
+        &self,
+        mut ep: EndpointConfig,
+        manual_override: bool,
+    ) -> Result<EndpointConfig, String> {
+        ep.http_url = validate_endpoint_url(&ep.http_url)?;
         let mut w = self.endpoint.write().await;
-        *w = ep;
+        // Never leak a locally discovered bearer secret onto a different manually configured host.
+        if manual_override && ep.secret.is_none() && w.config.http_url != ep.http_url {
+            ep.secret = None;
+        }
+        w.config = ep.clone();
+        w.manual_override = manual_override;
+        Ok(ep)
     }
 
     pub async fn get_endpoint(&self) -> EndpointConfig {
-        self.endpoint.read().await.clone()
+        self.endpoint.read().await.config.clone()
     }
 
+    /// Refreshes auto-discovered endpoint unless the user explicitly configured a manual endpoint.
     pub async fn refresh_discovered_endpoint(&self) -> EndpointConfig {
+        {
+            let r = self.endpoint.read().await;
+            if r.manual_override {
+                return r.config.clone();
+            }
+        }
         if let Some(found) = Self::discover_endpoint() {
-            self.set_endpoint(found.clone()).await;
+            let _ = self.set_endpoint(found.clone(), false).await;
             return found;
         }
         self.get_endpoint().await
@@ -216,11 +264,15 @@ impl CoreClient {
         resp.text().await.map_err(|e| e.to_string())
     }
 
-    /// Spawns a resilient background SSE forwarder pushing Core events to Tauri's frontend as `core-event`.
+    /// Spawns a resilient byte-buffered SSE forwarder pushing Core events to Tauri's frontend as `core-event`.
+    /// Buffers raw bytes until complete `\n\n` / `\r\n\r\n` frame boundaries so multi-byte UTF-8 (CJK)
+    /// sequences split across TCP packets are never corrupted, enforces a 2 MiB max buffer cap,
+    /// and resets cursor when Core restarts with a new `instanceId`.
     pub fn spawn_sse_forwarder(self, app: AppHandle) {
         tauri::async_runtime::spawn(async move {
             let sse_http = reqwest::Client::builder().build().expect("sse client");
             let mut cursor: i64 = 0;
+            let mut last_instance_id: Option<String> = None;
 
             loop {
                 let ep = self.refresh_discovered_endpoint().await;
@@ -239,21 +291,41 @@ impl CoreClient {
                 match req.send().await {
                     Ok(resp) if resp.status().is_success() => {
                         info!("Connected to NetworkHelper-Core SSE event stream");
-                        let _ = app.emit("core-connection", serde_json::json!({ "connected": true }));
+                        let _ =
+                            app.emit("core-connection", serde_json::json!({ "connected": true }));
                         let mut stream = resp.bytes_stream();
-                        let mut buf = String::new();
+                        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
 
                         while let Some(chunk) = stream.next().await {
                             match chunk {
                                 Ok(bytes) => {
-                                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                                    while let Some(idx) = buf.find("\n\n") {
-                                        let frame = buf[..idx].to_string();
-                                        buf.drain(..idx + 2);
+                                    if raw_buf.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
+                                        warn!("SSE frame exceeded 2 MiB cap; resetting stream");
+                                        raw_buf.clear();
+                                        break;
+                                    }
+                                    raw_buf.extend_from_slice(&bytes);
+                                    for frame in drain_sse_frames(&mut raw_buf) {
                                         for line in frame.lines() {
                                             if let Some(data) = line.strip_prefix("data:") {
-                                                if let Ok(val) = serde_json::from_str::<Value>(data.trim()) {
-                                                    if let Some(seq) = val.get("seq").and_then(|s| s.as_i64()) {
+                                                if let Ok(val) =
+                                                    serde_json::from_str::<Value>(data.trim())
+                                                {
+                                                    if let Some(inst) = val
+                                                        .get("instanceId")
+                                                        .and_then(|s| s.as_str())
+                                                    {
+                                                        if last_instance_id.as_deref()
+                                                            != Some(inst)
+                                                        {
+                                                            last_instance_id =
+                                                                Some(inst.to_string());
+                                                            cursor = 0;
+                                                        }
+                                                    }
+                                                    if let Some(seq) =
+                                                        val.get("seq").and_then(|s| s.as_i64())
+                                                    {
                                                         cursor = seq;
                                                     }
                                                     let _ = app.emit("core-event", val);
@@ -280,5 +352,58 @@ impl CoreClient {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
+    }
+}
+
+/// Extracts complete SSE frames separated by `\n\n` or `\r\n\r\n` from a raw byte buffer,
+/// preserving incomplete multi-byte UTF-8 sequences cleanly across network chunks.
+pub fn drain_sse_frames(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut frames = Vec::new();
+    loop {
+        let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+        let crlf = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| (p, 4));
+        let next = match (lf, crlf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((pos, delim_len)) = next else {
+            break;
+        };
+        let frame_bytes: Vec<u8> = buf.drain(..pos + delim_len).take(pos).collect();
+        frames.push(String::from_utf8_lossy(&frame_bytes).replace('\r', ""));
+    }
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_frame_parser_preserves_split_multibyte_utf8() {
+        // "网络助手" split mid-character across two TCP chunks must decode without U+FFFD replacement!
+        let payload = "data: {\"msg\":\"网络助手\"}\r\n\r\n".as_bytes();
+        let split_at = 16; // right inside a 3-byte UTF-8 character
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&payload[..split_at]);
+        assert!(drain_sse_frames(&mut buf).is_empty());
+        buf.extend_from_slice(&payload[split_at..]);
+        let frames = drain_sse_frames(&mut buf);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("网络助手"));
+        assert!(!frames[0].contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn validate_endpoint_url_rejects_bad_schemes_and_creds() {
+        assert!(validate_endpoint_url("http://127.0.0.1:35566/").is_ok());
+        assert!(validate_endpoint_url("https://core.local:35566").is_ok());
+        assert!(validate_endpoint_url("file:///etc/passwd").is_err());
+        assert!(validate_endpoint_url("http://user:pass@127.0.0.1:35566").is_err());
     }
 }

@@ -1,13 +1,34 @@
-use crate::ipc::serve_ipc;
+use crate::ipc::{serve_ipc, wait_shutdown_signal};
+use crate::manifest::install_pinned_binaries;
 use crate::supervisor::CoreSupervisor;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use tokio::sync::watch;
 
 const PLIST_PATH: &str = "/Library/LaunchDaemons/org.networkhelper.service.plist";
 const PLIST_LABEL: &str = "org.networkhelper.service";
+const LAUNCHCTL_BIN: &str = "/bin/launchctl";
 
-pub fn install_service() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {}", e))?;
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn install_service(core_src: Option<&Path>) -> Result<(), String> {
+    let _ = Command::new(LAUNCHCTL_BIN)
+        .args(["bootout", "system", PLIST_PATH])
+        .output();
+
+    let (installed_svc, _manifest) = install_pinned_binaries(core_src)?;
+    let exe_str = installed_svc.to_string_lossy();
+    if exe_str.contains('\n') || exe_str.contains('\r') {
+        return Err("invalid executable path containing newline".into());
+    }
+
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -24,15 +45,14 @@ pub fn install_service() -> Result<(), String> {
          </dict>\n\
          </plist>\n",
         label = PLIST_LABEL,
-        exe = exe.display(),
+        exe = escape_xml(&exe_str),
     );
 
     std::fs::write(PLIST_PATH, plist)
         .map_err(|e| format!("write {} (root/sudo required): {}", PLIST_PATH, e))?;
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system", PLIST_PATH])
-        .output();
-    let out = Command::new("launchctl")
+    let _ = std::fs::set_permissions(PLIST_PATH, std::fs::Permissions::from_mode(0o644));
+
+    let out = Command::new(LAUNCHCTL_BIN)
         .args(["bootstrap", "system", PLIST_PATH])
         .output()
         .map_err(|e| format!("launchctl bootstrap: {}", e))?;
@@ -46,7 +66,7 @@ pub fn install_service() -> Result<(), String> {
 }
 
 pub fn uninstall_service() -> Result<(), String> {
-    let _ = Command::new("launchctl")
+    let _ = Command::new(LAUNCHCTL_BIN)
         .args(["bootout", "system", PLIST_PATH])
         .output();
     if let Err(e) = std::fs::remove_file(PLIST_PATH) {
@@ -62,7 +82,7 @@ pub fn run_as_os_service() -> Result<(), String> {
     rt.block_on(async {
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            wait_shutdown_signal().await;
             let _ = tx.send(true);
         });
         serve_ipc(CoreSupervisor::new(None), rx)

@@ -20,10 +20,10 @@ pub fn run() {
     let service_bridge = ServiceBridge::new();
 
     let tray_core = core_client.clone();
+    let tray_svc = service_bridge.clone();
     let sse_core = core_client.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
@@ -40,7 +40,7 @@ pub fn run() {
             service: service_bridge,
         })
         .setup(move |app| {
-            tray::setup_tray(app.handle(), tray_core.clone())?;
+            tray::setup_tray(app.handle(), tray_core.clone(), tray_svc.clone())?;
             sse_core.clone().spawn_sse_forwarder(app.handle().clone());
             Ok(())
         })
@@ -58,6 +58,10 @@ pub fn run() {
             commands::core_snapshot,
             commands::core_doctor,
             commands::core_logs,
+            commands::core_audit_logs,
+            commands::core_support_bundle,
+            commands::core_hosts_backups,
+            commands::core_restore_backup,
             commands::core_start_probe,
             commands::core_start_preview,
             commands::core_commit_preview,
@@ -81,6 +85,7 @@ pub fn run() {
             commands::core_upsert_subscription,
             commands::core_patch_subscription,
             commands::core_delete_subscription,
+            commands::core_preview_subscription,
             commands::core_sync_subscription,
             commands::core_sync_all_subscriptions,
             commands::core_ip_update_action,

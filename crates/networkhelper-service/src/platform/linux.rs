@@ -1,13 +1,35 @@
-use crate::ipc::serve_ipc;
+use crate::ipc::{serve_ipc, wait_shutdown_signal};
+use crate::manifest::install_pinned_binaries;
 use crate::protocol::SERVICE_DESCRIPTION;
 use crate::supervisor::CoreSupervisor;
+use std::path::Path;
 use std::process::Command;
 use tokio::sync::watch;
 
 const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/networkhelper-service.service";
 
-pub fn install_service() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("resolve executable: {}", e))?;
+fn systemctl_path() -> &'static str {
+    if Path::new("/usr/bin/systemctl").exists() {
+        "/usr/bin/systemctl"
+    } else {
+        "/bin/systemctl"
+    }
+}
+
+fn escape_systemd_arg(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+
+pub fn install_service(core_src: Option<&Path>) -> Result<(), String> {
+    let _ = run_systemctl(&["stop", "networkhelper-service.service"]);
+    let (installed_svc, _manifest) = install_pinned_binaries(core_src)?;
+    let exe_str = installed_svc.to_string_lossy();
+    if exe_str.contains('\n') || exe_str.contains('\r') {
+        return Err("invalid executable path containing newline".into());
+    }
+
     let unit = format!(
         "[Unit]\n\
          Description={desc}\n\
@@ -19,11 +41,13 @@ pub fn install_service() -> Result<(), String> {
          ExecStart=\"{exe}\" run\n\
          Restart=always\n\
          RestartSec=3\n\
-         LimitNOFILE=65536\n\n\
+         LimitNOFILE=65536\n\
+         UMask=0077\n\
+         PrivateTmp=true\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
         desc = SERVICE_DESCRIPTION,
-        exe = exe.display(),
+        exe = escape_systemd_arg(&exe_str),
     );
 
     std::fs::write(SYSTEMD_UNIT_PATH, unit)
@@ -50,7 +74,7 @@ pub fn run_as_os_service() -> Result<(), String> {
     rt.block_on(async {
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            wait_shutdown_signal().await;
             let _ = tx.send(true);
         });
         serve_ipc(CoreSupervisor::new(None), rx)
@@ -60,7 +84,7 @@ pub fn run_as_os_service() -> Result<(), String> {
 }
 
 fn run_systemctl(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("systemctl")
+    let out = Command::new(systemctl_path())
         .args(args)
         .output()
         .map_err(|e| format!("systemctl {:?}: {}", args, e))?;
