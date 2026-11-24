@@ -319,6 +319,111 @@ pub async fn core_cloudflare_refresh(state: State<'_, AppState>) -> Result<Value
         .await
 }
 
+#[tauri::command]
+pub async fn core_list_subscriptions(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::GET, "/api/v1/subscriptions", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn core_upsert_subscription(
+    state: State<'_, AppState>,
+    subscription: Value,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::POST, "/api/v1/subscriptions", Some(subscription))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_patch_subscription(
+    state: State<'_, AppState>,
+    id: String,
+    patch: Value,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/subscriptions/{}", id),
+            Some(patch),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_delete_subscription(
+    state: State<'_, AppState>,
+    id: String,
+    remove_rules: Option<bool>,
+) -> Result<Value, String> {
+    let path = if remove_rules == Some(false) {
+        format!("/api/v1/subscriptions/{}?removeRules=false", id)
+    } else {
+        format!("/api/v1/subscriptions/{}", id)
+    };
+    state.core.request(Method::DELETE, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_sync_subscription(
+    state: State<'_, AppState>,
+    id: String,
+    force: Option<bool>,
+    apply: Option<bool>,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            &format!("/api/v1/subscriptions/{}/sync", id),
+            Some(serde_json::json!({
+                "force": force.unwrap_or(false),
+                "apply": apply.unwrap_or(false),
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_sync_all_subscriptions(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+    apply: Option<bool>,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/subscriptions/sync-all",
+            Some(serde_json::json!({
+                "force": force.unwrap_or(false),
+                "apply": apply.unwrap_or(false),
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_ip_update_action(
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<Value, String> {
+    let path = match action.as_str() {
+        "start" => "/api/v1/ip-update/start",
+        "stop" => "/api/v1/ip-update/stop",
+        "run" => "/api/v1/ip-update/run",
+        _ => return Err(format!("invalid ip-update action: {}", action)),
+    };
+    state
+        .core
+        .request(Method::POST, path, Some(serde_json::json!({})))
+        .await
+}
+
 // --- SYSTEM Service Mode & User Sidecar commands ---
 
 #[tauri::command]

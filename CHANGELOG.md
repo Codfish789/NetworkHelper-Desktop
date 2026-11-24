@@ -7,4 +7,4 @@
 - Cross-platform SYSTEM service support: Windows SCM (`LocalSystem`), Linux `systemd` (`root`), and macOS `launchd` (`root`).
 - Operating Modes controls (`Hosts Optimize`, `SNI Guard`, and Combined mode) in the Overview, Topbar, and Settings views.
 - Tauri 2 native desktop shell with system tray, single-instance guard, Control API v1 async client, live SSE event forwarding, and Service-vs-Sidecar mode switching.
-- React 19 + TypeScript + Tailwind CSS v4 Network Workbench covering Overview, Preview-then-Commit diff modal, Rules & Groups, Probe Results & SNI diagnostics, Resolvers, Proxy & Root CA, Scheduler, SYSTEM Service Center, Doctor, Live Logs, and Settings (EN / ZH-CN, Dark/Light).
+- React 19 + TypeScript + Tailwind CSS v4 Network Workbench covering Overview, Preview-then-Commit diff modal, Rules & Groups, Cloud Subscriptions (periodic pull & auto-apply), Probe Results & SNI diagnostics, Resolvers, Proxy & Root CA, Dual-Cycle Scheduler & Scheduled IP-List Auto-Update (configurable interval & attempt count), SYSTEM Service Center, Doctor, Live Logs, and Settings (EN / ZH-CN, Dark/Light).

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   ListChecks,
+  CloudDownload,
   Gauge,
   Globe,
   Shield,
@@ -27,6 +28,7 @@ import type {
 } from "./types/api";
 import { ServicePage } from "./pages/ServicePage";
 import { RulesPage } from "./pages/RulesPage";
+import { SubscriptionsPage } from "./pages/SubscriptionsPage";
 import { ProxyPage } from "./pages/ProxyPage";
 import {
   DoctorPage,
@@ -41,6 +43,7 @@ import {
 type NavKey =
   | "overview"
   | "rules"
+  | "subscriptions"
   | "results"
   | "resolvers"
   | "proxy"
@@ -53,6 +56,7 @@ type NavKey =
 const NAV_ITEMS: { key: NavKey; icon: React.ComponentType<{ className?: string }> }[] = [
   { key: "overview", icon: Activity },
   { key: "rules", icon: ListChecks },
+  { key: "subscriptions", icon: CloudDownload },
   { key: "results", icon: Gauge },
   { key: "resolvers", icon: Globe },
   { key: "proxy", icon: Shield },
@@ -283,6 +287,8 @@ export default function App() {
             <OverviewPage snapshot={snapshot} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "rules" ? (
             <RulesPage rules={snapshot.rules} groups={snapshot.groups} onRefresh={refreshAll} onNotify={notify} />
+          ) : nav === "subscriptions" ? (
+            <SubscriptionsPage subscriptions={snapshot.subscriptions ?? []} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "results" ? (
             <ResultsPage snapshot={snapshot} />
           ) : nav === "resolvers" ? (

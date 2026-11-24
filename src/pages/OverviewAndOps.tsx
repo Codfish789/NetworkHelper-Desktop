@@ -220,44 +220,211 @@ export const SchedulerPage: React.FC<{
 }> = ({ snapshot, onRefresh, onNotify }) => {
   const [refreshSec, setRefreshSec] = useState(snapshot.scheduler.refreshIntervalSec);
   const [healthSec, setHealthSec] = useState(snapshot.scheduler.healthCheckSec);
+
+  const ipu = snapshot.ipAutoUpdate ?? {
+    running: false,
+    enabled: true,
+    intervalSec: 3600,
+    attemptsPerInterval: 3,
+    attemptSpacingSec: 1200,
+    retryBackoffSec: 30,
+    refreshCloudflarePool: true,
+    probeOnUpdate: true,
+    applyOnUpdate: false,
+    customFeedUrls: [],
+    attemptsInWindow: 0,
+    totalAttempts: 0,
+    recentEvents: [],
+  };
+
+  const [ipEnabled, setIpEnabled] = useState(ipu.enabled);
+  const [ipInterval, setIpInterval] = useState(ipu.intervalSec);
+  const [ipAttempts, setIpAttempts] = useState(ipu.attemptsPerInterval);
+  const [ipBackoff, setIpBackoff] = useState(ipu.retryBackoffSec);
+  const [ipRefreshCF, setIpRefreshCF] = useState(ipu.refreshCloudflarePool);
+  const [ipProbe, setIpProbe] = useState(ipu.probeOnUpdate);
+  const [ipApply, setIpApply] = useState(ipu.applyOnUpdate);
+  const [ipFeeds, setIpFeeds] = useState((ipu.customFeedUrls ?? []).join("\n"));
+
+  const computedSpacing = Math.max(1, Math.floor(Math.max(1, ipInterval) / Math.max(1, ipAttempts)));
+
+  async function saveIPSchedule() {
+    try {
+      const customFeedUrls = ipFeeds
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await desktopApi.patchConfig({
+        expectedVersion: snapshot.configVersion,
+        ipAutoUpdate: {
+          enabled: ipEnabled,
+          intervalSec: Math.max(1, Number(ipInterval) || 3600),
+          attemptsPerInterval: Math.min(120, Math.max(1, Number(ipAttempts) || 3)),
+          retryBackoffSec: Math.max(1, Number(ipBackoff) || 30),
+          refreshCloudflarePool: ipRefreshCF,
+          probeOnUpdate: ipProbe,
+          applyOnUpdate: ipApply,
+          customFeedUrls,
+        },
+      });
+      await onRefresh();
+      onNotify("Scheduled IP-list auto-update settings saved");
+    } catch (e) {
+      onNotify(String(e), true);
+    }
+  }
+
   return (
-    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
-      <h3 className="text-sm font-semibold">Dual-Cycle Refresh &amp; Health-Check Scheduler</h3>
-      <div className="flex flex-wrap items-center gap-3 text-xs">
-        <label>Refresh (sec): <input type="number" value={refreshSec} onChange={(e) => setRefreshSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
-        <label>Health Check (sec): <input type="number" value={healthSec} onChange={(e) => setHealthSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
-        <button
-          onClick={async () => {
-            try {
-              await desktopApi.schedulerAction("start", { refreshIntervalSec: refreshSec, healthCheckSec: healthSec });
-              await onRefresh();
-              onNotify("Scheduler started");
-            } catch (e) { onNotify(String(e), true); }
-          }}
-          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
-        >
-          Start
-        </button>
-        <button
-          onClick={async () => {
-            try {
-              await desktopApi.schedulerAction("stop");
-              await onRefresh();
-              onNotify("Scheduler stopped");
-            } catch (e) { onNotify(String(e), true); }
-          }}
-          className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300"
-        >
-          Stop
-        </button>
-      </div>
-      <div className="space-y-1.5 text-xs">
-        {(snapshot.scheduler.recentEvents ?? []).slice().reverse().map((ev, idx) => (
-          <div key={idx} className="rounded border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 flex justify-between">
-            <span><strong className="uppercase text-emerald-400 mr-2">{ev.kind}</strong>{ev.message}</span>
-            <span className="text-[var(--muted)] font-mono">{ev.timestamp}</span>
+    <div className="space-y-5">
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold">Scheduled IP-List Auto-Update &amp; Probe Attempts</h3>
+            <p className="text-xs text-[var(--muted)]">
+              Distribute scheduled IP-list refresh and probe attempts across a configurable time window (current cadence: 1 attempt every {computedSpacing}s).
+            </p>
           </div>
-        ))}
+          <span className={`rounded-full border px-3 py-1 text-xs font-semibold ${ipu.running ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" : "border-[var(--border)] bg-[var(--surface-alt)] text-[var(--muted)]"}`}>
+            {ipu.running ? `RUNNING · ${ipu.attemptsInWindow}/${ipu.attemptsPerInterval} IN WINDOW` : "STOPPED"}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <label className="space-y-1">
+            <span className="text-[var(--muted)]">Interval Window (sec)</span>
+            <input type="number" min={1} value={ipInterval} onChange={(e) => setIpInterval(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[var(--muted)]">Attempts per Interval (1..120)</span>
+            <input type="number" min={1} max={120} value={ipAttempts} onChange={(e) => setIpAttempts(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[var(--muted)]">Retry Backoff (sec)</span>
+            <input type="number" min={1} value={ipBackoff} onChange={(e) => setIpBackoff(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+          </label>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 flex flex-col justify-center">
+            <div className="text-[11px] text-[var(--muted)]">Total Attempts / Pool Size</div>
+            <div className="font-semibold">{ipu.totalAttempts} attempts · {ipu.lastPoolSize ?? snapshot.cloudflare.poolSize} IPs</div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-4 text-xs">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={ipEnabled} onChange={(e) => setIpEnabled(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <span>Enabled</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={ipRefreshCF} onChange={(e) => setIpRefreshCF(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <span>Refresh Cloudflare Pool</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={ipProbe} onChange={(e) => setIpProbe(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <span>Probe Enabled Rules on Attempt</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={ipApply} onChange={(e) => setIpApply(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <span>Auto-Apply Optimal IPs</span>
+          </label>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          <label className="block text-[var(--muted)]">Custom IP / CIDR Feed URLs (optional, one per line or comma-separated)</label>
+          <textarea
+            rows={2}
+            value={ipFeeds}
+            onChange={(e) => setIpFeeds(e.target.value)}
+            placeholder="https://example.com/edge-ips.txt"
+            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-2.5 font-mono text-[11px]"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button onClick={saveIPSchedule} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-semibold text-white hover:bg-emerald-500">
+            Save IP Schedule
+          </button>
+          <button
+            onClick={async () => {
+              try {
+                await desktopApi.ipUpdateAction("run");
+                await onRefresh();
+                onNotify("IP-list update attempt completed");
+              } catch (e) { onNotify(String(e), true); }
+            }}
+            className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 font-semibold"
+          >
+            Run Attempt Now
+          </button>
+          <button
+            onClick={async () => {
+              try { await desktopApi.ipUpdateAction("start"); await onRefresh(); onNotify("IP auto-update started"); }
+              catch (e) { onNotify(String(e), true); }
+            }}
+            className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-semibold text-emerald-300"
+          >
+            Start
+          </button>
+          <button
+            onClick={async () => {
+              try { await desktopApi.ipUpdateAction("stop"); await onRefresh(); onNotify("IP auto-update stopped"); }
+              catch (e) { onNotify(String(e), true); }
+            }}
+            className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 font-semibold text-red-300"
+          >
+            Stop
+          </button>
+        </div>
+
+        <div className="space-y-1.5 text-xs">
+          {(ipu.recentEvents ?? []).slice().reverse().slice(0, 10).map((ev, idx) => (
+            <div key={idx} className="rounded border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 flex justify-between gap-2">
+              <span>
+                <strong className={`uppercase mr-2 ${ev.kind === "error" ? "text-red-400" : "text-emerald-400"}`}>{ev.kind}</strong>
+                {ev.message}
+              </span>
+              <span className="text-[var(--muted)] font-mono shrink-0">{ev.timestamp}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
+        <h3 className="text-sm font-semibold">Dual-Cycle Refresh &amp; Health-Check Scheduler</h3>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label>Refresh (sec): <input type="number" value={refreshSec} onChange={(e) => setRefreshSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <label>Health Check (sec): <input type="number" value={healthSec} onChange={(e) => setHealthSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <button
+            onClick={async () => {
+              try {
+                await desktopApi.schedulerAction("start", { refreshIntervalSec: refreshSec, healthCheckSec: healthSec });
+                await onRefresh();
+                onNotify("Scheduler started");
+              } catch (e) { onNotify(String(e), true); }
+            }}
+            className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
+          >
+            Start
+          </button>
+          <button
+            onClick={async () => {
+              try {
+                await desktopApi.schedulerAction("stop");
+                await onRefresh();
+                onNotify("Scheduler stopped");
+              } catch (e) { onNotify(String(e), true); }
+            }}
+            className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300"
+          >
+            Stop
+          </button>
+        </div>
+        <div className="space-y-1.5 text-xs">
+          {(snapshot.scheduler.recentEvents ?? []).slice().reverse().map((ev, idx) => (
+            <div key={idx} className="rounded border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 flex justify-between">
+              <span><strong className="uppercase text-emerald-400 mr-2">{ev.kind}</strong>{ev.message}</span>
+              <span className="text-[var(--muted)] font-mono">{ev.timestamp}</span>
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );

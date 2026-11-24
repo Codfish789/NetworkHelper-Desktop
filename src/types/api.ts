@@ -75,6 +75,7 @@ export interface Rule {
   probeUrl?: string;
   forceCloudflare?: boolean;
   note?: string;
+  subscriptionId?: string;
   builtin?: boolean;
 }
 
@@ -273,6 +274,74 @@ export interface LogEntry {
   message: string;
 }
 
+export interface IPAutoUpdateConfig {
+  enabled: boolean;
+  intervalSec: number;
+  attemptsPerInterval: number;
+  retryBackoffSec: number;
+  refreshCloudflarePool: boolean;
+  probeOnUpdate: boolean;
+  applyOnUpdate: boolean;
+  customFeedUrls?: string[];
+}
+
+export interface IPAutoUpdateEvent {
+  timestamp: string;
+  kind: string;
+  attemptNum?: number;
+  poolSize?: number;
+  message: string;
+}
+
+export interface IPAutoUpdateStatus {
+  running: boolean;
+  enabled: boolean;
+  intervalSec: number;
+  attemptsPerInterval: number;
+  attemptSpacingSec: number;
+  retryBackoffSec: number;
+  refreshCloudflarePool: boolean;
+  probeOnUpdate: boolean;
+  applyOnUpdate: boolean;
+  customFeedUrls?: string[];
+  attemptsInWindow: number;
+  totalAttempts: number;
+  lastAttemptAt?: string;
+  nextAttemptAt?: string;
+  lastSuccessAt?: string;
+  lastPoolSize?: number;
+  lastError?: string;
+  recentEvents?: IPAutoUpdateEvent[];
+}
+
+export interface Subscription {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  updateIntervalSec: number;
+  autoApply: boolean;
+  groupPrefix?: string;
+  lastSyncAt?: string;
+  lastSuccessAt?: string;
+  nextSyncAt?: string;
+  lastAppliedAt?: string;
+  lastEtag?: string;
+  lastHash?: string;
+  ruleCount?: number;
+  lastError?: string;
+}
+
+export interface SubscriptionSyncResult {
+  subscriptionId: string;
+  changed: boolean;
+  notModified?: boolean;
+  ruleCount: number;
+  applied: boolean;
+  syncedAt: string;
+  error?: string;
+}
+
 export interface ModeStatus {
   hostsOptimize: boolean;
   sniGuard: boolean;
@@ -293,6 +362,8 @@ export interface CoreSnapshot {
   ca: CAStatus;
   redirect: RedirectStatus;
   scheduler: SchedulerStatus;
+  ipAutoUpdate?: IPAutoUpdateStatus;
+  subscriptions?: Subscription[];
   cloudflare: CloudflarePoolStatus;
   activeJob?: JobSnapshot | null;
   lastJob?: JobSnapshot | null;

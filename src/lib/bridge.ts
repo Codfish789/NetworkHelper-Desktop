@@ -8,6 +8,8 @@ import type {
   LogEntry,
   Rule,
   ServiceBridgeStatus,
+  Subscription,
+  SubscriptionSyncResult,
 } from "../types/api";
 
 export function isTauriRuntime(): boolean {
@@ -54,6 +56,15 @@ export const desktopApi = {
   schedulerAction: (action: "start" | "stop", payload?: Record<string, unknown>) =>
     call("core_scheduler_action", { action, payload }),
   cloudflareRefresh: () => call("core_cloudflare_refresh"),
+  listSubscriptions: () => call<{ version: number; subscriptions: Subscription[] }>("core_list_subscriptions"),
+  upsertSubscription: (subscription: Subscription) => call("core_upsert_subscription", { subscription }),
+  patchSubscription: (id: string, patch: Record<string, unknown>) => call("core_patch_subscription", { id, patch }),
+  deleteSubscription: (id: string, removeRules = true) => call("core_delete_subscription", { id, removeRules }),
+  syncSubscription: (id: string, force = false, apply = false) =>
+    call<SubscriptionSyncResult>("core_sync_subscription", { id, force, apply }),
+  syncAllSubscriptions: (force = false, apply = false) =>
+    call<SubscriptionSyncResult[]>("core_sync_all_subscriptions", { force, apply }),
+  ipUpdateAction: (action: "start" | "stop" | "run") => call("core_ip_update_action", { action }),
 
   // SYSTEM Service Mode & User Sidecar lifecycle
   serviceStatus: () => call<ServiceBridgeStatus>("service_status"),
