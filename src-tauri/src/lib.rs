@@ -1,0 +1,100 @@
+mod commands;
+mod core_client;
+mod service_bridge;
+mod tray;
+
+use commands::AppState;
+use core_client::CoreClient;
+use service_bridge::ServiceBridge;
+use tauri::{Manager, WindowEvent};
+use tracing_subscriber::EnvFilter;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
+        .try_init();
+
+    let core_client = CoreClient::new();
+    let service_bridge = ServiceBridge::new();
+
+    let tray_core = core_client.clone();
+    let sse_core = core_client.clone();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
+        .manage(AppState {
+            core: core_client,
+            service: service_bridge,
+        })
+        .setup(move |app| {
+            tray::setup_tray(app.handle(), tray_core.clone())?;
+            sse_core.clone().spawn_sse_forwarder(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Minimize to system tray on close so persistent Core & Tray remain accessible.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_core_endpoint,
+            commands::set_core_endpoint,
+            commands::core_snapshot,
+            commands::core_doctor,
+            commands::core_logs,
+            commands::core_start_probe,
+            commands::core_start_preview,
+            commands::core_commit_preview,
+            commands::core_restore_hosts,
+            commands::core_start_health,
+            commands::core_start_resolvers,
+            commands::core_cancel_job,
+            commands::core_upsert_rule,
+            commands::core_patch_rule,
+            commands::core_delete_rule,
+            commands::core_toggle_group,
+            commands::core_import_rules,
+            commands::core_export_rules,
+            commands::core_patch_config,
+            commands::core_proxy_action,
+            commands::core_ca_action,
+            commands::core_redirect_action,
+            commands::core_scheduler_action,
+            commands::core_cloudflare_refresh,
+            commands::service_status,
+            commands::service_install,
+            commands::service_uninstall,
+            commands::service_start_core,
+            commands::service_stop_core,
+            commands::service_restart_core,
+            commands::sidecar_start_core,
+            commands::sidecar_stop_core,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error running NetworkHelper Desktop");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core_client::EndpointConfig;
+
+    #[test]
+    fn default_endpoint_is_loopback() {
+        let ep = EndpointConfig::default();
+        assert!(ep.http_url.starts_with("http://127.0.0.1:"));
+    }
+}

@@ -1,0 +1,374 @@
+use crate::core_client::{CoreClient, EndpointConfig};
+use crate::service_bridge::{ServiceBridge, ServiceBridgeStatus};
+use reqwest::Method;
+use serde_json::Value;
+use tauri::State;
+
+pub struct AppState {
+    pub core: CoreClient,
+    pub service: ServiceBridge,
+}
+
+#[tauri::command]
+pub async fn get_core_endpoint(state: State<'_, AppState>) -> Result<EndpointConfig, String> {
+    Ok(state.core.refresh_discovered_endpoint().await)
+}
+
+#[tauri::command]
+pub async fn set_core_endpoint(
+    state: State<'_, AppState>,
+    http_url: String,
+    secret: Option<String>,
+    mode: Option<String>,
+) -> Result<EndpointConfig, String> {
+    let ep = EndpointConfig {
+        http_url: http_url.trim_end_matches('/').to_string(),
+        secret: secret.filter(|s| !s.trim().is_empty()),
+        mode: mode.unwrap_or_else(|| "external".into()),
+    };
+    state.core.set_endpoint(ep.clone()).await;
+    Ok(ep)
+}
+
+#[tauri::command]
+pub async fn core_snapshot(state: State<'_, AppState>) -> Result<Value, String> {
+    state.core.request(Method::GET, "/api/v1/snapshot", None).await
+}
+
+#[tauri::command]
+pub async fn core_doctor(state: State<'_, AppState>) -> Result<Value, String> {
+    state.core.request(Method::GET, "/api/v1/doctor", None).await
+}
+
+#[tauri::command]
+pub async fn core_logs(
+    state: State<'_, AppState>,
+    level: Option<String>,
+    limit: Option<u32>,
+) -> Result<Value, String> {
+    let path = format!(
+        "/api/v1/logs?level={}&limit={}",
+        level.unwrap_or_default(),
+        limit.unwrap_or(200)
+    );
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_start_probe(
+    state: State<'_, AppState>,
+    rule_ids: Option<Vec<String>>,
+    fresh: bool,
+    with_speed: bool,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/jobs/probe",
+            Some(serde_json::json!({
+                "ruleIds": rule_ids.unwrap_or_default(),
+                "fresh": fresh,
+                "withSpeed": with_speed,
+                "source": "desktop"
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_start_preview(
+    state: State<'_, AppState>,
+    rule_ids: Option<Vec<String>>,
+    fresh: bool,
+    with_speed: bool,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/apply/previews",
+            Some(serde_json::json!({
+                "ruleIds": rule_ids.unwrap_or_default(),
+                "fresh": fresh,
+                "withSpeed": with_speed,
+                "source": "desktop"
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_commit_preview(
+    state: State<'_, AppState>,
+    plan_id: String,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            &format!("/api/v1/apply/previews/{}/commit", plan_id),
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_restore_hosts(
+    state: State<'_, AppState>,
+    from_backup: bool,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/hosts/restore",
+            Some(serde_json::json!({ "fromBackup": from_backup })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_start_health(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/jobs/health",
+            Some(serde_json::json!({ "source": "desktop" })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_start_resolvers(
+    state: State<'_, AppState>,
+    domain: Option<String>,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/jobs/resolvers",
+            Some(serde_json::json!({
+                "domain": domain.unwrap_or_else(|| "store.steampowered.com".into()),
+                "source": "desktop"
+            })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            &format!("/api/v1/jobs/{}/cancel", job_id),
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_upsert_rule(state: State<'_, AppState>, rule: Value) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::POST, "/api/v1/rules", Some(rule))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_patch_rule(
+    state: State<'_, AppState>,
+    id: String,
+    patch: Value,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::PATCH, &format!("/api/v1/rules/{}", id), Some(patch))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_delete_rule(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::DELETE, &format!("/api/v1/rules/{}", id), None)
+        .await
+}
+
+#[tauri::command]
+pub async fn core_toggle_group(
+    state: State<'_, AppState>,
+    group: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/rules/group-toggle",
+            Some(serde_json::json!({ "group": group, "enabled": enabled })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_import_rules(
+    state: State<'_, AppState>,
+    content: Option<String>,
+    url: Option<String>,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/rules/import",
+            Some(serde_json::json!({ "content": content.unwrap_or_default(), "url": url.unwrap_or_default() })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_export_rules(state: State<'_, AppState>) -> Result<String, String> {
+    state.core.get_text("/api/v1/rules/export").await
+}
+
+#[tauri::command]
+pub async fn core_patch_config(state: State<'_, AppState>, patch: Value) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::PATCH, "/api/v1/config", Some(patch))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_proxy_action(
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<Value, String> {
+    let path = match action.as_str() {
+        "start" => "/api/v1/proxy/start",
+        "stop" => "/api/v1/proxy/stop",
+        "restart" => "/api/v1/proxy/restart",
+        _ => return Err(format!("invalid proxy action: {}", action)),
+    };
+    state
+        .core
+        .request(Method::POST, path, Some(serde_json::json!({})))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_ca_action(state: State<'_, AppState>, action: String) -> Result<Value, String> {
+    let path = match action.as_str() {
+        "init" => "/api/v1/ca/init",
+        "install" => "/api/v1/ca/install",
+        "remove" => "/api/v1/ca/remove",
+        _ => return Err(format!("invalid CA action: {}", action)),
+    };
+    state
+        .core
+        .request(Method::POST, path, Some(serde_json::json!({})))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_redirect_action(
+    state: State<'_, AppState>,
+    action: String,
+) -> Result<Value, String> {
+    let path = match action.as_str() {
+        "install" => "/api/v1/redirect/install",
+        "remove" => "/api/v1/redirect/remove",
+        _ => return Err(format!("invalid redirect action: {}", action)),
+    };
+    state
+        .core
+        .request(Method::POST, path, Some(serde_json::json!({})))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_scheduler_action(
+    state: State<'_, AppState>,
+    action: String,
+    payload: Option<Value>,
+) -> Result<Value, String> {
+    let path = match action.as_str() {
+        "start" => "/api/v1/scheduler/start",
+        "stop" => "/api/v1/scheduler/stop",
+        _ => return Err(format!("invalid scheduler action: {}", action)),
+    };
+    state
+        .core
+        .request(Method::POST, path, Some(payload.unwrap_or_else(|| serde_json::json!({}))))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_cloudflare_refresh(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/cloudflare/refresh",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+// --- SYSTEM Service Mode & User Sidecar commands ---
+
+#[tauri::command]
+pub async fn service_status(state: State<'_, AppState>) -> Result<ServiceBridgeStatus, String> {
+    Ok(state.service.status().await)
+}
+
+#[tauri::command]
+pub async fn service_install(state: State<'_, AppState>) -> Result<String, String> {
+    state.service.install_system_service().await
+}
+
+#[tauri::command]
+pub async fn service_uninstall(state: State<'_, AppState>) -> Result<String, String> {
+    state.service.uninstall_system_service().await
+}
+
+#[tauri::command]
+pub async fn service_start_core(
+    state: State<'_, AppState>,
+    core_binary: Option<String>,
+) -> Result<Value, String> {
+    state
+        .service
+        .start_core_via_service(&state.core, core_binary)
+        .await
+}
+
+#[tauri::command]
+pub async fn service_stop_core(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.stop_core_via_service().await
+}
+
+#[tauri::command]
+pub async fn service_restart_core(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.restart_core_via_service().await
+}
+
+#[tauri::command]
+pub async fn sidecar_start_core(
+    state: State<'_, AppState>,
+    core_binary: Option<String>,
+) -> Result<String, String> {
+    state
+        .service
+        .start_user_sidecar(&state.core, core_binary)
+        .await
+}
+
+#[tauri::command]
+pub async fn sidecar_stop_core(state: State<'_, AppState>) -> Result<String, String> {
+    state.service.stop_user_sidecar().await
+}
