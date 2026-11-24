@@ -1,5 +1,6 @@
 mod commands;
 mod core_client;
+mod i18n;
 mod service_bridge;
 mod tray;
 
@@ -51,6 +52,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::set_ui_locale,
             commands::get_core_endpoint,
             commands::set_core_endpoint,
             commands::core_snapshot,

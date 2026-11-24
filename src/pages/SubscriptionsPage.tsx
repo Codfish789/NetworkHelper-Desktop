@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import type { Subscription } from "../types/api";
 import { desktopApi } from "../lib/bridge";
+import { useI18n } from "../i18n";
 
 export const SubscriptionsPage: React.FC<{
   subscriptions: Subscription[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ subscriptions, onRefresh, onNotify }) => {
+  const { t } = useI18n();
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -18,7 +20,7 @@ export const SubscriptionsPage: React.FC<{
   async function saveSubscription(e: React.FormEvent) {
     e.preventDefault();
     if (!id.trim() || !url.trim()) {
-      onNotify("Subscription ID and HTTP(S) URL are required", true);
+      onNotify(t("toast.subRequired"), true);
       return;
     }
     try {
@@ -36,7 +38,7 @@ export const SubscriptionsPage: React.FC<{
       setUrl("");
       setGroupPrefix("");
       await onRefresh();
-      onNotify("Cloud subscription saved");
+      onNotify(t("toast.subSaved"));
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -47,10 +49,8 @@ export const SubscriptionsPage: React.FC<{
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold">Add Cloud Subscription Source</h3>
-            <p className="text-xs text-[var(--muted)]">
-              Periodically pull remote YAML/JSON acceleration rule packs over HTTP(S) with ETag/SHA-256 deduplication and automatic local apply.
-            </p>
+            <h3 className="text-sm font-semibold">{t("subs.addTitle")}</h3>
+            <p className="text-xs text-[var(--muted)]">{t("subs.addDesc")}</p>
           </div>
           <button
             onClick={async () => {
@@ -58,7 +58,7 @@ export const SubscriptionsPage: React.FC<{
               try {
                 const res = await desktopApi.syncAllSubscriptions(false, false);
                 await onRefresh();
-                onNotify(`Synced ${res.length} enabled subscription(s)`);
+                onNotify(t("toast.subSyncedAll", { count: res.length }));
               } catch (err) {
                 onNotify(String(err), true);
               } finally {
@@ -68,7 +68,7 @@ export const SubscriptionsPage: React.FC<{
             disabled={busyId !== null}
             className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
-            Sync All Enabled
+            {t("subs.syncAll")}
           </button>
         </div>
 
@@ -76,19 +76,19 @@ export const SubscriptionsPage: React.FC<{
           <input
             value={id}
             onChange={(e) => setId(e.target.value)}
-            placeholder="Subscription ID (e.g. cloud-edge)"
+            placeholder={t("subs.idPlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-1"
           />
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="Display Name"
+            placeholder={t("subs.namePlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-1"
           />
           <input
             value={url}
             onChange={(e) => setUrl(e.target.value)}
-            placeholder="https://example.com/networkhelper-pack.yaml"
+            placeholder={t("subs.urlPlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-2"
           />
           <input
@@ -96,14 +96,14 @@ export const SubscriptionsPage: React.FC<{
             min={0}
             value={intervalSec}
             onChange={(e) => setIntervalSec(Number(e.target.value))}
-            placeholder="Interval (sec, 0=manual)"
-            title="Update interval in seconds (0 = manual only)"
+            placeholder={t("subs.intervalPlaceholder")}
+            title={t("subs.intervalPlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-1"
           />
           <input
             value={groupPrefix}
             onChange={(e) => setGroupPrefix(e.target.value)}
-            placeholder="Group Prefix (optional)"
+            placeholder={t("subs.prefixPlaceholder")}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 md:col-span-1"
           />
           <div className="flex flex-wrap items-center justify-between gap-3 md:col-span-6">
@@ -114,38 +114,38 @@ export const SubscriptionsPage: React.FC<{
                 onChange={(e) => setAutoApply(e.target.checked)}
                 className="h-4 w-4 accent-emerald-500"
               />
-              <span>Automatically apply pulled cloud configuration locally (honoring active Hosts Optimize / SNI Guard modes)</span>
+              <span>{t("subs.autoApplyLabel")}</span>
             </label>
             <button
               type="submit"
               className="rounded-lg bg-emerald-600 px-4 py-1.5 font-semibold text-white hover:bg-emerald-500"
             >
-              Save Subscription
+              {t("subs.saveBtn")}
             </button>
           </div>
         </form>
       </div>
 
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-        <h3 className="text-sm font-semibold mb-3">Configured Subscriptions ({subscriptions.length})</h3>
+        <h3 className="text-sm font-semibold mb-3">{t("subs.listTitle", { count: subscriptions.length })}</h3>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                <th className="py-2">On</th>
-                <th className="py-2">Subscription</th>
-                <th className="py-2">Cloud URL</th>
-                <th className="py-2">Policy</th>
-                <th className="py-2">Rules</th>
-                <th className="py-2">Last Sync</th>
-                <th className="py-2 text-right">Actions</th>
+                <th className="py-2">{t("common.on")}</th>
+                <th className="py-2">{t("subs.colSub")}</th>
+                <th className="py-2">{t("subs.colUrl")}</th>
+                <th className="py-2">{t("subs.colPolicy")}</th>
+                <th className="py-2">{t("subs.colRules")}</th>
+                <th className="py-2">{t("subs.colLastSync")}</th>
+                <th className="py-2 text-right">{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody>
               {subscriptions.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="py-6 text-center text-[var(--muted)]">
-                    No cloud subscriptions configured yet. Add an HTTP(S) subscription URL above to pull cloud rules automatically.
+                    {t("subs.empty")}
                   </td>
                 </tr>
               ) : (
@@ -170,28 +170,28 @@ export const SubscriptionsPage: React.FC<{
                       <div className="font-semibold">{sub.name || sub.id}</div>
                       <div className="text-[11px] text-[var(--muted)]">
                         {sub.id}
-                        {sub.groupPrefix ? ` · prefix: ${sub.groupPrefix}` : ""}
+                        {sub.groupPrefix ? ` · ${sub.groupPrefix}` : ""}
                       </div>
                     </td>
                     <td className="py-2.5 font-mono text-[11px] max-w-xs truncate" title={sub.url}>
                       {sub.url}
                     </td>
                     <td className="py-2.5">
-                      <div>{sub.updateIntervalSec > 0 ? `Every ${sub.updateIntervalSec}s` : "Manual"}</div>
-                      <div className="text-[11px] text-[var(--muted)]">{sub.autoApply ? "Auto-Apply" : "Pull Only"}</div>
+                      <div>{sub.updateIntervalSec > 0 ? t("subs.everySec", { sec: sub.updateIntervalSec }) : t("subs.manual")}</div>
+                      <div className="text-[11px] text-[var(--muted)]">{sub.autoApply ? t("subs.autoApplyBadge") : t("subs.pullOnlyBadge")}</div>
                     </td>
                     <td className="py-2.5 font-semibold">{sub.ruleCount ?? 0}</td>
                     <td className="py-2.5">
                       {sub.lastError ? (
                         <span className="rounded-full bg-red-500/20 px-2 py-0.5 text-[11px] text-red-300" title={sub.lastError}>
-                          Error: {sub.lastError.slice(0, 36)}
+                          {sub.lastError.slice(0, 36)}
                         </span>
                       ) : sub.lastSuccessAt ? (
                         <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300">
                           {sub.lastSuccessAt.slice(0, 19).replace("T", " ")}
                         </span>
                       ) : (
-                        <span className="text-[var(--muted)]">Never synced</span>
+                        <span className="text-[var(--muted)]">{t("subs.neverSynced")}</span>
                       )}
                     </td>
                     <td className="py-2.5 text-right space-x-1.5 whitespace-nowrap">
@@ -202,7 +202,7 @@ export const SubscriptionsPage: React.FC<{
                           try {
                             const res = await desktopApi.syncSubscription(sub.id, true, false);
                             await onRefresh();
-                            onNotify(`Synced ${res.subscriptionId}: ${res.ruleCount} rules (applied=${res.applied})`);
+                            onNotify(t("toast.subSyncedOne", { id: res.subscriptionId, count: res.ruleCount, applied: res.applied }));
                           } catch (err) {
                             onNotify(String(err), true);
                           } finally {
@@ -211,7 +211,7 @@ export const SubscriptionsPage: React.FC<{
                         }}
                         className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                       >
-                        Sync Now
+                        {t("subs.syncNow")}
                       </button>
                       <button
                         disabled={busyId !== null}
@@ -219,14 +219,14 @@ export const SubscriptionsPage: React.FC<{
                           try {
                             await desktopApi.deleteSubscription(sub.id, true);
                             await onRefresh();
-                            onNotify(`Deleted subscription ${sub.id}`);
+                            onNotify(t("toast.subDeleted", { id: sub.id }));
                           } catch (err) {
                             onNotify(String(err), true);
                           }
                         }}
                         className="rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/25 disabled:opacity-50"
                       >
-                        Delete
+                        {t("common.delete")}
                       </button>
                     </td>
                   </tr>

@@ -1,21 +1,42 @@
 use crate::core_client::CoreClient;
+use crate::i18n::Locale;
 use reqwest::Method;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager};
 
-pub fn setup_tray(app: &AppHandle, core: CoreClient) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "open", "Open NetworkHelper Desktop", true, None::<&str>)?;
-    let optimize = MenuItem::with_id(app, "optimize", "Quick Probe & Optimize", true, None::<&str>)?;
-    let restore = MenuItem::with_id(app, "restore", "Restore Hosts", true, None::<&str>)?;
+pub const MAIN_TRAY_ID: &str = "main-tray";
+
+fn build_tray_menu(app: &AppHandle, locale: Locale) -> tauri::Result<Menu<tauri::Wry>> {
+    let s = locale.tray_strings();
+    let show = MenuItem::with_id(app, "open", s.open, true, None::<&str>)?;
+    let optimize = MenuItem::with_id(app, "optimize", s.optimize, true, None::<&str>)?;
+    let restore = MenuItem::with_id(app, "restore", s.restore, true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Desktop UI (Core Keeps Running)", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", s.quit, true, None::<&str>)?;
 
-    let menu = Menu::with_items(app, &[&show, &sep, &optimize, &restore, &sep, &quit])?;
+    Menu::with_items(app, &[&show, &sep, &optimize, &restore, &sep, &quit])
+}
 
-    let mut builder = TrayIconBuilder::new()
+pub fn update_tray_locale(app: &AppHandle, locale_tag: &str) -> Result<(), String> {
+    let locale = Locale::from_tag(locale_tag);
+    let s = locale.tray_strings();
+    if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
+        let menu = build_tray_menu(app, locale).map_err(|e| e.to_string())?;
+        tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        let _ = tray.set_tooltip(Some(s.tooltip));
+    }
+    Ok(())
+}
+
+pub fn setup_tray(app: &AppHandle, core: CoreClient) -> tauri::Result<()> {
+    let initial_locale = Locale::detect_system();
+    let s = initial_locale.tray_strings();
+    let menu = build_tray_menu(app, initial_locale)?;
+
+    let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
         .menu(&menu)
-        .tooltip("NetworkHelper Desktop");
+        .tooltip(s.tooltip);
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());

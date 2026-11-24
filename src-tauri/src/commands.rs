@@ -1,12 +1,26 @@
 use crate::core_client::{CoreClient, EndpointConfig};
+use crate::i18n::Locale;
 use crate::service_bridge::{ServiceBridge, ServiceBridgeStatus};
+use crate::tray::update_tray_locale;
 use reqwest::Method;
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 pub struct AppState {
     pub core: CoreClient,
     pub service: ServiceBridge,
+}
+
+#[tauri::command]
+pub async fn set_ui_locale(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    locale: String,
+) -> Result<String, String> {
+    let normalized = Locale::from_tag(&locale).as_str().to_string();
+    state.core.set_locale(&normalized).await;
+    update_tray_locale(&app, &normalized)?;
+    Ok(normalized)
 }
 
 #[tauri::command]

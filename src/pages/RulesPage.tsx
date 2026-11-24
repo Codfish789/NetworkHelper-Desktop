@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Plus, Trash2, Download, Upload, Search } from "lucide-react";
 import type { Rule, RuleGroup } from "../types/api";
 import { desktopApi } from "../lib/bridge";
+import { useI18n } from "../i18n";
 
 interface Props {
   rules: Rule[];
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify }) => {
+  const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [adding, setAdding] = useState(false);
@@ -46,7 +48,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
     try {
       await desktopApi.toggleGroup(group, enabled);
       await onRefresh();
-      onNotify(`Group '${group}' ${enabled ? "enabled" : "disabled"}`);
+      onNotify(t("toast.groupUpdated", { group }));
     } catch (e) {
       onNotify(String(e), true);
     }
@@ -68,7 +70,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
       setAdding(false);
       setNewRule({ id: "", name: "", group: "Custom", domains: "", staticIPs: "" });
       await onRefresh();
-      onNotify("Custom rule saved");
+      onNotify(t("toast.ruleSaved"));
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -85,7 +87,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
       setImporting(false);
       setPackText("");
       await onRefresh();
-      onNotify("Rule pack imported");
+      onNotify(t("toast.packImported"));
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -116,7 +118,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search rules or domains..."
+                placeholder={t("rules.searchPlaceholder")}
                 className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] pl-8 pr-3 py-1.5 text-xs w-60"
               />
             </div>
@@ -130,7 +132,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
                     : "border-[var(--border)] bg-[var(--surface-alt)] text-[var(--muted)]"
                 }`}
               >
-                {f.toUpperCase()}
+                {f === "all" ? t("common.all") : f === "enabled" ? t("common.enabled") : t("common.disabled")}
               </button>
             ))}
           </div>
@@ -139,30 +141,30 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
               onClick={() => setAdding((v) => !v)}
               className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
             >
-              <Plus className="h-3.5 w-3.5" /> Add Rule
+              <Plus className="h-3.5 w-3.5" /> {t("rules.addRule")}
             </button>
             <button
               onClick={() => setImporting((v) => !v)}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold"
             >
-              <Upload className="h-3.5 w-3.5" /> Import Pack
+              <Upload className="h-3.5 w-3.5" /> {t("rules.importPack")}
             </button>
             <button
               onClick={handleExport}
               className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold"
             >
-              <Download className="h-3.5 w-3.5" /> Export YAML
+              <Download className="h-3.5 w-3.5" /> {t("rules.exportYaml")}
             </button>
           </div>
         </div>
 
         {adding && (
           <form onSubmit={submitNewRule} className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-emerald-500/30 bg-[var(--surface-alt)] p-3 md:grid-cols-5">
-            <input required placeholder="id (kebab-case)" value={newRule.id} onChange={(e) => setNewRule({ ...newRule, id: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
-            <input placeholder="Display Name" value={newRule.name} onChange={(e) => setNewRule({ ...newRule, name: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
-            <input placeholder="Group" value={newRule.group} onChange={(e) => setNewRule({ ...newRule, group: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
-            <input required placeholder="domains (a.com, b.com)" value={newRule.domains} onChange={(e) => setNewRule({ ...newRule, domains: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
-            <button type="submit" className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">Save Rule</button>
+            <input required placeholder={t("rules.idPlaceholder")} value={newRule.id} onChange={(e) => setNewRule({ ...newRule, id: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
+            <input placeholder={t("rules.namePlaceholder")} value={newRule.name} onChange={(e) => setNewRule({ ...newRule, name: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
+            <input placeholder={t("rules.groupPlaceholder")} value={newRule.group} onChange={(e) => setNewRule({ ...newRule, group: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
+            <input required placeholder={t("rules.domainsPlaceholder")} value={newRule.domains} onChange={(e) => setNewRule({ ...newRule, domains: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
+            <button type="submit" className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">{t("rules.saveRule")}</button>
           </form>
         )}
 
@@ -172,10 +174,10 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
               rows={4}
               value={packText}
               onChange={(e) => setPackText(e.target.value)}
-              placeholder="Paste YAML/JSON rule pack content or an https:// pack URL..."
+              placeholder={t("rules.importPlaceholder")}
               className="w-full rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-xs font-mono"
             />
-            <button onClick={handleImport} className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">Import Now</button>
+            <button onClick={handleImport} className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">{t("rules.importNow")}</button>
           </div>
         )}
 
@@ -184,8 +186,8 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
             <div key={g.name} className="flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-2.5 py-1 text-xs">
               <span className="font-medium">{g.name}</span>
               <span className="text-[var(--muted)]">({g.enabled}/{g.total})</span>
-              <button onClick={() => toggleGroup(g.name, true)} className="text-emerald-400 hover:underline ml-1">On</button>
-              <button onClick={() => toggleGroup(g.name, false)} className="text-amber-400 hover:underline">Off</button>
+              <button onClick={() => toggleGroup(g.name, true)} className="text-emerald-400 hover:underline ml-1">{t("common.on")}</button>
+              <button onClick={() => toggleGroup(g.name, false)} className="text-amber-400 hover:underline">{t("common.off")}</button>
             </div>
           ))}
         </div>
@@ -194,11 +196,11 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                <th className="py-2 pr-3">Enabled</th>
-                <th className="py-2 pr-3">Rule</th>
-                <th className="py-2 pr-3">Group</th>
-                <th className="py-2 pr-3">Domains</th>
-                <th className="py-2 text-right">Actions</th>
+                <th className="py-2 pr-3">{t("common.enabled")}</th>
+                <th className="py-2 pr-3">{t("common.rule")}</th>
+                <th className="py-2 pr-3">{t("common.group")}</th>
+                <th className="py-2 pr-3">{t("common.domains")}</th>
+                <th className="py-2 text-right">{t("common.actions")}</th>
               </tr>
             </thead>
             <tbody>
@@ -222,13 +224,13 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
                         try {
                           await desktopApi.deleteRule(r.id);
                           await onRefresh();
-                          onNotify(`Deleted rule ${r.id}`);
+                          onNotify(t("toast.ruleDeleted", { id: r.id }));
                         } catch (e) {
                           onNotify(String(e), true);
                         }
                       }}
                       className="text-red-400 hover:text-red-300 p-1"
-                      title="Delete rule"
+                      title={t("rules.deleteTooltip")}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>

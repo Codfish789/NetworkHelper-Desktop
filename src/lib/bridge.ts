@@ -24,6 +24,7 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const desktopApi = {
+  setUiLocale: (locale: string) => call<string>("set_ui_locale", { locale }),
   getCoreEndpoint: () => call<EndpointConfig>("get_core_endpoint"),
   setCoreEndpoint: (httpUrl: string, secret?: string, mode?: string) =>
     call<EndpointConfig>("set_core_endpoint", { httpUrl, secret, mode }),

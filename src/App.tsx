@@ -16,7 +16,7 @@ import {
   Languages,
 } from "lucide-react";
 import { desktopApi } from "./lib/bridge";
-import { translate, type Locale } from "./i18n";
+import { SUPPORTED_LOCALES, useI18n, type Locale, type MessageKey } from "./i18n";
 import type {
   ApplyPlan,
   CoreSnapshot,
@@ -53,25 +53,23 @@ type NavKey =
   | "logs"
   | "settings";
 
-const NAV_ITEMS: { key: NavKey; icon: React.ComponentType<{ className?: string }> }[] = [
-  { key: "overview", icon: Activity },
-  { key: "rules", icon: ListChecks },
-  { key: "subscriptions", icon: CloudDownload },
-  { key: "results", icon: Gauge },
-  { key: "resolvers", icon: Globe },
-  { key: "proxy", icon: Shield },
-  { key: "scheduler", icon: Clock },
-  { key: "service", icon: ServerCog },
-  { key: "doctor", icon: Stethoscope },
-  { key: "logs", icon: Terminal },
-  { key: "settings", icon: Settings },
+const NAV_ITEMS: { key: NavKey; labelKey: MessageKey; icon: React.ComponentType<{ className?: string }> }[] = [
+  { key: "overview", labelKey: "nav.overview", icon: Activity },
+  { key: "rules", labelKey: "nav.rules", icon: ListChecks },
+  { key: "subscriptions", labelKey: "nav.subscriptions", icon: CloudDownload },
+  { key: "results", labelKey: "nav.results", icon: Gauge },
+  { key: "resolvers", labelKey: "nav.resolvers", icon: Globe },
+  { key: "proxy", labelKey: "nav.proxy", icon: Shield },
+  { key: "scheduler", labelKey: "nav.scheduler", icon: Clock },
+  { key: "service", labelKey: "nav.service", icon: ServerCog },
+  { key: "doctor", labelKey: "nav.doctor", icon: Stethoscope },
+  { key: "logs", labelKey: "nav.logs", icon: Terminal },
+  { key: "settings", labelKey: "nav.settings", icon: Settings },
 ];
 
 export default function App() {
+  const { locale, setPreference, t } = useI18n();
   const [nav, setNav] = useState<NavKey>("overview");
-  const [locale, setLocale] = useState<Locale>(() =>
-    navigator.language.startsWith("zh") ? "zh" : "en"
-  );
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [connected, setConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<CoreSnapshot | null>(null);
@@ -85,8 +83,8 @@ export default function App() {
 
   const notify = useCallback((msg: string, err = false) => {
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-4), { id, msg, err }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    setToasts((prev) => [...prev.slice(-4), { id, msg, err }]);
+    setTimeout(() => setToasts((prev) => prev.filter((x) => x.id !== id)), 4000);
   }, []);
 
   const refreshAll = useCallback(async () => {
@@ -112,6 +110,11 @@ export default function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // Synchronize active UI locale with Rust shell (Accept-Language + native System Tray)
+  useEffect(() => {
+    desktopApi.setUiLocale(locale).catch(() => {});
+  }, [locale]);
 
   useEffect(() => {
     refreshAll();
@@ -139,8 +142,35 @@ export default function App() {
     };
   }, [refreshAll]);
 
-  const t = (k: string) => translate(locale, k);
+  const handleLocaleSwitch = async (nextLocale: Locale) => {
+    setPreference(nextLocale);
+    try {
+      await desktopApi.setUiLocale(nextLocale);
+    } catch {}
+    if (snapshot) {
+      try {
+        await desktopApi.patchConfig({ expectedVersion: snapshot.configVersion, language: nextLocale });
+      } catch {}
+    }
+    if (nav === "doctor") {
+      try {
+        setDoctor(await desktopApi.doctor());
+      } catch {}
+    }
+    const meta = SUPPORTED_LOCALES.find((l) => l.code === nextLocale);
+    notify(t("toast.langUpdated", { name: meta?.nativeName ?? nextLocale }));
+  };
+
   const activeJob = snapshot?.activeJob;
+  const effectiveMode = snapshot?.modes?.effectiveMode;
+  const modeLabelKey = (
+    effectiveMode === "hosts_optimize" ||
+    effectiveMode === "sni_guard" ||
+    effectiveMode === "combined" ||
+    effectiveMode === "disabled"
+      ? `modes.label.${effectiveMode}`
+      : null
+  ) as MessageKey | null;
 
   return (
     <div className="flex h-screen overflow-hidden bg-[var(--bg)] text-[var(--text)]">
@@ -153,13 +183,13 @@ export default function App() {
           <div className="min-w-0">
             <div className="text-sm font-bold leading-tight">NetworkHelper</div>
             <div className="truncate text-[11px] text-emerald-300/75">
-              {connected && snapshot ? `Core v${snapshot.info.version}` : t("disconnected")}
+              {connected && snapshot ? `Core v${snapshot.info.version}` : t("chrome.disconnected")}
             </div>
           </div>
         </div>
 
         <nav className="flex-1 space-y-1 overflow-y-auto">
-          {NAV_ITEMS.map(({ key, icon: Icon }) => (
+          {NAV_ITEMS.map(({ key, labelKey, icon: Icon }) => (
             <button
               key={key}
               onClick={async () => {
@@ -178,7 +208,7 @@ export default function App() {
               }`}
             >
               <Icon className="h-4 w-4 shrink-0" />
-              <span>{t(key)}</span>
+              <span>{t(labelKey)}</span>
             </button>
           ))}
         </nav>
@@ -186,23 +216,33 @@ export default function App() {
         <div className="mt-4 space-y-2 border-t border-[#1a3832] pt-3">
           <div className="rounded-full bg-white/5 px-2.5 py-1 text-center text-[11px] text-emerald-200/80">
             {serviceStatus?.serviceModeActive
-              ? t("serviceModeActive")
+              ? t("chrome.serviceModeActive")
               : serviceStatus?.sidecarRunning
-              ? t("sidecarModeActive")
+              ? t("chrome.sidecarModeActive")
               : connected
-              ? "External Core"
-              : t("disconnected")}
+              ? t("chrome.externalCore")
+              : t("chrome.disconnected")}
           </div>
           <div className="flex gap-1.5">
-            <button
-              onClick={() => setLocale((l) => (l === "en" ? "zh" : "en"))}
-              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-white/15 py-1.5 text-[11px] hover:bg-white/10"
-            >
-              <Languages className="h-3.5 w-3.5" /> {locale === "en" ? "中文" : "EN"}
-            </button>
+            <div className="relative flex flex-1 items-center rounded-lg border border-white/15 bg-white/5 px-1.5">
+              <Languages className="h-3.5 w-3.5 shrink-0 text-emerald-200/80" />
+              <select
+                aria-label="Language"
+                value={locale}
+                onChange={(e) => handleLocaleSwitch(e.target.value as Locale)}
+                className="w-full bg-transparent py-1.5 pl-1 text-[11px] text-emerald-50 focus:outline-none cursor-pointer"
+              >
+                {SUPPORTED_LOCALES.map((opt) => (
+                  <option key={opt.code} value={opt.code} className="bg-[#0e1f1c] text-emerald-50">
+                    {opt.nativeName}
+                  </option>
+                ))}
+              </select>
+            </div>
             <button
               onClick={() => setTheme((th) => (th === "dark" ? "light" : "dark"))}
-              className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-white/15 py-1.5 text-[11px] hover:bg-white/10"
+              className="flex items-center justify-center rounded-lg border border-white/15 px-2.5 py-1.5 text-[11px] hover:bg-white/10"
+              aria-label="Toggle theme"
             >
               {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </button>
@@ -215,37 +255,37 @@ export default function App() {
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-6 py-3.5">
           <div className="flex items-center gap-2 text-xs">
             <span className="rounded-full border border-emerald-500/35 bg-[var(--surface-alt)] px-3 py-1 font-semibold text-emerald-300">
-              MODE: {snapshot?.modes?.effectiveMode ? snapshot.modes.effectiveMode.replace("_", " ").toUpperCase() : "--"}
+              {t("chrome.modePrefix")}: {modeLabelKey ? t(modeLabelKey) : "--"}
             </span>
             <span className={`rounded-full border px-3 py-1 font-semibold ${snapshot?.hosts.writable ? "border-emerald-500/40 text-emerald-400" : "border-amber-500/40 text-amber-300"}`}>
-              HOSTS: {snapshot ? `${snapshot.hosts.entryCount} (${snapshot.hosts.writable ? "WRITABLE" : "READ-ONLY"})` : "--"}
+              {t("chrome.hostsPrefix")}: {snapshot ? `${snapshot.hosts.entryCount} (${snapshot.hosts.writable ? t("chrome.writable") : t("chrome.readonly")})` : "--"}
             </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => desktopApi.startHealth().then(() => notify("Health check started")).catch((e) => notify(String(e), true))}
+              onClick={() => desktopApi.startHealth().then(() => notify(t("toast.healthStarted"))).catch((e) => notify(String(e), true))}
               className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold hover:opacity-90"
             >
-              {t("healthCheck")}
+              {t("chrome.healthCheck")}
             </button>
             <button
-              onClick={() => desktopApi.startProbe(false, false).then(() => notify("Probe started")).catch((e) => notify(String(e), true))}
+              onClick={() => desktopApi.startProbe(false, false).then(() => notify(t("toast.probeStarted"))).catch((e) => notify(String(e), true))}
               className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold hover:opacity-90"
             >
-              {t("probeOnly")}
+              {t("chrome.probeOnly")}
             </button>
             <button
-              onClick={() => desktopApi.startPreview(false, false).then(() => notify("Generating hosts diff preview...")).catch((e) => notify(String(e), true))}
+              onClick={() => desktopApi.startPreview(false, false).then(() => notify(t("toast.previewStarted"))).catch((e) => notify(String(e), true))}
               className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
             >
-              {t("previewApply")}
+              {t("chrome.previewApply")}
             </button>
             <button
-              onClick={() => desktopApi.restoreHosts(false).then(() => { refreshAll(); notify("Hosts restored"); }).catch((e) => notify(String(e), true))}
+              onClick={() => desktopApi.restoreHosts(false).then(() => { refreshAll(); notify(t("toast.hostsRestored")); }).catch((e) => notify(String(e), true))}
               className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/25"
             >
-              {t("restoreHosts")}
+              {t("chrome.restoreHosts")}
             </button>
           </div>
         </header>
@@ -265,7 +305,7 @@ export default function App() {
               onClick={() => desktopApi.cancelJob(activeJob.jobId).catch((e) => notify(String(e), true))}
               className="rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-300"
             >
-              {t("cancel")}
+              {t("chrome.cancel")}
             </button>
           </div>
         )}
@@ -275,12 +315,10 @@ export default function App() {
             <ServicePage serviceStatus={serviceStatus} endpoint={endpoint} onRefresh={refreshAll} onNotify={notify} />
           ) : !snapshot ? (
             <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-8 text-center space-y-3">
-              <h2 className="text-base font-semibold">NetworkHelper-Core is not connected</h2>
-              <p className="text-xs text-[var(--muted)]">
-                Open the <strong>System Service</strong> tab to install &amp; start privileged Service Mode (recommended) or launch User Sidecar Mode.
-              </p>
+              <h2 className="text-base font-semibold">{t("chrome.notConnectedTitle")}</h2>
+              <p className="text-xs text-[var(--muted)]">{t("chrome.notConnectedDesc")}</p>
               <button onClick={() => setNav("service")} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">
-                Open System Service Manager
+                {t("chrome.openServiceMgr")}
               </button>
             </div>
           ) : nav === "overview" ? (
@@ -312,20 +350,25 @@ export default function App() {
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]">
             <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-              <h3 className="text-sm font-semibold">Confirm Hosts Optimization Plan ({previewPlan.planId})</h3>
+              <h3 className="text-sm font-semibold">{t("preview.title", { id: previewPlan.planId })}</h3>
               <button onClick={() => setPreviewPlan(null)} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
             </div>
             <div className="overflow-y-auto p-5 text-xs space-y-3">
               <div className="text-[var(--muted)]">
-                Added: <strong className="text-emerald-400">{previewPlan.summary.added}</strong> ·
-                Replaced: <strong className="text-amber-300">{previewPlan.summary.replaced}</strong> ·
-                Removed: <strong className="text-red-400">{previewPlan.summary.removed}</strong> ·
-                Unchanged: <strong>{previewPlan.summary.unchanged}</strong>
+                {t("preview.summary", {
+                  added: previewPlan.summary.added,
+                  replaced: previewPlan.summary.replaced,
+                  removed: previewPlan.summary.removed,
+                  unchanged: previewPlan.summary.unchanged,
+                })}
               </div>
               <table className="w-full text-left">
                 <thead>
                   <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                    <th className="py-1.5">Action</th><th className="py-1.5">Domain</th><th className="py-1.5">Current IP</th><th className="py-1.5">Planned IP</th>
+                    <th className="py-1.5">{t("common.action")}</th>
+                    <th className="py-1.5">{t("common.domain")}</th>
+                    <th className="py-1.5">{t("common.currentIp")}</th>
+                    <th className="py-1.5">{t("common.plannedIp")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -341,21 +384,23 @@ export default function App() {
               </table>
             </div>
             <div className="flex justify-end gap-2 border-t border-[var(--border)] px-5 py-3">
-              <button onClick={() => setPreviewPlan(null)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-1.5 text-xs font-semibold">Cancel</button>
+              <button onClick={() => setPreviewPlan(null)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-1.5 text-xs font-semibold">
+                {t("common.cancel")}
+              </button>
               <button
                 onClick={async () => {
                   try {
                     await desktopApi.commitPreview(previewPlan.planId);
                     setPreviewPlan(null);
                     await refreshAll();
-                    notify("Hosts optimization committed cleanly!");
+                    notify(t("toast.hostsCommitted"));
                   } catch (e) {
                     notify(String(e), true);
                   }
                 }}
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
-                Commit Changes to Hosts
+                {t("preview.commitBtn")}
               </button>
             </div>
           </div>

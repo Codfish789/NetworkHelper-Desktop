@@ -40,6 +40,7 @@ struct EndpointFile {
 pub struct CoreClient {
     http: reqwest::Client,
     endpoint: Arc<RwLock<EndpointConfig>>,
+    locale: Arc<RwLock<String>>,
 }
 
 impl CoreClient {
@@ -49,10 +50,22 @@ impl CoreClient {
             .build()
             .expect("build reqwest client");
         let initial = Self::discover_endpoint().unwrap_or_default();
+        let initial_locale = crate::i18n::Locale::detect_system().as_str().to_string();
         Self {
             http,
             endpoint: Arc::new(RwLock::new(initial)),
+            locale: Arc::new(RwLock::new(initial_locale)),
         }
+    }
+
+    pub async fn set_locale(&self, locale: &str) {
+        let normalized = crate::i18n::Locale::from_tag(locale).as_str().to_string();
+        let mut w = self.locale.write().await;
+        *w = normalized;
+    }
+
+    pub async fn get_locale(&self) -> String {
+        self.locale.read().await.clone()
     }
 
     /// Discovers core-endpoint.json prioritizing SYSTEM service data directory, then user data directory.
@@ -139,9 +152,13 @@ impl CoreClient {
         body: Option<Value>,
     ) -> Result<Value, String> {
         let ep = self.get_endpoint().await;
+        let loc = self.get_locale().await;
         let url = format!("{}{}", ep.http_url.trim_end_matches('/'), path);
         let mut req = self.http.request(method.clone(), &url);
         req = req.header("Accept", "application/json");
+        if !loc.is_empty() {
+            req = req.header("Accept-Language", loc);
+        }
         if method != Method::GET && method != Method::HEAD {
             req = req.header("X-NH-Control", "1");
         }

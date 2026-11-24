@@ -1,12 +1,14 @@
 import React, { useState } from "react";
 import type { CoreSnapshot, DoctorReport, LogEntry, ResolverNodeResult } from "../types/api";
 import { desktopApi } from "../lib/bridge";
+import { SUPPORTED_LOCALES, useI18n, type LanguagePreference, type MessageKey } from "../i18n";
 
 export const OverviewPage: React.FC<{
   snapshot: CoreSnapshot;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ snapshot, onRefresh, onNotify }) => {
+  const { t } = useI18n();
   const enabledRules = snapshot.rules.filter((r) => r.enabled).length;
   const modes = snapshot.modes ?? { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
 
@@ -18,24 +20,31 @@ export const OverviewPage: React.FC<{
         sniGuard,
       });
       await onRefresh();
-      onNotify(`Modes updated (${hostsOptimize && sniGuard ? "Hosts Optimize + SNI Guard" : hostsOptimize ? "Hosts Optimize" : sniGuard ? "SNI Guard" : "Disabled"})`);
+      onNotify(t("toast.modesUpdated"));
     } catch (e) {
       onNotify(String(e), true);
     }
   }
+
+  const modeLabelKey = (
+    modes.effectiveMode === "hosts_optimize" ||
+    modes.effectiveMode === "sni_guard" ||
+    modes.effectiveMode === "combined" ||
+    modes.effectiveMode === "disabled"
+      ? `modes.label.${modes.effectiveMode}`
+      : "modes.label.hosts_optimize"
+  ) as MessageKey;
 
   return (
     <div className="space-y-5">
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
-            <h3 className="text-sm font-semibold">Operating Modes</h3>
-            <p className="text-xs text-[var(--muted)]">
-              Enable Hosts Optimize for fastest-IP acceleration, SNI Guard for anti-SNI blocking, or both together.
-            </p>
+            <h3 className="text-sm font-semibold">{t("modes.title")}</h3>
+            <p className="text-xs text-[var(--muted)]">{t("modes.subtitle")}</p>
           </div>
           <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300 uppercase">
-            {modes.effectiveMode.replace("_", " ")}
+            {t(modeLabelKey)}
           </span>
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
@@ -47,11 +56,9 @@ export const OverviewPage: React.FC<{
               className="mt-0.5 h-4 w-4 accent-emerald-500"
             />
             <div>
-              <div className="text-xs font-semibold">Hosts Optimize</div>
+              <div className="text-xs font-semibold">{t("modes.hostsOptimize")}</div>
               <div className="text-[11px] text-[var(--muted)] mt-0.5">
-                {modes.sniGuard
-                  ? "Probes & ranks fastest upstream edge IPs for the local SNI Guard proxy."
-                  : "Modifies hosts file directly to point domains to the fastest verified IP."}
+                {modes.sniGuard ? t("modes.hostsOptimizeCombined") : t("modes.hostsOptimizeOnly")}
               </div>
             </div>
           </label>
@@ -63,11 +70,9 @@ export const OverviewPage: React.FC<{
               className="mt-0.5 h-4 w-4 accent-emerald-500"
             />
             <div>
-              <div className="text-xs font-semibold">SNI Guard</div>
+              <div className="text-xs font-semibold">{t("modes.sniGuard")}</div>
               <div className="text-[11px] text-[var(--muted)] mt-0.5">
-                {modes.hostsOptimize
-                  ? "Applies anti-SNI blocking via local loopback TLS proxy on top of optimized IPs."
-                  : "Performs anti-SNI blocking only (no latency probing or IP acceleration)."}
+                {modes.hostsOptimize ? t("modes.sniGuardCombined") : t("modes.sniGuardOnly")}
               </div>
             </div>
           </label>
@@ -75,26 +80,26 @@ export const OverviewPage: React.FC<{
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <KpiCard label="Managed Hosts Entries" value={String(snapshot.hosts.entryCount)} sub={snapshot.hosts.path} />
-        <KpiCard label="Enabled Rules" value={`${enabledRules} / ${snapshot.rules.length}`} sub={`${snapshot.groups.length} groups`} />
-        <KpiCard label="Local MITM Proxy" value={snapshot.proxy.running ? "Running" : "Stopped"} sub={`${snapshot.proxy.listen} (${snapshot.proxy.sniMode})`} />
-        <KpiCard label="Dual-Cycle Scheduler" value={snapshot.scheduler.running ? "Running" : "Stopped"} sub={`Runs: ${snapshot.scheduler.runCount} · Health: ${snapshot.scheduler.healthCount}`} />
+        <KpiCard label={t("overview.kpiHosts")} value={String(snapshot.hosts.entryCount)} sub={snapshot.hosts.path} />
+        <KpiCard label={t("overview.kpiRules")} value={`${enabledRules} / ${snapshot.rules.length}`} sub={t("overview.groupsCount", { count: snapshot.groups.length })} />
+        <KpiCard label={t("overview.kpiProxy")} value={snapshot.proxy.running ? t("common.running") : t("common.stopped")} sub={`${snapshot.proxy.listen} (${snapshot.proxy.sniMode})`} />
+        <KpiCard label={t("overview.kpiScheduler")} value={snapshot.scheduler.running ? t("common.running") : t("common.stopped")} sub={t("overview.schedSub", { runs: snapshot.scheduler.runCount, health: snapshot.scheduler.healthCount })} />
       </div>
 
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-        <h3 className="text-sm font-semibold mb-3">Active Managed Hosts Mappings</h3>
+        <h3 className="text-sm font-semibold mb-3">{t("overview.activeHostsTitle")}</h3>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                <th className="py-2">Domain</th>
-                <th className="py-2">IP Address</th>
-                <th className="py-2">Rule ID</th>
+                <th className="py-2">{t("common.domain")}</th>
+                <th className="py-2">{t("common.ipAddress")}</th>
+                <th className="py-2">{t("common.ruleId")}</th>
               </tr>
             </thead>
             <tbody>
               {(snapshot.hosts.entries ?? []).length === 0 ? (
-                <tr><td colSpan={3} className="py-4 text-[var(--muted)]">No managed entries active yet. Use Preview &amp; Apply in the top bar.</td></tr>
+                <tr><td colSpan={3} className="py-4 text-[var(--muted)]">{t("overview.emptyHosts")}</td></tr>
               ) : (
                 snapshot.hosts.entries.map((e) => (
                   <tr key={`${e.domain}-${e.ip}`} className="border-b border-[var(--border)]/60">
@@ -121,25 +126,26 @@ const KpiCard: React.FC<{ label: string; value: string; sub: string }> = ({ labe
 );
 
 export const ResultsPage: React.FC<{ snapshot: CoreSnapshot }> = ({ snapshot }) => {
+  const { t } = useI18n();
   const results = snapshot.lastResults ?? [];
   return (
     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-      <h3 className="text-sm font-semibold mb-3">Probe Results &amp; SNI Diagnostics ({results.length})</h3>
+      <h3 className="text-sm font-semibold mb-3">{t("results.title", { count: results.length })}</h3>
       <div className="overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-              <th className="py-2">Rule</th>
-              <th className="py-2">Status</th>
-              <th className="py-2">Selected IP</th>
-              <th className="py-2">Latency</th>
-              <th className="py-2">Jitter</th>
-              <th className="py-2">Diagnostics</th>
+              <th className="py-2">{t("common.rule")}</th>
+              <th className="py-2">{t("common.status")}</th>
+              <th className="py-2">{t("results.selectedIp")}</th>
+              <th className="py-2">{t("common.latency")}</th>
+              <th className="py-2">{t("common.jitter")}</th>
+              <th className="py-2">{t("common.diagnostics")}</th>
             </tr>
           </thead>
           <tbody>
             {results.length === 0 ? (
-              <tr><td colSpan={6} className="py-4 text-[var(--muted)]">Run Probe Only or Preview &amp; Apply to gather telemetry.</td></tr>
+              <tr><td colSpan={6} className="py-4 text-[var(--muted)]">{t("results.empty")}</td></tr>
             ) : (
               results.map((r) => (
                 <tr key={r.ruleId} className="border-b border-[var(--border)]/60">
@@ -167,6 +173,7 @@ export const ResolversPage: React.FC<{
   benchResults: ResolverNodeResult[];
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ benchResults, onNotify }) => {
+  const { t } = useI18n();
   const [domain, setDomain] = useState("store.steampowered.com");
   return (
     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
@@ -176,25 +183,30 @@ export const ResolversPage: React.FC<{
           onClick={async () => {
             try {
               await desktopApi.startResolvers(domain);
-              onNotify("DNS resolver benchmark started");
+              onNotify(t("toast.benchStarted"));
             } catch (e) {
               onNotify(String(e), true);
             }
           }}
           className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white"
         >
-          Benchmark All Resolvers
+          {t("resolvers.benchBtn")}
         </button>
       </div>
       <table className="w-full text-left text-xs">
         <thead>
           <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-            <th className="py-2">Name</th><th className="py-2">Type</th><th className="py-2">Address</th><th className="py-2">Status</th><th className="py-2">Latency</th><th className="py-2">Output</th>
+            <th className="py-2">{t("common.name")}</th>
+            <th className="py-2">{t("common.type")}</th>
+            <th className="py-2">{t("common.address")}</th>
+            <th className="py-2">{t("common.status")}</th>
+            <th className="py-2">{t("common.latency")}</th>
+            <th className="py-2">{t("common.output")}</th>
           </tr>
         </thead>
         <tbody>
           {benchResults.length === 0 ? (
-            <tr><td colSpan={6} className="py-4 text-[var(--muted)]">Click Benchmark All Resolvers to measure DoH / DoT / UDP / System latency.</td></tr>
+            <tr><td colSpan={6} className="py-4 text-[var(--muted)]">{t("resolvers.empty")}</td></tr>
           ) : (
             benchResults.map((n, i) => (
               <tr key={i} className="border-b border-[var(--border)]/60">
@@ -218,6 +230,7 @@ export const SchedulerPage: React.FC<{
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ snapshot, onRefresh, onNotify }) => {
+  const { t } = useI18n();
   const [refreshSec, setRefreshSec] = useState(snapshot.scheduler.refreshIntervalSec);
   const [healthSec, setHealthSec] = useState(snapshot.scheduler.healthCheckSec);
 
@@ -268,7 +281,7 @@ export const SchedulerPage: React.FC<{
         },
       });
       await onRefresh();
-      onNotify("Scheduled IP-list auto-update settings saved");
+      onNotify(t("toast.ipupSaved"));
     } catch (e) {
       onNotify(String(e), true);
     }
@@ -279,56 +292,58 @@ export const SchedulerPage: React.FC<{
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 className="text-sm font-semibold">Scheduled IP-List Auto-Update &amp; Probe Attempts</h3>
-            <p className="text-xs text-[var(--muted)]">
-              Distribute scheduled IP-list refresh and probe attempts across a configurable time window (current cadence: 1 attempt every {computedSpacing}s).
-            </p>
+            <h3 className="text-sm font-semibold">{t("ipup.title")}</h3>
+            <p className="text-xs text-[var(--muted)]">{t("ipup.desc", { sec: computedSpacing })}</p>
           </div>
           <span className={`rounded-full border px-3 py-1 text-xs font-semibold ${ipu.running ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" : "border-[var(--border)] bg-[var(--surface-alt)] text-[var(--muted)]"}`}>
-            {ipu.running ? `RUNNING · ${ipu.attemptsInWindow}/${ipu.attemptsPerInterval} IN WINDOW` : "STOPPED"}
+            {ipu.running
+              ? t("ipup.runningBadge", { cur: ipu.attemptsInWindow, max: ipu.attemptsPerInterval })
+              : t("ipup.stoppedBadge")}
           </span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           <label className="space-y-1">
-            <span className="text-[var(--muted)]">Interval Window (sec)</span>
+            <span className="text-[var(--muted)]">{t("ipup.intervalLabel")}</span>
             <input type="number" min={1} value={ipInterval} onChange={(e) => setIpInterval(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <label className="space-y-1">
-            <span className="text-[var(--muted)]">Attempts per Interval (1..120)</span>
+            <span className="text-[var(--muted)]">{t("ipup.attemptsLabel")}</span>
             <input type="number" min={1} max={120} value={ipAttempts} onChange={(e) => setIpAttempts(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <label className="space-y-1">
-            <span className="text-[var(--muted)]">Retry Backoff (sec)</span>
+            <span className="text-[var(--muted)]">{t("ipup.backoffLabel")}</span>
             <input type="number" min={1} value={ipBackoff} onChange={(e) => setIpBackoff(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 flex flex-col justify-center">
-            <div className="text-[11px] text-[var(--muted)]">Total Attempts / Pool Size</div>
-            <div className="font-semibold">{ipu.totalAttempts} attempts · {ipu.lastPoolSize ?? snapshot.cloudflare.poolSize} IPs</div>
+            <div className="text-[11px] text-[var(--muted)]">{t("ipup.telemetryLabel")}</div>
+            <div className="font-semibold">
+              {t("ipup.telemetryVal", { attempts: ipu.totalAttempts, pool: ipu.lastPoolSize ?? snapshot.cloudflare.poolSize })}
+            </div>
           </div>
         </div>
 
         <div className="flex flex-wrap gap-4 text-xs">
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={ipEnabled} onChange={(e) => setIpEnabled(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>Enabled</span>
+            <span>{t("common.enabled")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={ipRefreshCF} onChange={(e) => setIpRefreshCF(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>Refresh Cloudflare Pool</span>
+            <span>{t("ipup.refreshCf")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={ipProbe} onChange={(e) => setIpProbe(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>Probe Enabled Rules on Attempt</span>
+            <span>{t("ipup.probeOnUpdate")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={ipApply} onChange={(e) => setIpApply(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>Auto-Apply Optimal IPs</span>
+            <span>{t("ipup.applyOnUpdate")}</span>
           </label>
         </div>
 
         <div className="space-y-1.5 text-xs">
-          <label className="block text-[var(--muted)]">Custom IP / CIDR Feed URLs (optional, one per line or comma-separated)</label>
+          <label className="block text-[var(--muted)]">{t("ipup.feedsLabel")}</label>
           <textarea
             rows={2}
             value={ipFeeds}
@@ -340,37 +355,37 @@ export const SchedulerPage: React.FC<{
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <button onClick={saveIPSchedule} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-semibold text-white hover:bg-emerald-500">
-            Save IP Schedule
+            {t("ipup.saveBtn")}
           </button>
           <button
             onClick={async () => {
               try {
                 await desktopApi.ipUpdateAction("run");
                 await onRefresh();
-                onNotify("IP-list update attempt completed");
+                onNotify(t("toast.ipupDone"));
               } catch (e) { onNotify(String(e), true); }
             }}
             className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 font-semibold"
           >
-            Run Attempt Now
+            {t("ipup.runNowBtn")}
           </button>
           <button
             onClick={async () => {
-              try { await desktopApi.ipUpdateAction("start"); await onRefresh(); onNotify("IP auto-update started"); }
+              try { await desktopApi.ipUpdateAction("start"); await onRefresh(); onNotify(t("toast.ipupStarted")); }
               catch (e) { onNotify(String(e), true); }
             }}
             className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-semibold text-emerald-300"
           >
-            Start
+            {t("common.start")}
           </button>
           <button
             onClick={async () => {
-              try { await desktopApi.ipUpdateAction("stop"); await onRefresh(); onNotify("IP auto-update stopped"); }
+              try { await desktopApi.ipUpdateAction("stop"); await onRefresh(); onNotify(t("toast.ipupStopped")); }
               catch (e) { onNotify(String(e), true); }
             }}
             className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 font-semibold text-red-300"
           >
-            Stop
+            {t("common.stop")}
           </button>
         </div>
 
@@ -388,33 +403,33 @@ export const SchedulerPage: React.FC<{
       </div>
 
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
-        <h3 className="text-sm font-semibold">Dual-Cycle Refresh &amp; Health-Check Scheduler</h3>
+        <h3 className="text-sm font-semibold">{t("sched.title")}</h3>
         <div className="flex flex-wrap items-center gap-3 text-xs">
-          <label>Refresh (sec): <input type="number" value={refreshSec} onChange={(e) => setRefreshSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
-          <label>Health Check (sec): <input type="number" value={healthSec} onChange={(e) => setHealthSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <label>{t("sched.refreshLabel")} <input type="number" value={refreshSec} onChange={(e) => setRefreshSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <label>{t("sched.healthLabel")} <input type="number" value={healthSec} onChange={(e) => setHealthSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
           <button
             onClick={async () => {
               try {
                 await desktopApi.schedulerAction("start", { refreshIntervalSec: refreshSec, healthCheckSec: healthSec });
                 await onRefresh();
-                onNotify("Scheduler started");
+                onNotify(t("toast.schedStarted"));
               } catch (e) { onNotify(String(e), true); }
             }}
             className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
           >
-            Start
+            {t("common.start")}
           </button>
           <button
             onClick={async () => {
               try {
                 await desktopApi.schedulerAction("stop");
                 await onRefresh();
-                onNotify("Scheduler stopped");
+                onNotify(t("toast.schedStopped"));
               } catch (e) { onNotify(String(e), true); }
             }}
             className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300"
           >
-            Stop
+            {t("common.stop")}
           </button>
         </div>
         <div className="space-y-1.5 text-xs">
@@ -433,65 +448,77 @@ export const SchedulerPage: React.FC<{
 export const DoctorPage: React.FC<{
   report: DoctorReport | null;
   onRun: () => Promise<void>;
-}> = ({ report, onRun }) => (
-  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
-    <div className="flex items-center justify-between">
-      <h3 className="text-sm font-semibold">Read-Only System Diagnostics (Doctor)</h3>
-      <button onClick={onRun} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white">Run Diagnostics</button>
-    </div>
-    <table className="w-full text-left text-xs">
-      <thead>
-        <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-          <th className="py-2">Status</th><th className="py-2">Check</th><th className="py-2">Details &amp; Guidance</th>
-        </tr>
-      </thead>
-      <tbody>
-        {(report?.items ?? []).map((it) => (
-          <tr key={it.id} className="border-b border-[var(--border)]/60">
-            <td className="py-2 font-semibold uppercase">{it.status}</td>
-            <td className="py-2 font-medium">{it.name}</td>
-            <td className="py-2">
-              <div>{it.detail}</div>
-              {it.hint && <div className="text-[var(--muted)] mt-0.5">&rarr; {it.hint}</div>}
-            </td>
+}> = ({ report, onRun }) => {
+  const { t } = useI18n();
+  return (
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold">{t("doctor.title")}</h3>
+        <button onClick={onRun} className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white">{t("doctor.runBtn")}</button>
+      </div>
+      <table className="w-full text-left text-xs">
+        <thead>
+          <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+            <th className="py-2">{t("common.status")}</th>
+            <th className="py-2">{t("common.check")}</th>
+            <th className="py-2">{t("common.detailsGuidance")}</th>
           </tr>
-        ))}
-      </tbody>
-    </table>
-  </div>
-);
+        </thead>
+        <tbody>
+          {(report?.items ?? []).map((it) => (
+            <tr key={it.id} className="border-b border-[var(--border)]/60">
+              <td className="py-2 font-semibold uppercase">{it.status}</td>
+              <td className="py-2 font-medium">{it.name}</td>
+              <td className="py-2">
+                <div>{it.detail}</div>
+                {it.hint && <div className="text-[var(--muted)] mt-0.5">&rarr; {it.hint}</div>}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+};
 
-export const LogsPage: React.FC<{ logs: LogEntry[] }> = ({ logs }) => (
-  <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-    <h3 className="text-sm font-semibold mb-3">Real-Time Core Logs ({logs.length})</h3>
-    <pre className="rounded-lg bg-[#070c0b] p-4 font-mono text-[11px] text-emerald-100/90 max-h-[540px] overflow-auto whitespace-pre-wrap">
-      {logs.length === 0
-        ? "Waiting for Core logs..."
-        : logs.map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.component}: ${l.message}`).join("\n")}
-    </pre>
-  </div>
-);
+export const LogsPage: React.FC<{ logs: LogEntry[] }> = ({ logs }) => {
+  const { t } = useI18n();
+  return (
+    <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
+      <h3 className="text-sm font-semibold mb-3">{t("logs.title", { count: logs.length })}</h3>
+      <pre className="rounded-lg bg-[#070c0b] p-4 font-mono text-[11px] text-emerald-100/90 max-h-[540px] overflow-auto whitespace-pre-wrap">
+        {logs.length === 0
+          ? t("logs.waiting")
+          : logs.map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.component}: ${l.message}`).join("\n")}
+      </pre>
+    </div>
+  );
+};
 
 export const SettingsPage: React.FC<{
   snapshot: CoreSnapshot;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ snapshot, onRefresh, onNotify }) => {
+  const { preference, setPreference, t } = useI18n();
   const [cfCustom, setCfCustom] = useState((snapshot.cloudflare.customIps ?? []).join("\n"));
   const [hostsOptimize, setHostsOptimize] = useState(snapshot.modes?.hostsOptimize ?? true);
   const [sniGuard, setSniGuard] = useState(snapshot.modes?.sniGuard ?? false);
+  const [langPref, setLangPref] = useState<LanguagePreference>(preference);
 
   async function save() {
     try {
       const ips = cfCustom.split(/[\r\n,]+/).map((s) => s.trim()).filter(Boolean);
+      setPreference(langPref);
       await desktopApi.patchConfig({
         expectedVersion: snapshot.configVersion,
+        language: langPref,
         hostsOptimize,
         sniGuard,
         cloudflareCustomIPs: ips,
       });
       await onRefresh();
-      onNotify("Settings saved transactionally");
+      onNotify(t("toast.settingsSaved"));
     } catch (e) {
       onNotify(String(e), true);
     }
@@ -499,33 +526,52 @@ export const SettingsPage: React.FC<{
 
   return (
     <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4 max-w-2xl">
-      <h3 className="text-sm font-semibold">Core Operational Settings</h3>
+      <h3 className="text-sm font-semibold">{t("settings.title")}</h3>
+      <div className="space-y-1.5 text-xs">
+        <label className="block text-[var(--muted)]">{t("settings.languageLabel")}</label>
+        <select
+          value={langPref}
+          onChange={(e) => {
+            const next = e.target.value as LanguagePreference;
+            setLangPref(next);
+            setPreference(next);
+          }}
+          className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+        >
+          <option value="auto">{t("settings.languageAuto")}</option>
+          {SUPPORTED_LOCALES.map((opt) => (
+            <option key={opt.code} value={opt.code}>
+              {opt.nativeName} ({opt.code})
+            </option>
+          ))}
+        </select>
+      </div>
       <div className="space-y-2 text-xs">
-        <label className="block text-[var(--muted)]">Operating Modes</label>
+        <label className="block text-[var(--muted)]">{t("settings.modesLabel")}</label>
         <div className="flex flex-wrap gap-4">
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={hostsOptimize} onChange={(e) => setHostsOptimize(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>Hosts Optimize (fastest IP acceleration)</span>
+            <span>{t("settings.hoLabel")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
             <input type="checkbox" checked={sniGuard} onChange={(e) => setSniGuard(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
-            <span>SNI Guard (anti-SNI blocking via local TLS proxy)</span>
+            <span>{t("settings.sgLabel")}</span>
           </label>
         </div>
       </div>
       <div className="space-y-2 text-xs">
-        <label className="block text-[var(--muted)]">Custom Cloudflare Anycast IPs (highest priority, IPv4 / IPv6)</label>
+        <label className="block text-[var(--muted)]">{t("settings.cfCustomLabel")}</label>
         <textarea rows={4} value={cfCustom} onChange={(e) => setCfCustom(e.target.value)} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-2.5 font-mono" />
       </div>
       <div className="flex gap-2">
-        <button onClick={save} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">Save Configuration</button>
+        <button onClick={save} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">{t("settings.saveBtn")}</button>
         <button
           onClick={async () => {
-            try { await desktopApi.cloudflareRefresh(); await onRefresh(); onNotify("Cloudflare pool refreshed"); } catch (e) { onNotify(String(e), true); }
+            try { await desktopApi.cloudflareRefresh(); await onRefresh(); onNotify(t("toast.cfRefreshed")); } catch (e) { onNotify(String(e), true); }
           }}
           className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-4 py-2 text-xs font-semibold"
         >
-          Refresh Cloudflare Edge Pool ({snapshot.cloudflare.poolSize} IPs)
+          {t("settings.refreshCfBtn", { count: snapshot.cloudflare.poolSize })}
         </button>
       </div>
     </div>

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { ShieldCheck, Play, Square, RotateCw, Download, Trash2, Cpu } from "lucide-react";
 import type { EndpointConfig, ServiceBridgeStatus } from "../types/api";
 import { desktopApi } from "../lib/bridge";
+import { useI18n } from "../i18n";
 
 interface Props {
   serviceStatus: ServiceBridgeStatus | null;
@@ -11,6 +12,7 @@ interface Props {
 }
 
 export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefresh, onNotify }) => {
+  const { t } = useI18n();
   const [busy, setBusy] = useState(false);
   const [customCoreBin, setCustomCoreBin] = useState(serviceStatus?.coreBinaryPath ?? "");
   const [manualUrl, setManualUrl] = useState(endpoint?.httpUrl ?? "http://127.0.0.1:35566");
@@ -20,10 +22,10 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
     setBusy(true);
     try {
       await fn();
-      onNotify(label + " succeeded");
+      onNotify(label);
       await onRefresh();
     } catch (err) {
-      onNotify(`${label} failed: ${String(err)}`, true);
+      onNotify(`${label}: ${String(err)}`, true);
     } finally {
       setBusy(false);
     }
@@ -38,48 +40,46 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
               <ShieldCheck className="h-6 w-6" />
             </div>
             <div>
-              <h2 className="text-base font-semibold">SYSTEM-Level Service Mode</h2>
-              <p className="text-xs text-[var(--muted)]">
-                Installs <code>networkhelper-service</code> as a native SYSTEM/root daemon (Windows SCM / Linux systemd / macOS launchd) so hosts updates, DNS flush, CA trust, and port 443 run with zero repeated UAC/sudo prompts.
-              </p>
+              <h2 className="text-base font-semibold">{t("service.title")}</h2>
+              <p className="text-xs text-[var(--muted)]">{t("service.desc")}</p>
             </div>
           </div>
           <span
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${
+            className={`rounded-full px-3 py-1 text-xs font-semibold shrink-0 ${
               serviceStatus?.serviceReachable
                 ? "bg-emerald-500/20 text-emerald-300"
                 : "bg-amber-500/20 text-amber-300"
             }`}
           >
-            {serviceStatus?.serviceReachable ? "Service Active" : "Service Not Installed"}
+            {serviceStatus?.serviceReachable ? t("service.active") : t("service.notInstalled")}
           </span>
         </div>
 
         <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-3">
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
-            <div className="text-[var(--muted)]">Platform</div>
+            <div className="text-[var(--muted)]">{t("service.platform")}</div>
             <div className="mt-1 font-semibold">
-              {serviceStatus ? `${serviceStatus.os}/${serviceStatus.arch}` : "Unknown"}
+              {serviceStatus ? `${serviceStatus.os}/${serviceStatus.arch}` : "--"}
             </div>
           </div>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
-            <div className="text-[var(--muted)]">Privileged Core via Service</div>
+            <div className="text-[var(--muted)]">{t("service.privilegedCore")}</div>
             <div className="mt-1 font-semibold">
               {serviceStatus?.serviceModeActive
-                ? `Running (PID ${serviceStatus.serviceInfo?.corePid ?? "?"})`
-                : "Stopped"}
+                ? `${t("common.running")} (PID ${serviceStatus.serviceInfo?.corePid ?? "?"})`
+                : t("common.stopped")}
             </div>
           </div>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
-            <div className="text-[var(--muted)]">Service Binary</div>
+            <div className="text-[var(--muted)]">{t("service.serviceBinary")}</div>
             <div className="mt-1 truncate font-mono text-[11px]">
-              {serviceStatus?.serviceBinaryPath ?? "Not detected beside app"}
+              {serviceStatus?.serviceBinaryPath ?? t("service.notDetected")}
             </div>
           </div>
         </div>
 
         <div className="mt-4">
-          <label className="block text-xs text-[var(--muted)] mb-1">NetworkHelper-Core Binary Path</label>
+          <label className="block text-xs text-[var(--muted)] mb-1">{t("service.coreBinLabel")}</label>
           <input
             value={customCoreBin}
             onChange={(e) => setCustomCoreBin(e.target.value)}
@@ -91,42 +91,42 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             disabled={busy}
-            onClick={() => runAction("Install SYSTEM Service", () => desktopApi.serviceInstall())}
+            onClick={() => runAction(t("service.installBtn"), () => desktopApi.serviceInstall())}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
-            <Download className="h-3.5 w-3.5" /> Install SYSTEM Service
+            <Download className="h-3.5 w-3.5" /> {t("service.installBtn")}
           </button>
           <button
             disabled={busy}
-            onClick={() => runAction("Uninstall SYSTEM Service", () => desktopApi.serviceUninstall())}
+            onClick={() => runAction(t("service.uninstallBtn"), () => desktopApi.serviceUninstall())}
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3.5 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/25 disabled:opacity-50"
           >
-            <Trash2 className="h-3.5 w-3.5" /> Uninstall Service
+            <Trash2 className="h-3.5 w-3.5" /> {t("service.uninstallBtn")}
           </button>
           <button
             disabled={busy || !serviceStatus?.serviceReachable}
             onClick={() =>
-              runAction("Start Core via Service", () =>
+              runAction(t("service.startCoreBtn"), () =>
                 desktopApi.serviceStartCore(customCoreBin || undefined)
               )
             }
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
           >
-            <Play className="h-3.5 w-3.5" /> Start Privileged Core
+            <Play className="h-3.5 w-3.5" /> {t("service.startCoreBtn")}
           </button>
           <button
             disabled={busy || !serviceStatus?.serviceModeActive}
-            onClick={() => runAction("Restart Core via Service", () => desktopApi.serviceRestartCore())}
+            onClick={() => runAction(t("service.restartCoreBtn"), () => desktopApi.serviceRestartCore())}
             className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90 disabled:opacity-40"
           >
-            <RotateCw className="h-3.5 w-3.5" /> Restart Core
+            <RotateCw className="h-3.5 w-3.5" /> {t("service.restartCoreBtn")}
           </button>
           <button
             disabled={busy || !serviceStatus?.serviceModeActive}
-            onClick={() => runAction("Stop Core via Service", () => desktopApi.serviceStopCore())}
+            onClick={() => runAction(t("service.stopCoreBtn"), () => desktopApi.serviceStopCore())}
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3.5 py-2 text-xs font-semibold text-red-300 disabled:opacity-40"
           >
-            <Square className="h-3.5 w-3.5" /> Stop Core
+            <Square className="h-3.5 w-3.5" /> {t("service.stopCoreBtn")}
           </button>
         </div>
       </div>
@@ -135,35 +135,33 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
           <div className="flex items-center gap-2 mb-2">
             <Cpu className="h-4 w-4 text-emerald-400" />
-            <h3 className="text-sm font-semibold">User Sidecar Mode (Fallback)</h3>
+            <h3 className="text-sm font-semibold">{t("service.sidecarTitle")}</h3>
           </div>
-          <p className="text-xs text-[var(--muted)] mb-4">
-            Run <code>networkhelper-core</code> directly under your current desktop user without installing the SYSTEM service (read-only probing &amp; diagnostics work immediately).
-          </p>
+          <p className="text-xs text-[var(--muted)] mb-4">{t("service.sidecarDesc")}</p>
           <div className="flex gap-2">
             <button
               disabled={busy}
               onClick={() =>
-                runAction("Start User Sidecar", () =>
+                runAction(t("service.startSidecarBtn"), () =>
                   desktopApi.sidecarStartCore(customCoreBin || undefined)
                 )
               }
               className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
             >
-              Start User Sidecar
+              {t("service.startSidecarBtn")}
             </button>
             <button
               disabled={busy || !serviceStatus?.sidecarRunning}
-              onClick={() => runAction("Stop User Sidecar", () => desktopApi.sidecarStopCore())}
+              onClick={() => runAction(t("service.stopSidecarBtn"), () => desktopApi.sidecarStopCore())}
               className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold disabled:opacity-40"
             >
-              Stop Sidecar
+              {t("service.stopSidecarBtn")}
             </button>
           </div>
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <h3 className="text-sm font-semibold mb-2">External Core Control API v1 Endpoint</h3>
+          <h3 className="text-sm font-semibold mb-2">{t("service.endpointTitle")}</h3>
           <div className="space-y-2">
             <input
               value={manualUrl}
@@ -175,19 +173,19 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
               type="password"
               value={manualSecret}
               onChange={(e) => setManualSecret(e.target.value)}
-              placeholder="Bearer secret token (optional if auto-discovered)"
+              placeholder={t("service.secretPlaceholder")}
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
             />
             <button
               disabled={busy}
               onClick={() =>
-                runAction("Connect Endpoint", () =>
+                runAction(t("service.connectBtn"), () =>
                   desktopApi.setCoreEndpoint(manualUrl, manualSecret || undefined, "external")
                 )
               }
               className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90"
             >
-              Apply &amp; Reconnect
+              {t("service.connectBtn")}
             </button>
           </div>
         </div>
