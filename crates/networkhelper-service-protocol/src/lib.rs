@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SERVICE_NAME: &str = "NetworkHelperService";
+#[cfg(target_os = "windows")]
 pub const SERVICE_DISPLAY_NAME: &str = "NetworkHelper Core Supervisor Service";
 pub const SERVICE_DESCRIPTION: &str =
     "SYSTEM-level service managing privileged NetworkHelper-Core network acceleration daemon";
@@ -15,11 +16,27 @@ pub fn default_service_ipc_endpoint() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        "/var/run/networkhelper-service.sock".to_string()
+        "/var/run/networkhelper-service/service.sock".to_string()
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         "/run/networkhelper-service/service.sock".to_string()
+    }
+}
+
+/// Default local IPC socket/pipe path for supervised `NetworkHelper-Core`.
+pub fn default_core_ipc_path() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(r"\\.\pipe\networkhelper-core".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some("/var/run/networkhelper-core/core.sock".to_string())
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Some("/run/networkhelper-core/core.sock".to_string())
     }
 }
 
@@ -116,4 +133,19 @@ pub struct CoreEndpoint {
 pub struct ServiceErrorBody {
     pub code: String,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_ipc_endpoint_is_dedicated_and_non_empty() {
+        let ep = default_service_ipc_endpoint();
+        assert!(!ep.is_empty());
+        #[cfg(target_os = "macos")]
+        assert_eq!(ep, "/var/run/networkhelper-service/service.sock");
+        #[cfg(target_os = "windows")]
+        assert!(ep.starts_with(r"\\.\pipe\"));
+    }
 }

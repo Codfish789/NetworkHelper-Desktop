@@ -57,6 +57,36 @@ impl Locale {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            let mut buf = [0u16; 85];
+            let len = unsafe {
+                windows_sys::Win32::Globalization::GetUserDefaultLocaleName(
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                )
+            };
+            if len > 1 {
+                let tag = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+                if !tag.trim().is_empty() {
+                    return Self::from_tag(&tag);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+            {
+                if out.status.success() {
+                    let tag = String::from_utf8_lossy(&out.stdout);
+                    if !tag.trim().is_empty() {
+                        return Self::from_tag(tag.trim());
+                    }
+                }
+            }
+        }
         Locale::EnUS
     }
 

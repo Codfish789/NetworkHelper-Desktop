@@ -14,25 +14,15 @@ interface Props {
 export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefresh, onNotify }) => {
   const { t } = useI18n();
   const [busy, setBusy] = useState(false);
-  const [sidecarCoreBin, setSidecarCoreBin] = useState(serviceStatus?.coreBinaryPath ?? "");
   const [manualUrl, setManualUrl] = useState(endpoint?.httpUrl ?? "http://127.0.0.1:35566");
-  const [manualSecret, setManualSecret] = useState(endpoint?.secret ?? "");
-
-  // Keep form fields synchronized when async discovery resolves after initial mount.
-  useEffect(() => {
-    if (serviceStatus?.coreBinaryPath && !sidecarCoreBin) {
-      setSidecarCoreBin(serviceStatus.coreBinaryPath);
-    }
-  }, [serviceStatus?.coreBinaryPath]);
+  const [manualSecret, setManualSecret] = useState("");
+  const [urlDirty, setUrlDirty] = useState(false);
 
   useEffect(() => {
-    if (endpoint?.httpUrl) {
+    if (!urlDirty && endpoint?.httpUrl) {
       setManualUrl(endpoint.httpUrl);
     }
-    if (endpoint?.secret !== undefined) {
-      setManualSecret(endpoint.secret ?? "");
-    }
-  }, [endpoint?.httpUrl, endpoint?.secret]);
+  }, [endpoint?.httpUrl, urlDirty]);
 
   async function runAction(label: string, fn: () => Promise<unknown>) {
     setBusy(true);
@@ -146,21 +136,16 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
             <h3 className="text-sm font-semibold">{t("service.sidecarTitle")}</h3>
           </div>
           <p className="text-xs text-[var(--muted)]">{t("service.sidecarDesc")}</p>
-          <input
-            value={sidecarCoreBin}
-            onChange={(e) => setSidecarCoreBin(e.target.value)}
-            placeholder={serviceStatus?.coreBinaryPath ?? "/usr/local/bin/networkhelper-core"}
-            className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
-          />
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-[11px] font-mono truncate text-[var(--muted)]" title={serviceStatus?.coreBinaryPath ?? ""}>
+            {serviceStatus?.coreBinaryPath ?? "--"}
+          </div>
           <div className="flex gap-2">
             <button
               disabled={busy}
               onClick={() =>
-                runAction(t("service.startSidecarBtn"), () =>
-                  desktopApi.sidecarStartCore(sidecarCoreBin || undefined)
-                )
+                runAction(t("service.startSidecarBtn"), () => desktopApi.sidecarStartCore(undefined))
               }
-              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               {t("service.startSidecarBtn")}
             </button>
@@ -175,11 +160,21 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
         </div>
 
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <h3 className="text-sm font-semibold mb-2">{t("service.endpointTitle")}</h3>
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <h3 className="text-sm font-semibold">{t("service.endpointTitle")}</h3>
+            {endpoint?.secretConfigured && (
+              <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
+                {t("service.secretConfiguredBadge")}
+              </span>
+            )}
+          </div>
           <div className="space-y-2">
             <input
               value={manualUrl}
-              onChange={(e) => setManualUrl(e.target.value)}
+              onChange={(e) => {
+                setUrlDirty(true);
+                setManualUrl(e.target.value);
+              }}
               placeholder="http://127.0.0.1:35566"
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
             />
@@ -193,9 +188,11 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
             <button
               disabled={busy}
               onClick={() =>
-                runAction(t("service.connectBtn"), () =>
-                  desktopApi.setCoreEndpoint(manualUrl, manualSecret || undefined, "external")
-                )
+                runAction(t("service.connectBtn"), async () => {
+                  await desktopApi.setCoreEndpoint(manualUrl, manualSecret.trim() || undefined, "external");
+                  setManualSecret("");
+                  setUrlDirty(false);
+                })
               }
               className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90"
             >

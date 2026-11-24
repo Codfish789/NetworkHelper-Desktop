@@ -22,7 +22,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return rules.filter((r) => {
+    return (rules ?? []).filter((r) => {
       if (filter === "enabled" && !r.enabled) return false;
       if (filter === "disabled" && r.enabled) return false;
       if (!q) return true;
@@ -30,7 +30,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
         r.id.toLowerCase().includes(q) ||
         r.name.toLowerCase().includes(q) ||
         r.group.toLowerCase().includes(q) ||
-        r.domains.some((d) => d.toLowerCase().includes(q))
+        (r.domains ?? []).some((d) => d.toLowerCase().includes(q))
       );
     });
   }, [rules, query, filter]);
@@ -102,7 +102,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
       a.href = url;
       a.download = "networkhelper-rules.yaml";
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       onNotify(String(err), true);
     }
@@ -215,8 +215,8 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
                   </td>
                   <td className="py-2 pr-3">{r.group}</td>
                   <td className="py-2 pr-3 font-mono text-[11px]">
-                    {r.domains.slice(0, 3).join(", ")}
-                    {r.domains.length > 3 && ` +${r.domains.length - 3}`}
+                    {(r.domains ?? []).slice(0, 3).join(", ")}
+                    {(r.domains ?? []).length > 3 && ` +${(r.domains ?? []).length - 3}`}
                   </td>
                   <td className="py-2 text-right">
                     <button

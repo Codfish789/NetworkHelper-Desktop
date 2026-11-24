@@ -1,15 +1,16 @@
 use crate::manifest::{
     load_manifest, manifest_path, verify_pinned_binary, ManifestError, ServiceManifest,
 };
-use crate::protocol::{
+use networkhelper_service_protocol::{
     default_install_bin_dir, default_service_ipc_endpoint, default_system_data_dir, CoreEndpoint,
     ServiceInfo, SERVICE_NAME, SERVICE_PROTOCOL_VERSION,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -26,14 +27,79 @@ pub enum SupervisorError {
     Io(#[from] std::io::Error),
 }
 
+#[cfg(target_os = "windows")]
+struct WinJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WinJobGuard {}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn assign_child_to_kill_on_close_job(pid: u32) -> Option<WinJobGuard> {
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(null(), null());
+        if job == 0 {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc_handle == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, proc_handle);
+        CloseHandle(proc_handle);
+        if assigned == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(WinJobGuard(job))
+    }
+}
+
 struct ManagedChild {
     child: Child,
     pid: Option<u32>,
     started_at: Instant,
+    #[cfg(target_os = "windows")]
+    _job: Option<WinJobGuard>,
 }
 
 #[derive(Clone)]
 pub struct CoreSupervisor {
+    action_mu: Arc<Mutex<()>>,
     inner: Arc<Mutex<SupervisorState>>,
     manifest_file: PathBuf,
     trusted_bin_dir: PathBuf,
@@ -69,13 +135,13 @@ impl CoreSupervisor {
             .as_ref()
             .map(|m| m.control_listen.clone())
             .unwrap_or_else(|| "127.0.0.1:35566".to_string());
-        let control_ipc = loaded
-            .as_ref()
-            .and_then(|m| m.control_ipc.clone());
+        let control_ipc = loaded.as_ref().and_then(|m| m.control_ipc.clone());
+        let has_manifest = loaded.is_some();
 
         Self {
+            action_mu: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(SupervisorState {
-                desired_running: false,
+                desired_running: has_manifest,
                 manifest: loaded,
                 data_dir,
                 control_listen,
@@ -90,8 +156,39 @@ impl CoreSupervisor {
         }
     }
 
-    /// Spawns a resilient background crash watchdog that restarts Core with exponential backoff
-    /// whenever desired_running=true and the supervised process exits unexpectedly.
+    #[cfg(target_os = "windows")]
+    pub async fn allowed_client_sid(&self) -> Option<String> {
+        let st = self.inner.lock().await;
+        st.manifest
+            .as_ref()
+            .and_then(|m| m.allowed_client_sid.clone())
+    }
+
+    #[cfg(unix)]
+    pub async fn allowed_client_uid(&self) -> Option<u32> {
+        let st = self.inner.lock().await;
+        st.manifest.as_ref().and_then(|m| m.allowed_client_uid)
+    }
+
+    /// Automatically launches verified NetworkHelper-Core when the service starts with an installed manifest.
+    pub async fn auto_start_if_pinned(&self) {
+        let should_start = {
+            let st = self.inner.lock().await;
+            st.desired_running && st.manifest.is_some()
+        };
+        if should_start {
+            if let Err(e) = self.start_core().await {
+                warn!("Auto-start of pinned NetworkHelper-Core failed: {}", e);
+            }
+        }
+    }
+
+    async fn is_desired_running(&self) -> bool {
+        self.inner.lock().await.desired_running
+    }
+
+    /// Spawns a resilient background crash watchdog (sole exit reaper) that restarts Core with
+    /// exponential backoff whenever desired_running=true and the supervised process exits unexpectedly.
     pub fn spawn_watchdog(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         let sup = self.clone();
         tokio::spawn(async move {
@@ -109,8 +206,11 @@ impl CoreSupervisor {
                             warn!(delay_secs = delay.as_secs(), "Watchdog scheduling Core auto-restart");
                             tokio::select! {
                                 _ = tokio::time::sleep(delay) => {
-                                    if let Err(e) = sup.start_core().await {
-                                        error!("Watchdog auto-restart failed: {}", e);
+                                    // Re-check desired_running after backoff in case stop_core() was called meanwhile.
+                                    if sup.is_desired_running().await {
+                                        if let Err(e) = sup.start_core().await {
+                                            error!("Watchdog auto-restart failed: {}", e);
+                                        }
                                     }
                                 }
                                 _ = shutdown_rx.changed() => {
@@ -182,8 +282,14 @@ impl CoreSupervisor {
     /// Starts the pinned NetworkHelper-Core binary strictly from the root-owned ServiceManifest
     /// after verifying containment, permissions, and exact SHA-256 integrity.
     pub async fn start_core(&self) -> Result<ServiceInfo, SupervisorError> {
+        let _guard = self.action_mu.lock().await;
+        self.start_core_serialized().await
+    }
+
+    async fn start_core_serialized(&self) -> Result<ServiceInfo, SupervisorError> {
         let manifest = load_manifest(&self.manifest_file)?;
-        let verified_bin = verify_pinned_binary(&manifest, &self.trusted_bin_dir)?;
+        // Keeps the binary locked against concurrent writers/renames across spawn().
+        let verified = verify_pinned_binary(&manifest, &self.trusted_bin_dir)?;
 
         let mut st = self.inner.lock().await;
         if let Some(ref mut mc) = st.running_child {
@@ -199,16 +305,18 @@ impl CoreSupervisor {
         st.control_ipc = manifest.control_ipc.clone();
         st.manifest = Some(manifest.clone());
 
-        std::fs::create_dir_all(&st.data_dir)?;
+        crate::security::ensure_secure_dir(&st.data_dir, true)
+            .map_err(|e| SupervisorError::LaunchFailed(format!("secure dataDir: {}", e)))?;
 
-        let mut cmd = Command::new(&verified_bin);
+        let mut cmd = Command::new(&verified.path);
         cmd.arg("serve")
             .arg("--mode")
             .arg("service")
             .arg("--data-dir")
             .arg(&st.data_dir)
             .arg("--control-listen")
-            .arg(&st.control_listen);
+            .arg(&st.control_listen)
+            .kill_on_drop(true);
 
         if let Some(ref ipc) = st.control_ipc {
             if !ipc.trim().is_empty() {
@@ -218,7 +326,7 @@ impl CoreSupervisor {
 
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         #[cfg(target_os = "windows")]
         {
@@ -226,13 +334,40 @@ impl CoreSupervisor {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd.spawn().map_err(|e| {
-            SupervisorError::LaunchFailed(format!("{}: {}", verified_bin.display(), e))
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            SupervisorError::LaunchFailed(format!("{}: {}", verified.path.display(), e))
         })?;
+        // Release verification lock handle only AFTER spawn() has opened the image.
+        drop(verified);
+
         let pid = child.id();
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        let clipped: String = trimmed.chars().take(512).collect();
+                        info!(target: "networkhelper_core", "{}", clipped);
+                    }
+                }
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        let job_guard = pid.and_then(assign_child_to_kill_on_close_job);
+
         info!(
             ?pid,
-            binary = %verified_bin.display(),
+            binary = %manifest.core_binary.display(),
             sha256 = %manifest.core_sha256,
             "Spawned verified privileged NetworkHelper-Core"
         );
@@ -241,45 +376,65 @@ impl CoreSupervisor {
             child,
             pid,
             started_at: Instant::now(),
+            #[cfg(target_os = "windows")]
+            _job: job_guard,
         });
         st.desired_running = true;
         st.last_error = None;
         Ok(Self::build_info(&st))
     }
 
-    /// Gracefully shuts down Core via Control API /api/v1/shutdown first, waiting up to 4s
-    /// before falling back to OS process termination so hosts/state flush cleanly.
+    /// Gracefully shuts down Core via Control API /api/v1/shutdown first (verified loopback + matching PID),
+    /// releasing state locks while waiting up to 4s before falling back to OS termination.
     pub async fn stop_core(&self) -> Result<ServiceInfo, SupervisorError> {
-        let ep = self.read_core_endpoint().await;
-        {
+        let _guard = self.action_mu.lock().await;
+        self.stop_core_serialized().await
+    }
+
+    async fn stop_core_serialized(&self) -> Result<ServiceInfo, SupervisorError> {
+        let (ep, child_opt, expected_pid) = {
             let mut st = self.inner.lock().await;
             st.desired_running = false;
             st.consecutive_crashes = 0;
-        }
+            let expected_pid = st.running_child.as_ref().and_then(|c| c.pid);
+            let child_opt = st.running_child.take();
+            let ep = Self::read_core_endpoint_from_dir(&st.data_dir);
+            (ep, child_opt, expected_pid)
+        };
 
-        // Best-effort graceful API shutdown before acquiring lock for kill fallback.
+        // Best-effort graceful API shutdown ONLY when endpoint is strict loopback and matches our child PID.
         if let Some(endpoint) = ep {
-            if let Some(ref url) = endpoint.http_url {
-                if let Ok(cli) = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(2))
-                    .build()
-                {
-                    let mut req = cli
-                        .post(format!("{}/api/v1/shutdown", url.trim_end_matches('/')))
-                        .header("X-NH-Control", "1")
-                        .json(&serde_json::json!({}));
-                    if let Some(ref sec) = endpoint.secret {
-                        if !sec.is_empty() {
-                            req = req.bearer_auth(sec);
+            let pid_matches = match (expected_pid, endpoint.pid) {
+                (Some(exp), Some(got)) => exp == got,
+                (Some(_), None) => false,
+                _ => false,
+            };
+            if pid_matches {
+                if let Some(ref raw_url) = endpoint.http_url {
+                    if is_strict_loopback_http_url(raw_url) {
+                        if let Ok(cli) = reqwest::Client::builder()
+                            .timeout(Duration::from_secs(2))
+                            .redirect(reqwest::redirect::Policy::none())
+                            .no_proxy()
+                            .build()
+                        {
+                            let mut req = cli
+                                .post(format!("{}/api/v1/shutdown", raw_url.trim_end_matches('/')))
+                                .header("X-NH-Control", "1")
+                                .json(&serde_json::json!({}));
+                            if let Some(ref sec) = endpoint.secret {
+                                if !sec.is_empty() {
+                                    req = req.bearer_auth(sec);
+                                }
+                            }
+                            let _ = req.send().await;
                         }
                     }
-                    let _ = req.send().await;
                 }
             }
         }
 
-        let mut st = self.inner.lock().await;
-        if let Some(mut mc) = st.running_child.take() {
+        if let Some(mut mc) = child_opt {
             info!(pid = ?mc.pid, "Stopping supervised NetworkHelper-Core");
             let wait_res = tokio::time::timeout(Duration::from_secs(4), mc.child.wait()).await;
             match wait_res {
@@ -291,37 +446,29 @@ impl CoreSupervisor {
                     if let Err(e) = mc.child.kill().await {
                         warn!("kill child error (may already have exited): {}", e);
                     }
-                    let _ = mc.child.wait().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), mc.child.wait()).await;
                 }
             }
         }
+
+        let st = self.inner.lock().await;
         Ok(Self::build_info(&st))
     }
 
     pub async fn restart_core(&self) -> Result<ServiceInfo, SupervisorError> {
-        let _ = self.stop_core().await;
+        let _guard = self.action_mu.lock().await;
+        let _ = self.stop_core_serialized().await;
         {
             let mut st = self.inner.lock().await;
             st.restart_count += 1;
         }
-        self.start_core().await
+        self.start_core_serialized().await
     }
 
+    /// Returns a read-only telemetry snapshot WITHOUT reaping the child exit status
+    /// (so the watchdog remains the sole crash detector and auto-restart trigger).
     pub async fn status(&self) -> ServiceInfo {
-        let mut st = self.inner.lock().await;
-        if let Some(ref mut mc) = st.running_child {
-            match mc.child.try_wait() {
-                Ok(Some(exit_status)) => {
-                    error!(?exit_status, "Supervised NetworkHelper-Core exited");
-                    st.last_error = Some(format!("core exited with {}", exit_status));
-                    st.running_child = None;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    st.last_error = Some(e.to_string());
-                }
-            }
-        }
+        let st = self.inner.lock().await;
         Self::build_info(&st)
     }
 
@@ -330,7 +477,15 @@ impl CoreSupervisor {
             let st = self.inner.lock().await;
             st.data_dir.clone()
         };
+        Self::read_core_endpoint_from_dir(&data_dir)
+    }
+
+    fn read_core_endpoint_from_dir(data_dir: &Path) -> Option<CoreEndpoint> {
         let ep_path = data_dir.join("core-endpoint.json");
+        let meta = std::fs::symlink_metadata(&ep_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 32 * 1024 {
+            return None;
+        }
         let raw = std::fs::read_to_string(ep_path).ok()?;
         serde_json::from_str(&raw).ok()
     }
@@ -361,6 +516,21 @@ impl CoreSupervisor {
     }
 }
 
+fn is_strict_loopback_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +549,14 @@ mod tests {
         assert_eq!(st.protocol_version, SERVICE_PROTOCOL_VERSION);
         // Starting without a root-owned pinned manifest MUST fail closed.
         assert!(sup.start_core().await.is_err());
+    }
+
+    #[test]
+    fn loopback_shutdown_url_validator_blocks_external_hosts() {
+        assert!(is_strict_loopback_http_url("http://127.0.0.1:35566"));
+        assert!(is_strict_loopback_http_url("http://[::1]:35566"));
+        assert!(is_strict_loopback_http_url("http://localhost:35566"));
+        assert!(!is_strict_loopback_http_url("http://169.254.169.254:80"));
+        assert!(!is_strict_loopback_http_url("https://example.com"));
     }
 }

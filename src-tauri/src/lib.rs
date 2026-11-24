@@ -22,12 +22,10 @@ pub fn run() {
     let tray_core = core_client.clone();
     let tray_svc = service_bridge.clone();
     let sse_core = core_client.clone();
+    let exit_core = core_client.clone();
+    let exit_svc = service_bridge.clone();
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
-        ))
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
@@ -98,8 +96,15 @@ pub fn run() {
             commands::sidecar_start_core,
             commands::sidecar_stop_core,
         ])
-        .run(tauri::generate_context!())
-        .expect("error running NetworkHelper Desktop");
+        .build(tauri::generate_context!())
+        .expect("error building NetworkHelper Desktop");
+
+    app.run(move |_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // Ensure any user sidecar child exits cleanly even when closed via OS shutdown or Cmd+Q.
+            tauri::async_runtime::block_on(exit_svc.stop_user_sidecar_graceful(&exit_core));
+        }
+    });
 }
 
 #[cfg(test)]

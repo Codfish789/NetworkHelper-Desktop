@@ -1,12 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/networkhelper-service-protocol",
     "crates/networkhelper-service",
     "src-tauri",
 ]
 
 [workspace.package]
-version = "1.0.0-alpha.1"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["NetworkHelper Contributors"]

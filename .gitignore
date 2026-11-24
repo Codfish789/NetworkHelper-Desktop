@@ -4,7 +4,6 @@ dist/
 
 # Rust build artifacts
 target/
-Cargo.lock
 src-tauri/gen/
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep

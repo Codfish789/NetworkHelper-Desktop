@@ -1,7 +1,28 @@
 export interface EndpointConfig {
   httpUrl: string;
-  secret?: string | null;
+  ipcPath?: string | null;
+  secretConfigured?: boolean;
   mode: "service" | "sidecar" | "external" | string;
+}
+
+export interface HealthCheckItem {
+  domain: string;
+  ip: string;
+  port: number;
+  loopbackOnly?: boolean;
+  tcpReachable: boolean;
+  tlsValid?: boolean;
+  healthy: boolean;
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface HealthReport {
+  checkedAt: string;
+  total: number;
+  healthy: number;
+  unhealthy: number;
+  items: HealthCheckItem[];
 }
 
 export interface ServiceInfo {
@@ -96,7 +117,7 @@ export interface HostsEntry {
 export interface HostsStatus {
   path: string;
   tag: string;
-  mode: "ip" | "loopback";
+  mode: "direct" | "loopback" | string;
   loopbackIP: string;
   writable: boolean;
   writeError?: string;

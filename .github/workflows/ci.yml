@@ -30,7 +30,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
       - name: Install Linux Tauri system deps
@@ -38,9 +38,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
       - name: Clippy strict check
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Test SYSTEM service crate
-        run: cargo test -p networkhelper-service
+      - name: Test protocol and service crates
+        run: cargo test -p networkhelper-service-protocol -p networkhelper-service
       - name: Test full Tauri 2 workspace
         run: cargo test --workspace

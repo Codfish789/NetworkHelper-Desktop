@@ -10,7 +10,7 @@ export const OverviewPage: React.FC<{
   onNotify: (msg: string, isErr?: boolean) => void;
 }> = ({ snapshot, backups = [], onRefresh, onNotify }) => {
   const { t } = useI18n();
-  const enabledRules = snapshot.rules.filter((r) => r.enabled).length;
+  const enabledRules = (snapshot.rules ?? []).filter((r) => r.enabled).length;
   const modes = snapshot.modes ?? { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
 
   async function updateModes(hostsOptimize: boolean, sniGuard: boolean) {
@@ -82,7 +82,7 @@ export const OverviewPage: React.FC<{
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard label={t("overview.kpiHosts")} value={String(snapshot.hosts.entryCount)} sub={snapshot.hosts.path} />
-        <KpiCard label={t("overview.kpiRules")} value={`${enabledRules} / ${snapshot.rules.length}`} sub={t("overview.groupsCount", { count: snapshot.groups.length })} />
+        <KpiCard label={t("overview.kpiRules")} value={`${enabledRules} / ${(snapshot.rules ?? []).length}`} sub={t("overview.groupsCount", { count: (snapshot.groups ?? []).length })} />
         <KpiCard label={t("overview.kpiProxy")} value={snapshot.proxy.running ? t("common.running") : t("common.stopped")} sub={`${snapshot.proxy.listen} (${snapshot.proxy.sniMode})`} />
         <KpiCard label={t("overview.kpiScheduler")} value={snapshot.scheduler.running ? t("common.running") : t("common.stopped")} sub={t("overview.schedSub", { runs: snapshot.scheduler.runCount, health: snapshot.scheduler.healthCount })} />
       </div>
@@ -186,8 +186,8 @@ export const ResultsPage: React.FC<{ snapshot: CoreSnapshot }> = ({ snapshot }) 
                     </span>
                   </td>
                   <td className="py-2 font-mono">{r.selectedIp || "-"}</td>
-                  <td className="py-2">{r.bestLatencyMs ? `${r.bestLatencyMs.toFixed(1)} ms` : "-"}</td>
-                  <td className="py-2">{r.jitterMs ? `${r.jitterMs.toFixed(1)} ms` : "-"}</td>
+                  <td className="py-2">{r.bestLatencyMs != null ? `${r.bestLatencyMs.toFixed(1)} ms` : "-"}</td>
+                  <td className="py-2">{r.jitterMs != null ? `${r.jitterMs.toFixed(1)} ms` : "-"}</td>
                   <td className="py-2 text-[var(--muted)]">{r.reason || (r.cloudflareActive ? "Cloudflare Edge Pool" : "")}</td>
                 </tr>
               ))
@@ -244,7 +244,7 @@ export const ResolversPage: React.FC<{
                 <td className="py-2 uppercase">{n.type}</td>
                 <td className="py-2 font-mono text-[11px]">{n.address}</td>
                 <td className="py-2">{n.success ? <span className="text-emerald-400">OK</span> : <span className="text-red-400">FAIL</span>}</td>
-                <td className="py-2">{n.latencyMs.toFixed(1)} ms</td>
+                <td className="py-2">{n.latencyMs != null ? `${n.latencyMs.toFixed(1)} ms` : "-"}</td>
                 <td className="py-2 text-[var(--muted)]">{n.ips?.join(", ") || n.error}</td>
               </tr>
             ))
@@ -288,9 +288,11 @@ export const SchedulerPage: React.FC<{
   const [ipProbe, setIpProbe] = useState(ipu.probeOnUpdate);
   const [ipApply, setIpApply] = useState(ipu.applyOnUpdate);
   const [ipFeeds, setIpFeeds] = useState((ipu.customFeedUrls ?? []).join("\n"));
+  const [schedDirty, setSchedDirty] = useState(false);
 
-  // Keep local form controls synchronized when config changes externally or from another view.
+  // Keep local form controls synchronized when config changes externally (without clobbering active user edits).
   useEffect(() => {
+    if (schedDirty) return;
     setRefreshSec(snapshot.scheduler.refreshIntervalSec);
     setHealthSec(snapshot.scheduler.healthCheckSec);
     setIpEnabled(ipu.enabled);
@@ -301,7 +303,7 @@ export const SchedulerPage: React.FC<{
     setIpProbe(ipu.probeOnUpdate);
     setIpApply(ipu.applyOnUpdate);
     setIpFeeds((ipu.customFeedUrls ?? []).join("\n"));
-  }, [snapshot.configVersion]);
+  }, [snapshot.configVersion, schedDirty]);
 
   const computedSpacing = Math.max(1, Math.floor(Math.max(1, ipInterval) / Math.max(1, ipAttempts)));
 
@@ -325,6 +327,7 @@ export const SchedulerPage: React.FC<{
         },
       });
       await onRefresh();
+      setSchedDirty(false);
       onNotify(t("toast.ipupSaved"));
     } catch (e) {
       onNotify(String(e), true);
@@ -391,7 +394,7 @@ export const SchedulerPage: React.FC<{
           <textarea
             rows={2}
             value={ipFeeds}
-            onChange={(e) => setIpFeeds(e.target.value)}
+            onChange={(e) => { setSchedDirty(true); setIpFeeds(e.target.value); }}
             placeholder="https://example.com/edge-ips.txt"
             className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-2.5 font-mono text-[11px]"
           />
@@ -504,8 +507,20 @@ export const DoctorPage: React.FC<{
             onClick={async () => {
               try {
                 const bundle = await desktopApi.supportBundle();
-                await navigator.clipboard?.writeText(JSON.stringify(bundle, null, 2));
-                onNotify?.(t("toast.bundleCopied"));
+                const text = JSON.stringify(bundle, null, 2);
+                if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                  await navigator.clipboard.writeText(text);
+                  onNotify?.(t("toast.bundleCopied"));
+                } else {
+                  const blob = new Blob([text], { type: "application/json" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = "networkhelper-support-bundle.json";
+                  a.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  onNotify?.(t("toast.bundleCopied"));
+                }
               } catch (e) {
                 onNotify?.(String(e), true);
               }
@@ -576,12 +591,14 @@ export const SettingsPage: React.FC<{
   const [hostsOptimize, setHostsOptimize] = useState(snapshot.modes?.hostsOptimize ?? true);
   const [sniGuard, setSniGuard] = useState(snapshot.modes?.sniGuard ?? false);
   const [langPref, setLangPref] = useState<LanguagePreference>(preference);
+  const [settingsDirty, setSettingsDirty] = useState(false);
 
   useEffect(() => {
+    if (settingsDirty) return;
     setCfCustom((snapshot.cloudflare.customIps ?? []).join("\n"));
     setHostsOptimize(snapshot.modes?.hostsOptimize ?? true);
     setSniGuard(snapshot.modes?.sniGuard ?? false);
-  }, [snapshot.configVersion]);
+  }, [snapshot.configVersion, settingsDirty]);
 
   useEffect(() => {
     setLangPref(preference);
@@ -599,6 +616,7 @@ export const SettingsPage: React.FC<{
         cloudflareCustomIPs: ips,
       });
       await onRefresh();
+      setSettingsDirty(false);
       onNotify(t("toast.settingsSaved"));
     } catch (e) {
       onNotify(String(e), true);
@@ -642,7 +660,7 @@ export const SettingsPage: React.FC<{
       </div>
       <div className="space-y-2 text-xs">
         <label className="block text-[var(--muted)]">{t("settings.cfCustomLabel")}</label>
-        <textarea rows={4} value={cfCustom} onChange={(e) => setCfCustom(e.target.value)} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-2.5 font-mono" />
+        <textarea rows={4} value={cfCustom} onChange={(e) => { setSettingsDirty(true); setCfCustom(e.target.value); }} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-2.5 font-mono" />
       </div>
       <div className="flex gap-2">
         <button onClick={save} className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">{t("settings.saveBtn")}</button>

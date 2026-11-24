@@ -1,26 +1,59 @@
 mod ipc;
 mod manifest;
 mod platform;
-mod protocol;
+mod security;
 mod supervisor;
 
+use networkhelper_service_protocol::{SERVICE_NAME, SERVICE_PROTOCOL_VERSION};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
-fn parse_core_src(args: &[String]) -> Option<PathBuf> {
+#[derive(Default)]
+struct InstallArgs {
+    core_src: Option<PathBuf>,
+    allowed_sid: Option<String>,
+    allowed_uid: Option<u32>,
+}
+
+fn parse_install_args(args: &[String]) -> Result<InstallArgs, String> {
+    let mut out = InstallArgs::default();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--core-src" && i + 1 < args.len() {
-            return Some(PathBuf::from(&args[i + 1]));
+        let a = args[i].as_str();
+        if a == "--core-src" {
+            let val = args.get(i + 1).ok_or("--core-src requires a path")?;
+            out.core_src = Some(PathBuf::from(val));
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("--core-src=") {
+            out.core_src = Some(PathBuf::from(rest));
+            i += 1;
+        } else if a == "--allowed-sid" {
+            let val = args.get(i + 1).ok_or("--allowed-sid requires a SID")?;
+            out.allowed_sid = Some(val.clone());
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("--allowed-sid=") {
+            out.allowed_sid = Some(rest.to_string());
+            i += 1;
+        } else if a == "--allowed-uid" {
+            let val = args.get(i + 1).ok_or("--allowed-uid requires a UID")?;
+            out.allowed_uid = Some(
+                val.parse::<u32>()
+                    .map_err(|_| format!("invalid --allowed-uid '{}'", val))?,
+            );
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("--allowed-uid=") {
+            out.allowed_uid = Some(
+                rest.parse::<u32>()
+                    .map_err(|_| format!("invalid --allowed-uid '{}'", rest))?,
+            );
+            i += 1;
+        } else {
+            return Err(format!("unknown install flag '{}'", a));
         }
-        if let Some(rest) = args[i].strip_prefix("--core-src=") {
-            return Some(PathBuf::from(rest));
-        }
-        i += 1;
     }
-    None
+    Ok(out)
 }
 
 fn main() -> ExitCode {
@@ -38,12 +71,22 @@ fn main() -> ExitCode {
 
     match cmd {
         "install" => {
-            let core_src = parse_core_src(extra);
-            match platform::install_service(core_src.as_deref()) {
+            let parsed = match parse_install_args(extra) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Invalid install arguments: {}", e);
+                    return ExitCode::from(2);
+                }
+            };
+            match platform::install_service(
+                parsed.core_src.as_deref(),
+                parsed.allowed_sid.as_deref(),
+                parsed.allowed_uid,
+            ) {
                 Ok(()) => {
                     println!(
                         "Installed and started pinned SYSTEM service ({}).",
-                        protocol::SERVICE_NAME
+                        SERVICE_NAME
                     );
                     ExitCode::SUCCESS
                 }
@@ -55,10 +98,7 @@ fn main() -> ExitCode {
         }
         "uninstall" | "remove" => match platform::uninstall_service() {
             Ok(()) => {
-                println!(
-                    "Uninstalled SYSTEM service ({}).",
-                    protocol::SERVICE_NAME
-                );
+                println!("Uninstalled SYSTEM service ({}).", SERVICE_NAME);
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -87,7 +127,7 @@ fn main() -> ExitCode {
                     ipc::wait_shutdown_signal().await;
                     let _ = tx.send(true);
                 });
-                ipc::serve_ipc(supervisor::CoreSupervisor::new(None), rx).await
+                ipc::serve_ipc(supervisor::CoreSupervisor::new(None), rx, None).await
             });
             match res {
                 Ok(()) => ExitCode::SUCCESS,
@@ -101,7 +141,7 @@ fn main() -> ExitCode {
             println!(
                 "networkhelper-service {} (protocol v{}, {}/{})",
                 env!("CARGO_PKG_VERSION"),
-                protocol::SERVICE_PROTOCOL_VERSION,
+                SERVICE_PROTOCOL_VERSION,
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );
@@ -109,7 +149,7 @@ fn main() -> ExitCode {
         }
         other => {
             eprintln!(
-                "Unknown command '{}'. Usage: networkhelper-service [install [--core-src <path>]|uninstall|run|service-main|version]",
+                "Unknown command '{}'. Usage: networkhelper-service [install [--core-src <path>] [--allowed-sid <sid>] [--allowed-uid <uid>]|uninstall|run|service-main|version]",
                 other
             );
             ExitCode::from(2)

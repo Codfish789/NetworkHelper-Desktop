@@ -1,102 +1,181 @@
 use crate::ipc::serve_ipc;
-use crate::manifest::install_pinned_binaries;
-use crate::protocol::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
+use crate::manifest::{cleanup_installed_artifacts, install_pinned_binaries};
 use crate::supervisor::CoreSupervisor;
+use networkhelper_service_protocol::{SERVICE_DESCRIPTION, SERVICE_DISPLAY_NAME, SERVICE_NAME};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo as WinServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
-fn sc_exe_path() -> PathBuf {
+fn check_conflicting_tui_task() -> Result<(), String> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    PathBuf::from(root).join("System32").join("sc.exe")
+    let schtasks = PathBuf::from(root).join("System32").join("schtasks.exe");
+    if let Ok(out) = Command::new(schtasks)
+        .args(["/Query", "/TN", "NetworkHelper-Core"])
+        .output()
+    {
+        if out.status.success() {
+            return Err(
+                "Conflicting TUI scheduled task 'NetworkHelper-Core' is currently installed; run 'nhctl service uninstall' first to prevent port/dataDir conflicts."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn stop_and_delete_existing(manager: &ServiceManager) -> Result<(), String> {
+    let Ok(service) = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    ) else {
+        return Ok(());
+    };
+
+    if let Ok(st) = service.query_status() {
+        if st.current_state != ServiceState::Stopped {
+            let _ = service.stop();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if let Ok(cur) = service.query_status() {
+                    if cur.current_state == ServiceState::Stopped {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    service
+        .delete()
+        .map_err(|e| format!("failed to delete existing Windows service: {}", e))?;
+    drop(service);
+
+    // Wait briefly for SCM to finish purging the deleted service handle before re-creation.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if manager
+            .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
+            .is_err()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
 }
 
 /// Installs pinned binaries into C:\Program Files\NetworkHelper\bin and registers
-/// NetworkHelperService under the LocalSystem account using absolute System32\sc.exe.
-pub fn install_service(core_src: Option<&Path>) -> Result<(), String> {
-    let sc = sc_exe_path();
-    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
-    let _ = Command::new(&sc).args(["delete", SERVICE_NAME]).output();
-    std::thread::sleep(Duration::from_millis(500));
+/// NetworkHelperService under LocalSystem using native Windows SCM APIs.
+pub fn install_service(
+    core_src: Option<&Path>,
+    allowed_sid: Option<&str>,
+    allowed_uid: Option<u32>,
+) -> Result<(), String> {
+    check_conflicting_tui_task()?;
 
-    let (installed_svc, _manifest) = install_pinned_binaries(core_src)?;
-    let bin_path = format!("\"{}\" service-main", installed_svc.display());
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(|e| {
+        format!(
+            "open Windows SCM (Administrator privileges required): {}",
+            e
+        )
+    })?;
 
-    let out = Command::new(&sc)
-        .args([
-            "create",
-            SERVICE_NAME,
-            "binPath=",
-            &bin_path,
-            "DisplayName=",
-            SERVICE_DISPLAY_NAME,
-            "start=",
-            "auto",
-            "obj=",
-            "LocalSystem",
-        ])
-        .output()
-        .map_err(|e| format!("failed to run sc.exe create: {}", e))?;
+    stop_and_delete_existing(&manager)?;
 
-    if !out.status.success() {
-        return Err(format!(
-            "sc.exe create failed (Administrator privileges required): {}",
-            String::from_utf8_lossy(&out.stdout)
-        ));
-    }
+    let (installed_svc, _manifest) = install_pinned_binaries(core_src, allowed_sid, allowed_uid)?;
 
-    let _ = Command::new(&sc)
-        .args(["description", SERVICE_NAME, SERVICE_DESCRIPTION])
-        .output();
+    let svc_info = WinServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: installed_svc,
+        launch_arguments: vec![OsString::from("service-main")],
+        dependencies: vec![],
+        account_name: None, // LocalSystem
+        account_password: None,
+    };
 
-    let _ = Command::new(&sc)
-        .args([
-            "failure",
-            SERVICE_NAME,
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/5000/restart/10000/restart/30000",
-        ])
-        .output();
+    let service = manager
+        .create_service(
+            &svc_info,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        )
+        .map_err(|e| format!("create Windows service failed: {}", e))?;
 
-    let start_out = Command::new(&sc)
-        .args(["start", SERVICE_NAME])
-        .output()
-        .map_err(|e| format!("failed to run sc.exe start: {}", e))?;
+    let _ = service.set_description(SERVICE_DESCRIPTION);
+    let _ = service.update_failure_actions(ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(5),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(10),
+            },
+            ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(30),
+            },
+        ]),
+    });
 
-    if !start_out.status.success() {
-        return Err(format!(
-            "sc.exe start failed: {}",
-            String::from_utf8_lossy(&start_out.stdout)
-        ));
+    service
+        .start::<OsString>(&[])
+        .map_err(|e| format!("start Windows service failed: {}", e))?;
+
+    // Wait briefly for service to reach Running state.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(st) = service.query_status() {
+            if st.current_state == ServiceState::Running {
+                return Ok(());
+            }
+            if st.current_state == ServiceState::Stopped {
+                return Err(format!(
+                    "Windows service stopped immediately during startup (exit={:?})",
+                    st.exit_code
+                ));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
     Ok(())
 }
 
 pub fn uninstall_service() -> Result<(), String> {
-    let sc = sc_exe_path();
-    let _ = Command::new(&sc).args(["stop", SERVICE_NAME]).output();
-    std::thread::sleep(Duration::from_millis(400));
-    let out = Command::new(&sc)
-        .args(["delete", SERVICE_NAME])
-        .output()
-        .map_err(|e| format!("sc.exe delete failed: {}", e))?;
-    if !out.status.success() {
-        return Err(format!(
-            "sc.exe delete failed: {}",
-            String::from_utf8_lossy(&out.stdout)
-        ));
-    }
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| {
+            format!(
+                "open Windows SCM (Administrator privileges required): {}",
+                e
+            )
+        })?;
+    stop_and_delete_existing(&manager)?;
+    cleanup_installed_artifacts();
     Ok(())
 }
 
@@ -108,9 +187,25 @@ pub fn run_as_os_service() -> Result<(), String> {
 fn windows_service_main(_arguments: Vec<OsString>) {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let tx_clone = shutdown_tx.clone();
+    let status_handle_slot: Arc<Mutex<Option<service_control_handler::ServiceStatusHandle>>> =
+        Arc::new(Mutex::new(None));
+    let slot_for_handler = status_handle_slot.clone();
 
     let status_handle = match service_control_handler::register(SERVICE_NAME, move |ev| match ev {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            if let Ok(guard) = slot_for_handler.lock() {
+                if let Some(ref h) = *guard {
+                    let _ = h.set_service_status(ServiceStatus {
+                        service_type: ServiceType::OWN_PROCESS,
+                        current_state: ServiceState::StopPending,
+                        controls_accepted: ServiceControlAccept::empty(),
+                        exit_code: ServiceExitCode::Win32(0),
+                        checkpoint: 1,
+                        wait_hint: Duration::from_secs(10),
+                        process_id: None,
+                    });
+                }
+            }
             let _ = tx_clone.send(true);
             ServiceControlHandlerResult::NoError
         }
@@ -121,26 +216,59 @@ fn windows_service_main(_arguments: Vec<OsString>) {
         Err(_) => return,
     };
 
+    if let Ok(mut guard) = status_handle_slot.lock() {
+        *guard = Some(status_handle);
+    }
+
+    // Report StartPending until the secured IPC listener has bound cleanly.
     let _ = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
-        current_state: ServiceState::Running,
-        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        current_state: ServiceState::StartPending,
+        controls_accepted: ServiceControlAccept::empty(),
         exit_code: ServiceExitCode::Win32(0),
-        checkpoint: 0,
-        wait_hint: Duration::default(),
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(10),
         process_id: None,
     });
 
-    if let Ok(rt) = tokio::runtime::Runtime::new() {
-        let sup = CoreSupervisor::new(None);
-        let _ = rt.block_on(serve_ipc(sup, shutdown_rx));
+    let mut exit_code = ServiceExitCode::Win32(0);
+
+    match tokio::runtime::Runtime::new() {
+        Ok(rt) => {
+            let sup = CoreSupervisor::new(None);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let handle_for_ready = status_handle;
+            rt.spawn(async move {
+                if let Ok(Ok(())) = ready_rx.await {
+                    let _ = handle_for_ready.set_service_status(ServiceStatus {
+                        service_type: ServiceType::OWN_PROCESS,
+                        current_state: ServiceState::Running,
+                        controls_accepted: ServiceControlAccept::STOP
+                            | ServiceControlAccept::SHUTDOWN,
+                        exit_code: ServiceExitCode::Win32(0),
+                        checkpoint: 0,
+                        wait_hint: Duration::default(),
+                        process_id: None,
+                    });
+                }
+            });
+            if rt
+                .block_on(serve_ipc(sup, shutdown_rx, Some(ready_tx)))
+                .is_err()
+            {
+                exit_code = ServiceExitCode::ServiceSpecific(1);
+            }
+        }
+        Err(_) => {
+            exit_code = ServiceExitCode::ServiceSpecific(2);
+        }
     }
 
     let _ = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,
         controls_accepted: ServiceControlAccept::empty(),
-        exit_code: ServiceExitCode::Win32(0),
+        exit_code,
         checkpoint: 0,
         wait_hint: Duration::default(),
         process_id: None,

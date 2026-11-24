@@ -30,11 +30,7 @@ pub fn update_tray_locale(app: &AppHandle, locale_tag: &str) -> Result<(), Strin
     Ok(())
 }
 
-pub fn setup_tray(
-    app: &AppHandle,
-    core: CoreClient,
-    service: ServiceBridge,
-) -> tauri::Result<()> {
+pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> tauri::Result<()> {
     let initial_locale = Locale::detect_system();
     let s = initial_locale.tray_strings();
     let menu = build_tray_menu(app, initial_locale)?;

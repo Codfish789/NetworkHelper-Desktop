@@ -1,4 +1,4 @@
-use crate::core_client::{CoreClient, EndpointConfig};
+use crate::core_client::{CoreClient, EndpointConfig, PublicEndpointView};
 use crate::i18n::Locale;
 use crate::service_bridge::{ServiceBridge, ServiceBridgeStatus};
 use crate::tray::update_tray_locale;
@@ -9,6 +9,14 @@ use tauri::{AppHandle, State};
 pub struct AppState {
     pub core: CoreClient,
     pub service: ServiceBridge,
+}
+
+fn require_non_empty_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err(format!("{} must be 1..160 characters", field));
+    }
+    Ok(trimmed)
 }
 
 /// Percent-encodes a single URL path segment or query value so user-supplied IDs cannot perform path traversal
@@ -39,8 +47,9 @@ pub async fn set_ui_locale(
 }
 
 #[tauri::command]
-pub async fn get_core_endpoint(state: State<'_, AppState>) -> Result<EndpointConfig, String> {
-    Ok(state.core.refresh_discovered_endpoint().await)
+pub async fn get_core_endpoint(state: State<'_, AppState>) -> Result<PublicEndpointView, String> {
+    let _ = state.core.refresh_discovered_endpoint().await;
+    Ok(state.core.get_public_endpoint().await)
 }
 
 #[tauri::command]
@@ -49,9 +58,10 @@ pub async fn set_core_endpoint(
     http_url: String,
     secret: Option<String>,
     mode: Option<String>,
-) -> Result<EndpointConfig, String> {
+) -> Result<PublicEndpointView, String> {
     let ep = EndpointConfig {
         http_url,
+        ipc_path: None,
         secret: secret.filter(|s| !s.trim().is_empty()),
         mode: mode.unwrap_or_else(|| "external".into()),
     };
@@ -60,12 +70,18 @@ pub async fn set_core_endpoint(
 
 #[tauri::command]
 pub async fn core_snapshot(state: State<'_, AppState>) -> Result<Value, String> {
-    state.core.request(Method::GET, "/api/v1/snapshot", None).await
+    state
+        .core
+        .request(Method::GET, "/api/v1/snapshot", None)
+        .await
 }
 
 #[tauri::command]
 pub async fn core_doctor(state: State<'_, AppState>) -> Result<Value, String> {
-    state.core.request(Method::GET, "/api/v1/doctor", None).await
+    state
+        .core
+        .request(Method::GET, "/api/v1/doctor", None)
+        .await
 }
 
 #[tauri::command]
@@ -74,10 +90,11 @@ pub async fn core_logs(
     level: Option<String>,
     limit: Option<u32>,
 ) -> Result<Value, String> {
+    let bounded = limit.unwrap_or(200).clamp(1, 1000);
     let path = format!(
         "/api/v1/logs?level={}&limit={}",
         encode_uri_component(&level.unwrap_or_default()),
-        limit.unwrap_or(200)
+        bounded
     );
     state.core.request(Method::GET, &path, None).await
 }
@@ -87,7 +104,8 @@ pub async fn core_audit_logs(
     state: State<'_, AppState>,
     limit: Option<u32>,
 ) -> Result<Value, String> {
-    let path = format!("/api/v1/audit?limit={}", limit.unwrap_or(100));
+    let bounded = limit.unwrap_or(100).clamp(1, 1000);
+    let path = format!("/api/v1/audit?limit={}", bounded);
     state.core.request(Method::GET, &path, None).await
 }
 
@@ -112,10 +130,8 @@ pub async fn core_restore_backup(
     state: State<'_, AppState>,
     backup_id: String,
 ) -> Result<Value, String> {
-    let path = format!(
-        "/api/v1/hosts/restore/{}",
-        encode_uri_component(&backup_id)
-    );
+    let id = require_non_empty_id(&backup_id, "backupId")?;
+    let path = format!("/api/v1/hosts/restore/{}", encode_uri_component(id));
     state
         .core
         .request(Method::POST, &path, Some(serde_json::json!({})))
@@ -171,13 +187,14 @@ pub async fn core_commit_preview(
     state: State<'_, AppState>,
     plan_id: String,
 ) -> Result<Value, String> {
+    let pid = require_non_empty_id(&plan_id, "planId")?;
     state
         .core
         .request(
             Method::POST,
             &format!(
                 "/api/v1/apply/previews/{}/commit",
-                encode_uri_component(&plan_id)
+                encode_uri_component(pid)
             ),
             Some(serde_json::json!({})),
         )
@@ -231,11 +248,12 @@ pub async fn core_start_resolvers(
 
 #[tauri::command]
 pub async fn core_cancel_job(state: State<'_, AppState>, job_id: String) -> Result<Value, String> {
+    let jid = require_non_empty_id(&job_id, "jobId")?;
     state
         .core
         .request(
             Method::POST,
-            &format!("/api/v1/jobs/{}/cancel", encode_uri_component(&job_id)),
+            &format!("/api/v1/jobs/{}/cancel", encode_uri_component(jid)),
             Some(serde_json::json!({})),
         )
         .await
@@ -255,11 +273,12 @@ pub async fn core_patch_rule(
     id: String,
     patch: Value,
 ) -> Result<Value, String> {
+    let rid = require_non_empty_id(&id, "ruleId")?;
     state
         .core
         .request(
             Method::PATCH,
-            &format!("/api/v1/rules/{}", encode_uri_component(&id)),
+            &format!("/api/v1/rules/{}", encode_uri_component(rid)),
             Some(patch),
         )
         .await
@@ -267,11 +286,12 @@ pub async fn core_patch_rule(
 
 #[tauri::command]
 pub async fn core_delete_rule(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let rid = require_non_empty_id(&id, "ruleId")?;
     state
         .core
         .request(
             Method::DELETE,
-            &format!("/api/v1/rules/{}", encode_uri_component(&id)),
+            &format!("/api/v1/rules/{}", encode_uri_component(rid)),
             None,
         )
         .await
@@ -430,11 +450,12 @@ pub async fn core_patch_subscription(
     id: String,
     patch: Value,
 ) -> Result<Value, String> {
+    let sid = require_non_empty_id(&id, "subscriptionId")?;
     state
         .core
         .request(
             Method::PATCH,
-            &format!("/api/v1/subscriptions/{}", encode_uri_component(&id)),
+            &format!("/api/v1/subscriptions/{}", encode_uri_component(sid)),
             Some(patch),
         )
         .await
@@ -446,7 +467,8 @@ pub async fn core_delete_subscription(
     id: String,
     remove_rules: Option<bool>,
 ) -> Result<Value, String> {
-    let enc = encode_uri_component(&id);
+    let sid = require_non_empty_id(&id, "subscriptionId")?;
+    let enc = encode_uri_component(sid);
     let path = if remove_rules == Some(false) {
         format!("/api/v1/subscriptions/{}?removeRules=false", enc)
     } else {
@@ -460,13 +482,14 @@ pub async fn core_preview_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Value, String> {
+    let sid = require_non_empty_id(&id, "subscriptionId")?;
     state
         .core
         .request(
             Method::POST,
             &format!(
                 "/api/v1/subscriptions/{}/preview",
-                encode_uri_component(&id)
+                encode_uri_component(sid)
             ),
             Some(serde_json::json!({})),
         )
@@ -480,11 +503,12 @@ pub async fn core_sync_subscription(
     force: Option<bool>,
     apply: Option<bool>,
 ) -> Result<Value, String> {
+    let sid = require_non_empty_id(&id, "subscriptionId")?;
     state
         .core
         .request(
             Method::POST,
-            &format!("/api/v1/subscriptions/{}/sync", encode_uri_component(&id)),
+            &format!("/api/v1/subscriptions/{}/sync", encode_uri_component(sid)),
             Some(serde_json::json!({
                 "force": force.unwrap_or(false),
                 "apply": apply.unwrap_or(false),
@@ -558,7 +582,7 @@ pub async fn service_stop_core(state: State<'_, AppState>) -> Result<Value, Stri
 
 #[tauri::command]
 pub async fn service_restart_core(state: State<'_, AppState>) -> Result<Value, String> {
-    state.service.restart_core_via_service().await
+    state.service.restart_core_via_service(&state.core).await
 }
 
 #[tauri::command]

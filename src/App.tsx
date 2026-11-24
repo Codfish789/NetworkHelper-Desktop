@@ -23,6 +23,7 @@ import type {
   CoreSnapshot,
   DoctorReport,
   EndpointConfig,
+  HealthReport,
   HostsBackupInfo,
   JobSnapshot,
   LogEntry,
@@ -73,7 +74,14 @@ const NAV_ITEMS: { key: NavKey; labelKey: MessageKey; icon: React.ComponentType<
 export default function App() {
   const { locale, setPreference, t } = useI18n();
   const [nav, setNav] = useState<NavKey>("overview");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    try {
+      const saved = localStorage.getItem("nh.desktop.theme");
+      return saved === "light" ? "light" : "dark";
+    } catch {
+      return "dark";
+    }
+  });
   const [connected, setConnected] = useState(false);
   const [snapshot, setSnapshot] = useState<CoreSnapshot | null>(null);
   const [serviceStatus, setServiceStatus] = useState<ServiceBridgeStatus | null>(null);
@@ -84,6 +92,7 @@ export default function App() {
   const [backups, setBackups] = useState<HostsBackupInfo[]>([]);
   const [resolvers, setResolvers] = useState<ResolverNodeResult[]>([]);
   const [previewPlan, setPreviewPlan] = useState<ApplyPlan | null>(null);
+  const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
   const [toasts, setToasts] = useState<{ id: number; msg: string; err?: boolean }[]>([]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -127,7 +136,21 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("nh.desktop.theme", theme);
+    } catch {}
   }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPreviewPlan(null);
+        setHealthReport(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // Synchronize active UI locale with Rust shell (Accept-Language + native System Tray)
   useEffect(() => {
@@ -136,6 +159,7 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+    let cancelled = false;
     let unlistenEv = () => {};
     let unlistenConn = () => {};
     desktopApi.onCoreEvent((ev) => {
@@ -144,8 +168,16 @@ export default function App() {
       if (type === "job.completed" && payload?.kind === "preview" && payload?.report) {
         setPreviewPlan(payload.report as ApplyPlan);
       }
+      if (type === "job.completed" && payload?.kind === "health" && payload?.report) {
+        setHealthReport(payload.report as HealthReport);
+      }
       if (type === "job.completed" && payload?.kind === "resolvers" && Array.isArray(payload?.report)) {
         setResolvers(payload.report as ResolverNodeResult[]);
+      }
+      if (type === "job.failed" && payload) {
+        const errObj = payload.error as { message?: string } | undefined;
+        const msg = errObj?.message || String(payload.message ?? "Job failed");
+        notify(msg, true);
       }
       if (type === "log.entry" && payload) {
         setLogs((prev) => [...prev.slice(-400), payload as unknown as LogEntry]);
@@ -157,9 +189,27 @@ export default function App() {
         return;
       }
       scheduleRefresh();
-    }).then((fn) => { unlistenEv = fn; });
-    desktopApi.onCoreConnection((c) => setConnected(c)).then((fn) => { unlistenConn = fn; });
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenEv = fn;
+      }
+    });
+    desktopApi.onCoreConnection((c) => {
+      setConnected(c);
+      if (c) {
+        refreshAll();
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenConn = fn;
+      }
+    });
     return () => {
+      cancelled = true;
       if (refreshTimerRef.current) {
         clearTimeout(refreshTimerRef.current);
         refreshTimerRef.current = null;
@@ -167,7 +217,7 @@ export default function App() {
       unlistenEv();
       unlistenConn();
     };
-  }, [refreshAll, scheduleRefresh]);
+  }, [notify, refreshAll, scheduleRefresh]);
 
   const handleLocaleSwitch = async (nextLocale: Locale) => {
     setPreference(nextLocale);
@@ -355,7 +405,7 @@ export default function App() {
           ) : nav === "overview" ? (
             <OverviewPage snapshot={snapshot} backups={backups} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "rules" ? (
-            <RulesPage rules={snapshot.rules} groups={snapshot.groups} onRefresh={refreshAll} onNotify={notify} />
+            <RulesPage rules={snapshot.rules ?? []} groups={snapshot.groups ?? []} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "subscriptions" ? (
             <SubscriptionsPage subscriptions={snapshot.subscriptions ?? []} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "results" ? (
@@ -378,19 +428,19 @@ export default function App() {
 
       {/* Preview-then-Commit Diff Modal */}
       {previewPlan && (
-        <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]">
             <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
               <h3 className="text-sm font-semibold">{t("preview.title", { id: previewPlan.planId })}</h3>
-              <button onClick={() => setPreviewPlan(null)} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
+              <button onClick={() => setPreviewPlan(null)} aria-label={t("common.close")} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
             </div>
             <div className="overflow-y-auto p-5 text-xs space-y-3">
               <div className="text-[var(--muted)]">
                 {t("preview.summary", {
-                  added: previewPlan.summary.added,
-                  replaced: previewPlan.summary.replaced,
-                  removed: previewPlan.summary.removed,
-                  unchanged: previewPlan.summary.unchanged,
+                  added: previewPlan.summary?.added ?? 0,
+                  replaced: previewPlan.summary?.replaced ?? 0,
+                  removed: previewPlan.summary?.removed ?? 0,
+                  unchanged: previewPlan.summary?.unchanged ?? 0,
                 })}
               </div>
               <table className="w-full text-left">
@@ -403,7 +453,7 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {previewPlan.changes.map((c, idx) => (
+                  {(previewPlan.changes ?? []).map((c, idx) => (
                     <tr key={idx} className="border-b border-[var(--border)]/50">
                       <td className="py-1.5 uppercase font-semibold">{c.action}</td>
                       <td className="py-1.5">{c.domain}</td>
@@ -432,6 +482,53 @@ export default function App() {
                 className="rounded-lg bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
               >
                 {t("preview.commitBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Health Check Report Modal */}
+      {healthReport && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
+          <div className="flex max-h-[82vh] w-full max-w-3xl flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+            <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
+              <h3 className="text-sm font-semibold">
+                {t("health.modalTitle")} ({healthReport.healthy}/{healthReport.total})
+              </h3>
+              <button onClick={() => setHealthReport(null)} aria-label={t("common.close")} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
+            </div>
+            <div className="overflow-y-auto p-5 text-xs">
+              <table className="w-full text-left">
+                <thead>
+                  <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                    <th className="py-1.5">{t("common.domain")}</th>
+                    <th className="py-1.5">{t("common.ipAddress")}</th>
+                    <th className="py-1.5">{t("common.status")}</th>
+                    <th className="py-1.5">{t("common.latency")}</th>
+                    <th className="py-1.5">{t("common.diagnostics")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(healthReport.items ?? []).map((it, idx) => (
+                    <tr key={idx} className="border-b border-[var(--border)]/50">
+                      <td className="py-1.5 font-medium">{it.domain}</td>
+                      <td className="py-1.5 font-mono">{it.ip}:{it.port}</td>
+                      <td className="py-1.5 font-semibold">
+                        <span className={it.healthy ? "text-emerald-400" : "text-red-400"}>
+                          {it.healthy ? "OK" : "UNHEALTHY"}
+                        </span>
+                      </td>
+                      <td className="py-1.5">{it.latencyMs != null ? `${it.latencyMs.toFixed(1)} ms` : "-"}</td>
+                      <td className="py-1.5 text-[var(--muted)]">{it.error || (it.loopbackOnly ? "loopback" : "TLS OK")}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex justify-end border-t border-[var(--border)] px-5 py-3">
+              <button onClick={() => setHealthReport(null)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-1.5 text-xs font-semibold">
+                {t("common.close")}
               </button>
             </div>
           </div>

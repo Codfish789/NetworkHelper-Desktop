@@ -1,3 +1,4 @@
+use crate::service_bridge::{ipc_http_exchange_with_headers, ServiceBridge};
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -6,16 +7,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tracing::{debug, info, warn};
-use url::Url;
+use url::{Host, Url};
 
 const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const SSE_CHUNK_TIMEOUT_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EndpointConfig {
     pub http_url: String,
+    #[serde(default)]
+    pub ipc_path: Option<String>,
     pub secret: Option<String>,
     pub mode: String, // "service" | "sidecar" | "external"
 }
@@ -24,8 +28,34 @@ impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             http_url: "http://127.0.0.1:35566".to_string(),
+            ipc_path: None,
             secret: None,
             mode: "external".to_string(),
+        }
+    }
+}
+
+/// Sanitized endpoint projection safe to return to the React WebView (never contains plaintext Bearer secret).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicEndpointView {
+    pub http_url: String,
+    pub ipc_path: Option<String>,
+    pub mode: String,
+    pub secret_configured: bool,
+}
+
+impl From<&EndpointConfig> for PublicEndpointView {
+    fn from(ep: &EndpointConfig) -> Self {
+        Self {
+            http_url: ep.http_url.clone(),
+            ipc_path: ep.ipc_path.clone(),
+            mode: ep.mode.clone(),
+            secret_configured: ep
+                .secret
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false),
         }
     }
 }
@@ -34,6 +64,7 @@ impl Default for EndpointConfig {
 #[serde(rename_all = "camelCase")]
 struct EndpointFile {
     http_url: Option<String>,
+    ipc_path: Option<String>,
     secret: Option<String>,
     mode: Option<String>,
 }
@@ -43,18 +74,36 @@ struct ManagedEndpoint {
     manual_override: bool,
 }
 
-/// Validates and normalizes an endpoint URL (http/https only, no embedded credentials).
+fn is_loopback_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+        Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+/// Validates and normalizes an endpoint URL:
+/// - `http://` is permitted STRICTLY for loopback hosts (`127.0.0.1`, `::1`, `localhost`)
+/// - Remote hosts require `https://` so Bearer tokens never traverse networks in cleartext
+/// - Embedded credentials (`user:pass@host`) are always rejected
 pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid Core URL: {}", e))?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err("Core endpoint URL must use http:// or https://".into());
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Core endpoint URL must use http:// (loopback) or https://".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Core endpoint URL must not contain embedded credentials".into());
     }
-    if parsed.host_str().is_none() {
-        return Err("Core endpoint URL missing hostname".into());
+    let host = parsed
+        .host()
+        .ok_or_else(|| "Core endpoint URL missing hostname".to_string())?;
+    if scheme == "http" && !is_loopback_host(&host) {
+        return Err(
+            "Cleartext http:// Core endpoints are restricted to loopback; use https:// for remote hosts"
+                .into(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -64,6 +113,7 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
 pub struct CoreClient {
     http: reqwest::Client,
     endpoint: Arc<RwLock<ManagedEndpoint>>,
+    endpoint_gen: Arc<watch::Sender<u64>>,
     locale: Arc<RwLock<String>>,
 }
 
@@ -71,16 +121,20 @@ impl CoreClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
             .build()
             .expect("build reqwest client");
-        let initial = Self::discover_endpoint().unwrap_or_default();
+        let initial = Self::discover_endpoint_from_files().unwrap_or_default();
         let initial_locale = crate::i18n::Locale::detect_system().as_str().to_string();
+        let (tx, _) = watch::channel(0u64);
         Self {
             http,
             endpoint: Arc::new(RwLock::new(ManagedEndpoint {
                 config: initial,
                 manual_override: false,
             })),
+            endpoint_gen: Arc::new(tx),
             locale: Arc::new(RwLock::new(initial_locale)),
         }
     }
@@ -95,8 +149,8 @@ impl CoreClient {
         self.locale.read().await.clone()
     }
 
-    /// Discovers core-endpoint.json prioritizing SYSTEM service data directory, then user data directory.
-    pub fn discover_endpoint() -> Option<EndpointConfig> {
+    /// Discovers core-endpoint.json from local files (prioritizing env override, SYSTEM data dir, then user data dir).
+    pub fn discover_endpoint_from_files() -> Option<EndpointConfig> {
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(env_dir) = std::env::var("NETWORKHELPER_DATA_DIR") {
             if !env_dir.trim().is_empty() {
@@ -133,6 +187,12 @@ impl CoreClient {
             candidates.push(PathBuf::from(
                 "/var/lib/networkhelper-core/core-endpoint.json",
             ));
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                if !xdg.trim().is_empty() {
+                    candidates
+                        .push(PathBuf::from(xdg).join("networkhelper-core/core-endpoint.json"));
+                }
+            }
             if let Ok(home) = std::env::var("HOME") {
                 candidates.push(
                     PathBuf::from(home).join(".config/networkhelper-core/core-endpoint.json"),
@@ -141,16 +201,26 @@ impl CoreClient {
         }
 
         for path in candidates {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 32 * 1024 {
+                continue;
+            }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(parsed) = serde_json::from_str::<EndpointFile>(&raw) {
-                    if let Some(url) = parsed.http_url {
-                        if let Ok(valid_url) = validate_endpoint_url(&url) {
-                            return Some(EndpointConfig {
-                                http_url: valid_url,
-                                secret: parsed.secret,
-                                mode: parsed.mode.unwrap_or_else(|| "external".into()),
-                            });
-                        }
+                    let valid_http = parsed
+                        .http_url
+                        .as_deref()
+                        .and_then(|u| validate_endpoint_url(u).ok());
+                    let ipc_path = parsed.ipc_path.filter(|s| !s.trim().is_empty());
+                    if valid_http.is_some() || ipc_path.is_some() {
+                        return Some(EndpointConfig {
+                            http_url: valid_http.unwrap_or_default(),
+                            ipc_path,
+                            secret: parsed.secret,
+                            mode: parsed.mode.unwrap_or_else(|| "external".into()),
+                        });
                     }
                 }
             }
@@ -162,23 +232,53 @@ impl CoreClient {
         &self,
         mut ep: EndpointConfig,
         manual_override: bool,
-    ) -> Result<EndpointConfig, String> {
-        ep.http_url = validate_endpoint_url(&ep.http_url)?;
-        let mut w = self.endpoint.write().await;
-        // Never leak a locally discovered bearer secret onto a different manually configured host.
-        if manual_override && ep.secret.is_none() && w.config.http_url != ep.http_url {
-            ep.secret = None;
+    ) -> Result<PublicEndpointView, String> {
+        if !ep.http_url.trim().is_empty() {
+            ep.http_url = validate_endpoint_url(&ep.http_url)?;
+        } else if ep
+            .ipc_path
+            .as_deref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            return Err("Core endpoint requires either httpUrl or ipcPath".into());
         }
-        w.config = ep.clone();
-        w.manual_override = manual_override;
-        Ok(ep)
+        let changed = {
+            let mut w = self.endpoint.write().await;
+            // When updating settings on the SAME URL without typing a replacement secret, retain current secret.
+            // Never leak a locally discovered bearer secret onto a different manually configured host!
+            if manual_override && ep.secret.is_none() {
+                if w.config.http_url == ep.http_url {
+                    ep.secret = w.config.secret.clone();
+                } else {
+                    ep.secret = None;
+                }
+            }
+            let changed = w.config.http_url != ep.http_url
+                || w.config.ipc_path != ep.ipc_path
+                || w.config.secret != ep.secret;
+            w.config = ep.clone();
+            w.manual_override = manual_override;
+            changed
+        };
+        if changed {
+            let next = self.endpoint_gen.borrow().wrapping_add(1);
+            let _ = self.endpoint_gen.send(next);
+        }
+        Ok(PublicEndpointView::from(&ep))
     }
 
     pub async fn get_endpoint(&self) -> EndpointConfig {
         self.endpoint.read().await.config.clone()
     }
 
-    /// Refreshes auto-discovered endpoint unless the user explicitly configured a manual endpoint.
+    pub async fn get_public_endpoint(&self) -> PublicEndpointView {
+        let ep = self.get_endpoint().await;
+        PublicEndpointView::from(&ep)
+    }
+
+    /// Refreshes auto-discovered endpoint (prioritizing authorized Service IPC in Service Mode, then files)
+    /// unless the user explicitly configured a manual endpoint.
     pub async fn refresh_discovered_endpoint(&self) -> EndpointConfig {
         {
             let r = self.endpoint.read().await;
@@ -186,9 +286,15 @@ impl CoreClient {
                 return r.config.clone();
             }
         }
-        if let Some(found) = Self::discover_endpoint() {
-            let _ = self.set_endpoint(found.clone(), false).await;
-            return found;
+        if let Some(svc_ep) = ServiceBridge::query_service_core_endpoint().await {
+            if self.set_endpoint(svc_ep.clone(), false).await.is_ok() {
+                return svc_ep;
+            }
+        }
+        if let Some(found) = Self::discover_endpoint_from_files() {
+            if self.set_endpoint(found.clone(), false).await.is_ok() {
+                return found;
+            }
         }
         self.get_endpoint().await
     }
@@ -201,6 +307,40 @@ impl CoreClient {
     ) -> Result<Value, String> {
         let ep = self.get_endpoint().await;
         let loc = self.get_locale().await;
+
+        // If HTTP is disabled ("") and local IPC is configured, speak Control API over local Named Pipe / UDS.
+        if ep.http_url.trim().is_empty() {
+            if let Some(ref ipc) = ep.ipc_path {
+                let payload = match body {
+                    Some(v) => serde_json::to_vec(&v).map_err(|e| e.to_string())?,
+                    None => Vec::new(),
+                };
+                let mut headers: Vec<(&str, String)> = Vec::new();
+                if !loc.is_empty() {
+                    headers.push(("Accept-Language", loc));
+                }
+                if method != Method::GET && method != Method::HEAD {
+                    headers.push(("X-NH-Control", "1".to_string()));
+                }
+                if let Some(ref secret) = ep.secret {
+                    if !secret.is_empty() {
+                        headers.push(("Authorization", format!("Bearer {}", secret)));
+                    }
+                }
+                let header_refs: Vec<(&str, &str)> =
+                    headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let resp = ipc_http_exchange_with_headers(
+                    ipc,
+                    method.as_str(),
+                    path,
+                    &header_refs,
+                    &payload,
+                )
+                .await?;
+                return decode_core_json_response(resp.status, &resp.body);
+            }
+        }
+
         let url = format!("{}{}", ep.http_url.trim_end_matches('/'), path);
         let mut req = self.http.request(method.clone(), &url);
         req = req.header("Accept", "application/json");
@@ -223,33 +363,34 @@ impl CoreClient {
             .send()
             .await
             .map_err(|e| format!("Core unreachable ({}): {}", url, e))?;
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let text = resp
             .text()
             .await
             .map_err(|e| format!("Failed reading Core response: {}", e))?;
-
-        if !status.is_success() {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
-                    let code = val
-                        .pointer("/error/code")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("CORE_ERROR");
-                    return Err(format!("[{}] {}", code, msg));
-                }
-            }
-            return Err(format!("HTTP {}: {}", status.as_u16(), text.trim()));
-        }
-
-        if text.trim().is_empty() {
-            return Ok(serde_json::json!({}));
-        }
-        serde_json::from_str(&text).map_err(|e| format!("Decode Core JSON failed: {}", e))
+        decode_core_json_response(status, &text)
     }
 
     pub async fn get_text(&self, path: &str) -> Result<String, String> {
         let ep = self.get_endpoint().await;
+        if ep.http_url.trim().is_empty() {
+            if let Some(ref ipc) = ep.ipc_path {
+                let mut headers: Vec<(&str, String)> = Vec::new();
+                if let Some(ref secret) = ep.secret {
+                    if !secret.is_empty() {
+                        headers.push(("Authorization", format!("Bearer {}", secret)));
+                    }
+                }
+                let header_refs: Vec<(&str, &str)> =
+                    headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                let resp =
+                    ipc_http_exchange_with_headers(ipc, "GET", path, &header_refs, &[]).await?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(format!("HTTP {}", resp.status));
+                }
+                return Ok(resp.body);
+            }
+        }
         let url = format!("{}{}", ep.http_url.trim_end_matches('/'), path);
         let mut req = self.http.get(&url);
         if let Some(ref secret) = ep.secret {
@@ -265,17 +406,33 @@ impl CoreClient {
     }
 
     /// Spawns a resilient byte-buffered SSE forwarder pushing Core events to Tauri's frontend as `core-event`.
-    /// Buffers raw bytes until complete `\n\n` / `\r\n\r\n` frame boundaries so multi-byte UTF-8 (CJK)
-    /// sequences split across TCP packets are never corrupted, enforces a 2 MiB max buffer cap,
-    /// and resets cursor when Core restarts with a new `instanceId`.
+    /// Immediately cancels & reconnects on endpoint changes, enforces a 45s read timeout (heartbeat is 20s),
+    /// applies exponential backoff on disconnects, and resets cursor when Core restarts with a new `instanceId`.
     pub fn spawn_sse_forwarder(self, app: AppHandle) {
+        let mut ep_watch = self.endpoint_gen.subscribe();
         tauri::async_runtime::spawn(async move {
-            let sse_http = reqwest::Client::builder().build().expect("sse client");
+            let sse_http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .expect("sse client");
             let mut cursor: i64 = 0;
             let mut last_instance_id: Option<String> = None;
+            let mut backoff_secs: u64 = 1;
 
             loop {
                 let ep = self.refresh_discovered_endpoint().await;
+                if ep.http_url.trim().is_empty() {
+                    let _ = app.emit("core-connection", serde_json::json!({ "connected": false }));
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = ep_watch.changed() => { backoff_secs = 1; }
+                    }
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    continue;
+                }
+
                 let url = format!(
                     "{}/api/v1/events?cursor={}",
                     ep.http_url.trim_end_matches('/'),
@@ -288,71 +445,133 @@ impl CoreClient {
                     }
                 }
 
-                match req.send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        info!("Connected to NetworkHelper-Core SSE event stream");
-                        let _ =
-                            app.emit("core-connection", serde_json::json!({ "connected": true }));
-                        let mut stream = resp.bytes_stream();
-                        let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+                let send_res = tokio::select! {
+                    res = req.send() => Some(res),
+                    _ = ep_watch.changed() => {
+                        backoff_secs = 1;
+                        cursor = 0;
+                        None
+                    }
+                };
 
-                        while let Some(chunk) = stream.next().await {
-                            match chunk {
-                                Ok(bytes) => {
-                                    if raw_buf.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
-                                        warn!("SSE frame exceeded 2 MiB cap; resetting stream");
-                                        raw_buf.clear();
+                if let Some(res) = send_res {
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            info!("Connected to NetworkHelper-Core SSE event stream");
+                            backoff_secs = 1;
+                            let _ = app
+                                .emit("core-connection", serde_json::json!({ "connected": true }));
+                            let mut stream = resp.bytes_stream();
+                            let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
+
+                            loop {
+                                let next_item = tokio::select! {
+                                    item = tokio::time::timeout(
+                                        Duration::from_secs(SSE_CHUNK_TIMEOUT_SECS),
+                                        stream.next(),
+                                    ) => item,
+                                    _ = ep_watch.changed() => {
+                                        info!("Core endpoint changed; reconnecting SSE stream");
+                                        cursor = 0;
+                                        backoff_secs = 1;
                                         break;
                                     }
-                                    raw_buf.extend_from_slice(&bytes);
-                                    for frame in drain_sse_frames(&mut raw_buf) {
-                                        for line in frame.lines() {
-                                            if let Some(data) = line.strip_prefix("data:") {
-                                                if let Ok(val) =
-                                                    serde_json::from_str::<Value>(data.trim())
-                                                {
-                                                    if let Some(inst) = val
-                                                        .get("instanceId")
-                                                        .and_then(|s| s.as_str())
-                                                    {
-                                                        if last_instance_id.as_deref()
-                                                            != Some(inst)
-                                                        {
-                                                            last_instance_id =
-                                                                Some(inst.to_string());
-                                                            cursor = 0;
-                                                        }
-                                                    }
-                                                    if let Some(seq) =
-                                                        val.get("seq").and_then(|s| s.as_i64())
-                                                    {
-                                                        cursor = seq;
-                                                    }
-                                                    let _ = app.emit("core-event", val);
+                                };
+                                match next_item {
+                                    Ok(Some(Ok(bytes))) => {
+                                        if raw_buf.len() + bytes.len() > MAX_SSE_BUFFER_BYTES {
+                                            warn!("SSE frame exceeded 2 MiB cap; resetting stream");
+                                            raw_buf.clear();
+                                            break;
+                                        }
+                                        raw_buf.extend_from_slice(&bytes);
+                                        for frame in drain_sse_frames(&mut raw_buf) {
+                                            let mut data_lines: Vec<&str> = Vec::new();
+                                            for line in frame.lines() {
+                                                if let Some(rest) = line.strip_prefix("data:") {
+                                                    let val =
+                                                        rest.strip_prefix(' ').unwrap_or(rest);
+                                                    data_lines.push(val);
                                                 }
+                                            }
+                                            if data_lines.is_empty() {
+                                                continue;
+                                            }
+                                            let joined = data_lines.join("\n");
+                                            if let Ok(val) = serde_json::from_str::<Value>(&joined)
+                                            {
+                                                if let Some(inst) =
+                                                    val.get("instanceId").and_then(|s| s.as_str())
+                                                {
+                                                    if last_instance_id.as_deref() != Some(inst) {
+                                                        last_instance_id = Some(inst.to_string());
+                                                        cursor = 0;
+                                                    }
+                                                }
+                                                if let Some(seq) =
+                                                    val.get("seq").and_then(|s| s.as_i64())
+                                                {
+                                                    cursor = seq;
+                                                }
+                                                let _ = app.emit("core-event", val);
                                             }
                                         }
                                     }
-                                }
-                                Err(e) => {
-                                    warn!("Core SSE stream read error: {}", e);
-                                    break;
+                                    Ok(Some(Err(e))) => {
+                                        warn!("Core SSE stream read error: {}", e);
+                                        break;
+                                    }
+                                    Ok(None) => {
+                                        debug!("Core SSE stream closed by server");
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        warn!("Core SSE stream timed out without heartbeat; reconnecting");
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
-                    Ok(resp) => {
-                        debug!("Core SSE returned HTTP {}", resp.status().as_u16());
-                    }
-                    Err(e) => {
-                        debug!("Core SSE connect retry: {}", e);
+                        Ok(resp) => {
+                            debug!("Core SSE returned HTTP {}", resp.status().as_u16());
+                        }
+                        Err(e) => {
+                            debug!("Core SSE connect retry: {}", e);
+                        }
                     }
                 }
+
                 let _ = app.emit("core-connection", serde_json::json!({ "connected": false }));
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
+                        backoff_secs = (backoff_secs * 2).min(15);
+                    }
+                    _ = ep_watch.changed() => {
+                        backoff_secs = 1;
+                    }
+                }
             }
         });
     }
+}
+
+fn decode_core_json_response(status: u16, text: &str) -> Result<Value, String> {
+    if !(200..300).contains(&status) {
+        if let Ok(val) = serde_json::from_str::<Value>(text) {
+            if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
+                let code = val
+                    .pointer("/error/code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("CORE_ERROR");
+                return Err(format!("[{}] {}", code, msg));
+            }
+        }
+        return Err(format!("HTTP {}: {}", status, text.trim()));
+    }
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str(text).map_err(|e| format!("Decode Core JSON failed: {}", e))
 }
 
 /// Extracts complete SSE frames separated by `\n\n` or `\r\n\r\n` from a raw byte buffer,
@@ -386,9 +605,8 @@ mod tests {
 
     #[test]
     fn sse_frame_parser_preserves_split_multibyte_utf8() {
-        // "网络助手" split mid-character across two TCP chunks must decode without U+FFFD replacement!
         let payload = "data: {\"msg\":\"网络助手\"}\r\n\r\n".as_bytes();
-        let split_at = 16; // right inside a 3-byte UTF-8 character
+        let split_at = 16;
         let mut buf = Vec::new();
         buf.extend_from_slice(&payload[..split_at]);
         assert!(drain_sse_frames(&mut buf).is_empty());
@@ -400,10 +618,29 @@ mod tests {
     }
 
     #[test]
-    fn validate_endpoint_url_rejects_bad_schemes_and_creds() {
+    fn validate_endpoint_url_enforces_loopback_http_and_blocks_cleartext_remote() {
         assert!(validate_endpoint_url("http://127.0.0.1:35566/").is_ok());
-        assert!(validate_endpoint_url("https://core.local:35566").is_ok());
+        assert!(validate_endpoint_url("http://[::1]:35566").is_ok());
+        assert!(validate_endpoint_url("http://localhost:35566").is_ok());
+        assert!(validate_endpoint_url("https://core.example.com:35566").is_ok());
+        // Cleartext remote HTTP must be rejected so Bearer secrets never leak!
+        assert!(validate_endpoint_url("http://192.168.1.50:35566").is_err());
+        assert!(validate_endpoint_url("http://example.com:35566").is_err());
         assert!(validate_endpoint_url("file:///etc/passwd").is_err());
         assert!(validate_endpoint_url("http://user:pass@127.0.0.1:35566").is_err());
+    }
+
+    #[test]
+    fn public_endpoint_view_never_exposes_plaintext_secret() {
+        let ep = EndpointConfig {
+            http_url: "http://127.0.0.1:35566".into(),
+            ipc_path: None,
+            secret: Some("super-secret-bearer".into()),
+            mode: "service".into(),
+        };
+        let pub_view = PublicEndpointView::from(&ep);
+        assert!(pub_view.secret_configured);
+        let serialized = serde_json::to_string(&pub_view).unwrap();
+        assert!(!serialized.contains("super-secret-bearer"));
     }
 }
