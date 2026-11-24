@@ -1,0 +1,301 @@
+export interface EndpointConfig {
+  httpUrl: string;
+  secret?: string | null;
+  mode: "service" | "sidecar" | "external" | string;
+}
+
+export interface ServiceInfo {
+  serviceName: string;
+  version: string;
+  protocolVersion: string;
+  os: string;
+  arch: string;
+  pid: number;
+  coreRunning: boolean;
+  corePid?: number | null;
+  coreBinary?: string | null;
+  dataDir: string;
+  coreHttpUrl?: string | null;
+  coreIpcPath?: string | null;
+  restartCount: number;
+  lastError?: string | null;
+}
+
+export interface ServiceBridgeStatus {
+  serviceReachable: boolean;
+  serviceModeActive: boolean;
+  sidecarRunning: boolean;
+  coreBinaryPath?: string | null;
+  serviceBinaryPath?: string | null;
+  serviceInfo?: ServiceInfo | null;
+  os: string;
+  arch: string;
+}
+
+export interface CoreInfo {
+  version: string;
+  commit: string;
+  buildDate: string;
+  protocolVersion: string;
+  minProtocolVersion: string;
+  instanceId: string;
+  generation: number;
+  os: string;
+  arch: string;
+  pid: number;
+  startedAt: string;
+  mode: string;
+  capabilities: {
+    hostsWritable: boolean;
+    proxySupported: boolean;
+    caTrustManage: boolean;
+    redirectSupport: boolean;
+    icmpSupport: boolean;
+  };
+  paths: {
+    dataDir: string;
+    configFile: string;
+    rulesFile: string;
+    stateFile: string;
+    caDir: string;
+    hostsFile: string;
+    ipcAddress?: string;
+  };
+}
+
+export interface Rule {
+  id: string;
+  name: string;
+  group: string;
+  enabled: boolean;
+  domains: string[];
+  resolveDomains?: string[];
+  staticIPs?: string[];
+  port?: number;
+  probeUrl?: string;
+  forceCloudflare?: boolean;
+  note?: string;
+  builtin?: boolean;
+}
+
+export interface RuleGroup {
+  name: string;
+  total: number;
+  enabled: number;
+}
+
+export interface HostsEntry {
+  domain: string;
+  ip: string;
+  ruleId?: string;
+}
+
+export interface HostsStatus {
+  path: string;
+  tag: string;
+  mode: "ip" | "loopback";
+  loopbackIP: string;
+  writable: boolean;
+  writeError?: string;
+  hasBackup: boolean;
+  digest: string;
+  entryCount: number;
+  entries: HostsEntry[];
+  lockHolder?: string;
+}
+
+export interface ProxyStatus {
+  running: boolean;
+  listen: string;
+  httpListen: string;
+  sniMode: string;
+  allowAll: boolean;
+  allowedCount: number;
+  restartRequired: boolean;
+  activeConns: number;
+  httpsRequests: number;
+  httpRequests: number;
+  tunneledConns: number;
+  certCacheSize: number;
+  lastUpstreamIp?: string;
+  lastError?: string;
+}
+
+export interface CAStatus {
+  caDir: string;
+  certPath: string;
+  keyPath: string;
+  exists: boolean;
+  valid: boolean;
+  permissionsSafe: boolean;
+  fingerprintSha256?: string;
+  systemTrusted: boolean;
+  systemUntrusted?: boolean;
+  systemTrustDetail?: string;
+  nssTrusted: boolean;
+  nssDetail?: string;
+  error?: string;
+}
+
+export interface RedirectStatus {
+  supported: boolean;
+  needed: boolean;
+  installed: boolean;
+  loopbackIP: string;
+  targetPort: number;
+  command?: string;
+  detail?: string;
+}
+
+export interface SchedulerEvent {
+  timestamp: string;
+  kind: string;
+  message: string;
+}
+
+export interface SchedulerStatus {
+  running: boolean;
+  refreshIntervalSec: number;
+  healthCheckSec: number;
+  refreshOnStartup: boolean;
+  runCount: number;
+  healthCount: number;
+  lastRefreshAt?: string;
+  nextRefreshAt?: string;
+  lastHealthAt?: string;
+  lastError?: string;
+  recentEvents?: SchedulerEvent[];
+}
+
+export interface CloudflarePoolStatus {
+  enabled: boolean;
+  source: string;
+  origin: string;
+  poolSize: number;
+  customIps?: string[];
+  sampleIps?: string[];
+  updatedAt?: string;
+  lastError?: string;
+}
+
+export interface RuleProbeResult {
+  ruleId: string;
+  ruleName: string;
+  group: string;
+  status: string;
+  reused?: boolean;
+  sniBlocked?: boolean;
+  sniRescued?: boolean;
+  systemFallback?: boolean;
+  cloudflareActive?: boolean;
+  reason?: string;
+  selectedIp?: string;
+  selectedIpv6?: string;
+  bestLatencyMs?: number;
+  jitterMs?: number;
+  speedKBps?: number;
+  durationMs: number;
+  measuredAt: string;
+}
+
+export interface HostsDiffEntry {
+  action: "add" | "replace" | "remove" | "unchanged";
+  domain: string;
+  oldIp?: string;
+  newIp?: string;
+  ruleId?: string;
+}
+
+export interface ApplyPlan {
+  planId: string;
+  createdAt: string;
+  expiresAt: string;
+  mode: string;
+  configVersion: number;
+  rulesVersion: number;
+  hostsDigest: string;
+  consumed: boolean;
+  entries: HostsEntry[];
+  changes: HostsDiffEntry[];
+  summary: {
+    added: number;
+    replaced: number;
+    removed: number;
+    unchanged: number;
+  };
+}
+
+export interface JobSnapshot {
+  jobId: string;
+  kind: string;
+  source: string;
+  status: "queued" | "running" | "canceling" | "completed" | "failed" | "canceled";
+  seq: number;
+  phase?: string;
+  message?: string;
+  done: number;
+  total: number;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  report?: unknown;
+  error?: { code: string; message: string };
+}
+
+export interface ResolverNodeResult {
+  name: string;
+  type: string;
+  address: string;
+  success: boolean;
+  latencyMs: number;
+  ips?: string[];
+  error?: string;
+}
+
+export interface DoctorReport {
+  checkedAt: string;
+  problems: number;
+  warnings: number;
+  items: {
+    id: string;
+    name: string;
+    status: "ok" | "warn" | "fail" | "skip";
+    detail: string;
+    hint?: string;
+  }[];
+}
+
+export interface LogEntry {
+  seq: number;
+  timestamp: string;
+  level: string;
+  component: string;
+  message: string;
+}
+
+export interface ModeStatus {
+  hostsOptimize: boolean;
+  sniGuard: boolean;
+  effectiveMode: "hosts_optimize" | "sni_guard" | "combined" | "disabled" | string;
+}
+
+export interface CoreSnapshot {
+  info: CoreInfo;
+  modes: ModeStatus;
+  configVersion: number;
+  rulesVersion: number;
+  eventCursor: number;
+  config: Record<string, unknown>;
+  rules: Rule[];
+  groups: RuleGroup[];
+  hosts: HostsStatus;
+  proxy: ProxyStatus;
+  ca: CAStatus;
+  redirect: RedirectStatus;
+  scheduler: SchedulerStatus;
+  cloudflare: CloudflarePoolStatus;
+  activeJob?: JobSnapshot | null;
+  lastJob?: JobSnapshot | null;
+  lastResults?: RuleProbeResult[];
+  lastAppliedAt?: string;
+}

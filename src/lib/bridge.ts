@@ -1,0 +1,76 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  CoreSnapshot,
+  DoctorReport,
+  EndpointConfig,
+  JobSnapshot,
+  LogEntry,
+  Rule,
+  ServiceBridgeStatus,
+} from "../types/api";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`Tauri runtime unavailable for command '${cmd}'. Run via 'npm run tauri dev'.`);
+  }
+  return invoke<T>(cmd, args);
+}
+
+export const desktopApi = {
+  getCoreEndpoint: () => call<EndpointConfig>("get_core_endpoint"),
+  setCoreEndpoint: (httpUrl: string, secret?: string, mode?: string) =>
+    call<EndpointConfig>("set_core_endpoint", { httpUrl, secret, mode }),
+
+  snapshot: () => call<CoreSnapshot>("core_snapshot"),
+  doctor: () => call<DoctorReport>("core_doctor"),
+  logs: (level?: string, limit = 200) => call<LogEntry[]>("core_logs", { level, limit }),
+
+  startProbe: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
+    call<JobSnapshot>("core_start_probe", { ruleIds, fresh, withSpeed }),
+  startPreview: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
+    call<JobSnapshot>("core_start_preview", { ruleIds, fresh, withSpeed }),
+  commitPreview: (planId: string) => call<Record<string, unknown>>("core_commit_preview", { planId }),
+  restoreHosts: (fromBackup = false) => call<Record<string, unknown>>("core_restore_hosts", { fromBackup }),
+  startHealth: () => call<JobSnapshot>("core_start_health"),
+  startResolvers: (domain?: string) => call<JobSnapshot>("core_start_resolvers", { domain }),
+  cancelJob: (jobId: string) => call<JobSnapshot>("core_cancel_job", { jobId }),
+
+  upsertRule: (rule: Rule) => call("core_upsert_rule", { rule }),
+  patchRule: (id: string, patch: Record<string, unknown>) => call("core_patch_rule", { id, patch }),
+  deleteRule: (id: string) => call("core_delete_rule", { id }),
+  toggleGroup: (group: string, enabled: boolean) => call("core_toggle_group", { group, enabled }),
+  importRules: (content?: string, url?: string) => call("core_import_rules", { content, url }),
+  exportRules: () => call<string>("core_export_rules"),
+  patchConfig: (patch: Record<string, unknown>) => call("core_patch_config", { patch }),
+
+  proxyAction: (action: "start" | "stop" | "restart") => call("core_proxy_action", { action }),
+  caAction: (action: "init" | "install" | "remove") => call("core_ca_action", { action }),
+  redirectAction: (action: "install" | "remove") => call("core_redirect_action", { action }),
+  schedulerAction: (action: "start" | "stop", payload?: Record<string, unknown>) =>
+    call("core_scheduler_action", { action, payload }),
+  cloudflareRefresh: () => call("core_cloudflare_refresh"),
+
+  // SYSTEM Service Mode & User Sidecar lifecycle
+  serviceStatus: () => call<ServiceBridgeStatus>("service_status"),
+  serviceInstall: () => call<string>("service_install"),
+  serviceUninstall: () => call<string>("service_uninstall"),
+  serviceStartCore: (coreBinary?: string) => call("service_start_core", { coreBinary }),
+  serviceStopCore: () => call("service_stop_core"),
+  serviceRestartCore: () => call("service_restart_core"),
+  sidecarStartCore: (coreBinary?: string) => call<string>("sidecar_start_core", { coreBinary }),
+  sidecarStopCore: () => call<string>("sidecar_stop_core"),
+
+  onCoreEvent: async (cb: (event: Record<string, unknown>) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<Record<string, unknown>>("core-event", (ev) => cb(ev.payload));
+  },
+  onCoreConnection: async (cb: (connected: boolean) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<{ connected: boolean }>("core-connection", (ev) => cb(ev.payload.connected));
+  },
+};
