@@ -1,5 +1,5 @@
 use crate::core_client::{CoreClient, EndpointConfig};
-use networkhelper_service_protocol::default_service_ipc_endpoint;
+use networkhelper_service_protocol::{default_install_bin_dir, default_service_ipc_endpoint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -219,10 +219,24 @@ impl ServiceBridge {
     }
 
     /// Requests OS privilege elevation to stop and remove `networkhelper-service`.
+    /// Prefers the root/Administrator-installed pinned service binary when present.
     pub async fn uninstall_system_service(&self) -> Result<String, String> {
-        let svc_bin = Self::locate_binary("networkhelper-service").ok_or_else(|| {
-            "networkhelper-service binary not found beside desktop app".to_string()
-        })?;
+        let svc_name = if cfg!(target_os = "windows") {
+            "networkhelper-service.exe"
+        } else {
+            "networkhelper-service"
+        };
+        let pinned = default_install_bin_dir().join(svc_name);
+        let svc_bin = if std::fs::symlink_metadata(&pinned)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
+            pinned
+        } else {
+            Self::locate_binary("networkhelper-service").ok_or_else(|| {
+                "networkhelper-service binary not found beside desktop app".to_string()
+            })?
+        };
         let svc_clone = svc_bin.clone();
         tokio::task::spawn_blocking(move || {
             run_elevated_service_action(&svc_clone, "uninstall", None)
@@ -378,26 +392,53 @@ impl ServiceBridge {
     }
 
     pub async fn stop_user_sidecar_graceful(&self, core_client: &CoreClient) {
-        let has_sidecar = {
+        let sidecar_pid = {
             let mut guard = self.sidecar_child.lock().await;
             match guard.as_mut() {
-                Some(ch) => matches!(ch.try_wait(), Ok(None)),
-                None => false,
+                Some(ch) => {
+                    if matches!(ch.try_wait(), Ok(None)) {
+                        Some(ch.id())
+                    } else {
+                        None
+                    }
+                }
+                None => None,
             }
         };
-        if !has_sidecar {
+        let Some(expected_pid) = sidecar_pid else {
             return;
+        };
+        // Only send /api/v1/shutdown if core_client is targeting a loopback endpoint belonging
+        // to OUR tracked sidecar PID (never shut down an unrelated SYSTEM or external Core!).
+        let ep = core_client.get_endpoint().await;
+        let is_local_http = ep.http_url.starts_with("http://127.0.0.1:")
+            || ep.http_url.starts_with("http://[::1]:")
+            || ep.http_url.starts_with("http://localhost:");
+        if is_local_http || ep.http_url.trim().is_empty() {
+            let pid_matches = match tokio::time::timeout(
+                Duration::from_secs(1),
+                core_client.request(reqwest::Method::GET, "/api/v1/info", None),
+            )
+            .await
+            {
+                Ok(Ok(info)) => {
+                    info.get("pid").and_then(|v| v.as_u64()) == Some(expected_pid as u64)
+                }
+                _ => false,
+            };
+            if pid_matches {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    core_client.request(
+                        reqwest::Method::POST,
+                        "/api/v1/shutdown",
+                        Some(serde_json::json!({})),
+                    ),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         }
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            core_client.request(
-                reqwest::Method::POST,
-                "/api/v1/shutdown",
-                Some(serde_json::json!({})),
-            ),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = self.stop_user_sidecar().await;
     }
 }
@@ -427,9 +468,13 @@ pub(crate) async fn ipc_http_exchange_with_headers(
     {
         use tokio::net::windows::named_pipe::ClientOptions;
         const ERROR_PIPE_BUSY: i32 = 231;
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         let deadline = Instant::now() + Duration::from_secs(3);
         let stream = loop {
-            match ClientOptions::new().open(endpoint) {
+            let mut opts = ClientOptions::new();
+            opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+            match opts.open(endpoint) {
                 Ok(s) => break s,
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
@@ -681,7 +726,7 @@ fn current_windows_user_sid() -> Option<String> {
         }
         let out = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, slen));
         LocalFree(wide_ptr as HLOCAL);
-        if out.starts_with("S-1-5-21-") {
+        if out.starts_with("S-1-5-21-") || out.starts_with("S-1-12-1-") {
             Some(out)
         } else {
             None
@@ -702,10 +747,8 @@ fn run_elevated_service_action(
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null;
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject, INFINITE,
-        };
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
         use windows_sys::Win32::UI::Shell::{
             ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         };
@@ -753,8 +796,15 @@ fn run_elevated_service_action(
         if sei.hProcess == 0 {
             return Err("UAC elevation did not return a child process handle".into());
         }
-        unsafe {
-            WaitForSingleObject(sei.hProcess, INFINITE);
+        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
+        if wait_rc == WAIT_TIMEOUT {
+            unsafe {
+                CloseHandle(sei.hProcess);
+            }
+            return Err(format!(
+                "elevated networkhelper-service {} timed out after 180s",
+                action
+            ));
         }
         let mut exit_code: u32 = 1;
         let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
@@ -785,11 +835,16 @@ fn run_elevated_service_action(
             let uid = unsafe { libc::geteuid() };
             cmd.arg("--allowed-uid").arg(uid.to_string());
         }
-        let status = cmd
-            .status()
+        let out = cmd
+            .output()
             .map_err(|e| format!("pkexec elevation failed: {}", e))?;
-        if !status.success() {
-            return Err("pkexec authentication failed or canceled".into());
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "pkexec authentication failed or canceled".into()
+            } else {
+                format!("pkexec failed: {}", stderr)
+            });
         }
         Ok(())
     }
@@ -814,12 +869,17 @@ fn run_elevated_service_action(
             "do shell script \"{}\" with administrator privileges",
             escape_applescript_string(&shell_cmd)?
         );
-        let status = Command::new("/usr/bin/osascript")
+        let out = Command::new("/usr/bin/osascript")
             .args(["-e", &script])
-            .status()
+            .output()
             .map_err(|e| format!("osascript elevation failed: {}", e))?;
-        if !status.success() {
-            return Err("macOS administrator authorization canceled or failed".into());
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "macOS administrator authorization canceled or failed".into()
+            } else {
+                format!("macOS elevation failed: {}", stderr)
+            });
         }
         Ok(())
     }

@@ -16,6 +16,17 @@ fn require_non_empty_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, String
     if trimmed.is_empty() || trimmed.len() > 160 {
         return Err(format!("{} must be 1..160 characters", field));
     }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(format!(
+            "{} contains forbidden path-traversal or control characters",
+            field
+        ));
+    }
     Ok(trimmed)
 }
 
@@ -66,6 +77,11 @@ pub async fn set_core_endpoint(
         mode: mode.unwrap_or_else(|| "external".into()),
     };
     state.core.set_endpoint(ep, true).await
+}
+
+#[tauri::command]
+pub async fn reset_core_endpoint(state: State<'_, AppState>) -> Result<PublicEndpointView, String> {
+    Ok(state.core.reset_to_auto_discovery().await)
 }
 
 #[tauri::command]
@@ -377,6 +393,21 @@ pub async fn core_ca_action(state: State<'_, AppState>, action: String) -> Resul
 }
 
 #[tauri::command]
+pub async fn core_ca_rotate(
+    state: State<'_, AppState>,
+    reinstall_trust: Option<bool>,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/ca/rotate",
+            Some(serde_json::json!({ "reinstallTrust": reinstall_trust.unwrap_or(false) })),
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn core_redirect_action(
     state: State<'_, AppState>,
     action: String,
@@ -609,5 +640,15 @@ mod tests {
     fn encode_uri_component_neutralizes_traversal_and_queries() {
         assert_eq!(encode_uri_component("../admin?x=1"), "..%2Fadmin%3Fx%3D1");
         assert_eq!(encode_uri_component("rule-1_a.b~"), "rule-1_a.b~");
+    }
+
+    #[test]
+    fn require_non_empty_id_rejects_dot_segments_and_control_chars() {
+        assert!(require_non_empty_id("steam-store", "ruleId").is_ok());
+        assert!(require_non_empty_id("..", "ruleId").is_err());
+        assert!(require_non_empty_id(".", "ruleId").is_err());
+        assert!(require_non_empty_id("a/b", "ruleId").is_err());
+        assert!(require_non_empty_id("a\\b", "ruleId").is_err());
+        assert!(require_non_empty_id("a\nb", "ruleId").is_err());
     }
 }

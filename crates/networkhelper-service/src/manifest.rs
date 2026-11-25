@@ -7,12 +7,17 @@ use networkhelper_service_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
@@ -66,7 +71,7 @@ pub fn compute_reader_sha256<R: Read>(mut reader: R) -> Result<String, ManifestE
 }
 
 pub fn compute_file_sha256(path: &Path) -> Result<String, ManifestError> {
-    let file = std::fs::File::open(path)?;
+    let file = open_verified_readonly(path)?;
     compute_reader_sha256(file)
 }
 
@@ -114,6 +119,12 @@ fn open_verified_readonly(path: &Path) -> Result<std::fs::File, ManifestError> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        if crate::security::win::is_reparse_point(path).map_err(ManifestError::Integrity)? {
+            return Err(ManifestError::Integrity(format!(
+                "refusing reparse point {}",
+                path.display()
+            )));
+        }
         // FILE_SHARE_READ only (0x1): blocks concurrent writers/renamers/deleters while hashing & spawning!
         std::fs::OpenOptions::new()
             .read(true)
@@ -121,7 +132,16 @@ fn open_verified_readonly(path: &Path) -> Result<std::fs::File, ManifestError> {
             .open(path)
             .map_err(ManifestError::Io)
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(ManifestError::Io)
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
     {
         std::fs::File::open(path).map_err(ManifestError::Io)
     }
@@ -263,7 +283,16 @@ pub fn load_manifest(path: &Path) -> Result<ServiceManifest, ManifestError> {
             .map_err(ManifestError::Integrity)?;
     }
 
-    let raw = std::fs::read_to_string(path)?;
+    let mut raw = String::new();
+    let f = open_verified_readonly(path)?;
+    f.take(MAX_MANIFEST_BYTES + 1).read_to_string(&mut raw)?;
+    if (raw.len() as u64) > MAX_MANIFEST_BYTES {
+        return Err(ManifestError::Integrity(format!(
+            "manifest {} exceeds {} byte limit",
+            path.display(),
+            MAX_MANIFEST_BYTES
+        )));
+    }
     let parsed: ServiceManifest = serde_json::from_str(&raw)?;
 
     if !parsed.data_dir.is_absolute() {
@@ -272,11 +301,17 @@ pub fn load_manifest(path: &Path) -> Result<ServiceManifest, ManifestError> {
         ));
     }
     if let Ok(dm) = std::fs::symlink_metadata(&parsed.data_dir) {
-        if dm.file_type().is_symlink() {
+        if dm.file_type().is_symlink() || !dm.is_dir() {
             return Err(ManifestError::Integrity(
-                "manifest dataDir must not be a symlink".into(),
+                "manifest dataDir must be an existing non-symlink directory".into(),
             ));
         }
+        #[cfg(unix)]
+        crate::security::unix_sec::verify_root_write_protected(&parsed.data_dir)
+            .map_err(ManifestError::Integrity)?;
+        #[cfg(target_os = "windows")]
+        crate::security::win::verify_admin_write_protected(&parsed.data_dir, false)
+            .map_err(ManifestError::Integrity)?;
     }
     validate_loopback_listen(&parsed.control_listen)?;
     if let Some(ref sid) = parsed.allowed_client_sid {
@@ -288,36 +323,68 @@ pub fn load_manifest(path: &Path) -> Result<ServiceManifest, ManifestError> {
     Ok(parsed)
 }
 
-fn atomic_write_file(path: &Path, data: &[u8], admin_private: bool) -> Result<(), ManifestError> {
-    let parent = path.parent().ok_or_else(|| {
-        ManifestError::Integrity(format!("target {} has no parent directory", path.display()))
-    })?;
-    ensure_secure_dir(parent, admin_private).map_err(ManifestError::Integrity)?;
+fn create_exclusive_temp_file(
+    parent: &Path,
+    base_name: &str,
+    admin_private: bool,
+) -> Result<(PathBuf, std::fs::File), ManifestError> {
+    let _ = admin_private;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..8 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.tmp.{}.{}.{}",
+            base_name,
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(if admin_private { 0o600 } else { 0o755 });
+        }
+        match opts.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ManifestError::Io(e)),
+        }
+    }
+    Err(ManifestError::Integrity(
+        "failed to allocate unique temporary file".into(),
+    ))
+}
 
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&tmp, data)?;
-
+fn finalize_temp_file(tmp: &Path, dst: &Path, admin_private: bool) -> Result<(), ManifestError> {
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() {
+            return Err(ManifestError::Integrity(format!(
+                "refusing to replace symlink target {}",
+                dst.display()
+            )));
+        }
+    }
     #[cfg(unix)]
     {
         let mode = if admin_private { 0o600 } else { 0o755 };
-        crate::security::unix_sec::chmod_path(&tmp, mode).map_err(ManifestError::Integrity)?;
+        crate::security::unix_sec::chmod_path(tmp, mode).map_err(ManifestError::Integrity)?;
         if crate::security::unix_sec::current_euid() == 0 {
-            let _ = crate::security::unix_sec::chown_path(&tmp, 0, 0);
+            crate::security::unix_sec::chown_path(tmp, 0, 0).map_err(ManifestError::Integrity)?;
         }
     }
     #[cfg(target_os = "windows")]
     {
         if crate::security::win::is_process_elevated() {
             if admin_private {
-                crate::security::win::apply_admin_private_acl(&tmp)
+                crate::security::win::apply_admin_private_acl(tmp)
                     .map_err(ManifestError::Integrity)?;
             } else {
-                crate::security::win::apply_install_readonly_acl(&tmp)
+                crate::security::win::apply_install_readonly_acl(tmp)
                     .map_err(ManifestError::Integrity)?;
             }
         }
@@ -325,18 +392,55 @@ fn atomic_write_file(path: &Path, data: &[u8], admin_private: bool) -> Result<()
 
     #[cfg(target_os = "windows")]
     {
-        crate::security::win::atomic_replace_file(&tmp, path)?;
+        crate::security::win::atomic_replace_file(tmp, dst)?;
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(tmp, dst)?;
     }
     Ok(())
+}
+
+fn atomic_write_file(path: &Path, data: &[u8], admin_private: bool) -> Result<(), ManifestError> {
+    let parent = path.parent().ok_or_else(|| {
+        ManifestError::Integrity(format!("target {} has no parent directory", path.display()))
+    })?;
+    ensure_secure_dir(parent, admin_private).map_err(ManifestError::Integrity)?;
+
+    let base_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let (tmp, mut file) = create_exclusive_temp_file(parent, base_name, admin_private)?;
+    let write_res = (|| -> Result<(), ManifestError> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        finalize_temp_file(&tmp, path, admin_private)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 pub fn save_manifest(path: &Path, manifest: &ServiceManifest) -> Result<(), ManifestError> {
     let raw = serde_json::to_string_pretty(manifest)?;
     atomic_write_file(path, raw.as_bytes(), true)
+}
+
+fn apply_installed_binary_acl(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if crate::security::win::is_process_elevated() {
+            crate::security::win::apply_install_readonly_acl(path)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        crate::security::unix_sec::chmod_path(path, 0o755)?;
+        if crate::security::unix_sec::current_euid() == 0 {
+            crate::security::unix_sec::chown_path(path, 0, 0)?;
+        }
+    }
+    Ok(())
 }
 
 fn atomic_copy_binary(src: &Path, dst: &Path) -> Result<(), String> {
@@ -348,9 +452,58 @@ fn atomic_copy_binary(src: &Path, dst: &Path) -> Result<(), String> {
             src.display()
         ));
     }
-    let bytes = std::fs::read(src).map_err(|e| format!("read {}: {}", src.display(), e))?;
-    atomic_write_file(dst, &bytes, false)
-        .map_err(|e| format!("install binary to {}: {}", dst.display(), e))
+    if meta.len() > MAX_BINARY_BYTES {
+        return Err(format!(
+            "binary source {} exceeds {} MiB cap",
+            src.display(),
+            MAX_BINARY_BYTES / (1024 * 1024)
+        ));
+    }
+
+    let parent = dst
+        .parent()
+        .ok_or_else(|| format!("target {} has no parent directory", dst.display()))?;
+    ensure_secure_dir(parent, false)?;
+
+    let mut reader =
+        open_verified_readonly(src).map_err(|e| format!("open binary {}: {}", src.display(), e))?;
+    let base_name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("binary");
+    let (tmp, mut writer) = create_exclusive_temp_file(parent, base_name, false)
+        .map_err(|e| format!("create temp for {}: {}", dst.display(), e))?;
+
+    let copy_res = (|| -> Result<(), String> {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("read {}: {}", src.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_BINARY_BYTES {
+                return Err(format!(
+                    "binary source {} exceeded {} MiB stream limit",
+                    src.display(),
+                    MAX_BINARY_BYTES / (1024 * 1024)
+                ));
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write temp {}: {}", tmp.display(), e))?;
+        }
+        writer
+            .sync_all()
+            .map_err(|e| format!("sync temp {}: {}", tmp.display(), e))?;
+        drop(writer);
+        finalize_temp_file(&tmp, dst, false)
+            .map_err(|e| format!("install binary to {}: {}", dst.display(), e))
+    })();
+    if copy_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    copy_res
 }
 
 /// Copies the service executable and networkhelper-core binary atomically into the root/Administrator-owned
@@ -383,6 +536,8 @@ pub fn install_pinned_binaries(
     let installed_svc = install_dir.join(svc_name);
     if cur_exe.canonicalize().ok() != installed_svc.canonicalize().ok() {
         atomic_copy_binary(&cur_exe, &installed_svc)?;
+    } else {
+        apply_installed_binary_acl(&installed_svc)?;
     }
 
     // Fail closed if --core-src was explicitly supplied but missing/symlinked!
@@ -417,6 +572,8 @@ pub fn install_pinned_binaries(
     let installed_core = install_dir.join(core_name);
     if core_src.canonicalize().ok() != installed_core.canonicalize().ok() {
         atomic_copy_binary(&core_src, &installed_core)?;
+    } else {
+        apply_installed_binary_acl(&installed_core)?;
     }
 
     let core_sha256 = compute_file_sha256(&installed_core)
@@ -482,8 +639,13 @@ pub fn cleanup_installed_artifacts() {
         "networkhelper-service"
     };
     let _ = std::fs::remove_file(install_dir.join(core_name));
-    // Best-effort removal of service binary (may fail on Windows if invoked from inside install_dir itself).
-    let _ = std::fs::remove_file(install_dir.join(svc_name));
+    let svc_path = install_dir.join(svc_name);
+    if std::fs::remove_file(&svc_path).is_err() {
+        #[cfg(target_os = "windows")]
+        if svc_path.exists() {
+            crate::security::win::schedule_delete_on_reboot(&svc_path);
+        }
+    }
 }
 
 #[cfg(test)]

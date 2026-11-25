@@ -95,6 +95,7 @@ export default function App() {
   const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
   const [toasts, setToasts] = useState<{ id: number; msg: string; err?: boolean }[]>([]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSeqRef = useRef(0);
 
   const notify = useCallback((msg: string, err = false) => {
     const id = Date.now() + Math.random();
@@ -103,11 +104,13 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const [ep, svc] = await Promise.all([
         desktopApi.getCoreEndpoint(),
         desktopApi.serviceStatus(),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setEndpoint(ep);
       setServiceStatus(svc);
     } catch {
@@ -118,10 +121,12 @@ export default function App() {
         desktopApi.snapshot(),
         desktopApi.hostsBackups().catch(() => [] as HostsBackupInfo[]),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setSnapshot(snap);
       setBackups(bks);
       setConnected(true);
     } catch {
+      if (seq !== refreshSeqRef.current) return;
       setConnected(false);
     }
   }, []);
@@ -168,7 +173,7 @@ export default function App() {
       if (type === "job.completed" && payload?.kind === "preview" && payload?.report) {
         setPreviewPlan(payload.report as ApplyPlan);
       }
-      if (type === "job.completed" && payload?.kind === "health" && payload?.report) {
+      if (type === "job.completed" && payload?.kind === "health" && payload?.source === "desktop" && payload?.report) {
         setHealthReport(payload.report as HealthReport);
       }
       if (type === "job.completed" && payload?.kind === "resolvers" && Array.isArray(payload?.report)) {
@@ -269,6 +274,7 @@ export default function App() {
           {NAV_ITEMS.map(({ key, labelKey, icon: Icon }) => (
             <button
               key={key}
+              aria-current={nav === key ? "page" : undefined}
               onClick={async () => {
                 setNav(key);
                 if (key === "doctor") {
@@ -363,7 +369,10 @@ export default function App() {
               {t("chrome.previewApply")}
             </button>
             <button
-              onClick={() => desktopApi.restoreHosts(false).then(() => { refreshAll(); notify(t("toast.hostsRestored")); }).catch((e) => notify(String(e), true))}
+              onClick={() => {
+                if (!window.confirm(t("chrome.confirmRestore"))) return;
+                desktopApi.restoreHosts(false).then(() => { refreshAll(); notify(t("toast.hostsRestored")); }).catch((e) => notify(String(e), true));
+              }}
               className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/25"
             >
               {t("chrome.restoreHosts")}
@@ -417,7 +426,17 @@ export default function App() {
           ) : nav === "scheduler" ? (
             <SchedulerPage snapshot={snapshot} onRefresh={refreshAll} onNotify={notify} />
           ) : nav === "doctor" ? (
-            <DoctorPage report={doctor} onRun={async () => setDoctor(await desktopApi.doctor())} onNotify={notify} />
+            <DoctorPage
+              report={doctor}
+              onRun={async () => {
+                try {
+                  setDoctor(await desktopApi.doctor());
+                } catch (e) {
+                  notify(String(e), true);
+                }
+              }}
+              onNotify={notify}
+            />
           ) : nav === "logs" ? (
             <LogsPage logs={logs} auditLogs={auditLogs} />
           ) : (
@@ -428,10 +447,10 @@ export default function App() {
 
       {/* Preview-then-Commit Diff Modal */}
       {previewPlan && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
+        <div role="dialog" aria-modal="true" aria-labelledby="preview-modal-title" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]">
             <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-              <h3 className="text-sm font-semibold">{t("preview.title", { id: previewPlan.planId })}</h3>
+              <h3 id="preview-modal-title" className="text-sm font-semibold">{t("preview.title", { id: previewPlan.planId })}</h3>
               <button onClick={() => setPreviewPlan(null)} aria-label={t("common.close")} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
             </div>
             <div className="overflow-y-auto p-5 text-xs space-y-3">
@@ -490,10 +509,10 @@ export default function App() {
 
       {/* Health Check Report Modal */}
       {healthReport && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
+        <div role="dialog" aria-modal="true" aria-labelledby="health-modal-title" className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-6">
           <div className="flex max-h-[82vh] w-full max-w-3xl flex-col rounded-xl border border-[var(--border)] bg-[var(--surface)]">
             <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
-              <h3 className="text-sm font-semibold">
+              <h3 id="health-modal-title" className="text-sm font-semibold">
                 {t("health.modalTitle")} ({healthReport.healthy}/{healthReport.total})
               </h3>
               <button onClick={() => setHealthReport(null)} aria-label={t("common.close")} className="text-lg text-[var(--muted)] hover:text-white">&times;</button>
@@ -536,7 +555,7 @@ export default function App() {
       )}
 
       {/* Toast notifications */}
-      <div className="fixed bottom-4 right-4 z-50 space-y-2">
+      <div role="status" aria-live="polite" className="fixed bottom-4 right-4 z-50 space-y-2">
         {toasts.map((toast) => (
           <div
             key={toast.id}

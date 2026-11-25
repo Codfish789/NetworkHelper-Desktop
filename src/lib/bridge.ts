@@ -31,6 +31,7 @@ export const desktopApi = {
   getCoreEndpoint: () => call<EndpointConfig>("get_core_endpoint"),
   setCoreEndpoint: (httpUrl: string, secret?: string, mode?: string) =>
     call<EndpointConfig>("set_core_endpoint", { httpUrl, secret, mode }),
+  resetCoreEndpoint: () => call<EndpointConfig>("reset_core_endpoint"),
 
   snapshot: () => call<CoreSnapshot>("core_snapshot"),
   doctor: () => call<DoctorReport>("core_doctor"),
@@ -60,6 +61,7 @@ export const desktopApi = {
 
   proxyAction: (action: "start" | "stop" | "restart") => call("core_proxy_action", { action }),
   caAction: (action: "init" | "install" | "remove") => call("core_ca_action", { action }),
+  caRotate: (reinstallTrust = true) => call("core_ca_rotate", { reinstallTrust }),
   redirectAction: (action: "install" | "remove") => call("core_redirect_action", { action }),
   schedulerAction: (action: "start" | "stop", payload?: Record<string, unknown>) =>
     call("core_scheduler_action", { action, payload }),

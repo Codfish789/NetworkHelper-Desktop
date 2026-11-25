@@ -352,15 +352,15 @@ export const SchedulerPage: React.FC<{
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
           <label className="space-y-1">
             <span className="text-[var(--muted)]">{t("ipup.intervalLabel")}</span>
-            <input type="number" min={1} value={ipInterval} onChange={(e) => setIpInterval(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+            <input type="number" min={1} value={ipInterval} onChange={(e) => { setSchedDirty(true); setIpInterval(Number(e.target.value)); }} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <label className="space-y-1">
             <span className="text-[var(--muted)]">{t("ipup.attemptsLabel")}</span>
-            <input type="number" min={1} max={120} value={ipAttempts} onChange={(e) => setIpAttempts(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+            <input type="number" min={1} max={120} value={ipAttempts} onChange={(e) => { setSchedDirty(true); setIpAttempts(Number(e.target.value)); }} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <label className="space-y-1">
             <span className="text-[var(--muted)]">{t("ipup.backoffLabel")}</span>
-            <input type="number" min={1} value={ipBackoff} onChange={(e) => setIpBackoff(Number(e.target.value))} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
+            <input type="number" min={1} value={ipBackoff} onChange={(e) => { setSchedDirty(true); setIpBackoff(Number(e.target.value)); }} className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5" />
           </label>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 flex flex-col justify-center">
             <div className="text-[11px] text-[var(--muted)]">{t("ipup.telemetryLabel")}</div>
@@ -372,19 +372,19 @@ export const SchedulerPage: React.FC<{
 
         <div className="flex flex-wrap gap-4 text-xs">
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={ipEnabled} onChange={(e) => setIpEnabled(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={ipEnabled} onChange={(e) => { setSchedDirty(true); setIpEnabled(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("common.enabled")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={ipRefreshCF} onChange={(e) => setIpRefreshCF(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={ipRefreshCF} onChange={(e) => { setSchedDirty(true); setIpRefreshCF(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("ipup.refreshCf")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={ipProbe} onChange={(e) => setIpProbe(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={ipProbe} onChange={(e) => { setSchedDirty(true); setIpProbe(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("ipup.probeOnUpdate")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={ipApply} onChange={(e) => setIpApply(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={ipApply} onChange={(e) => { setSchedDirty(true); setIpApply(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("ipup.applyOnUpdate")}</span>
           </label>
         </div>
@@ -452,12 +452,13 @@ export const SchedulerPage: React.FC<{
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
         <h3 className="text-sm font-semibold">{t("sched.title")}</h3>
         <div className="flex flex-wrap items-center gap-3 text-xs">
-          <label>{t("sched.refreshLabel")} <input type="number" value={refreshSec} onChange={(e) => setRefreshSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
-          <label>{t("sched.healthLabel")} <input type="number" value={healthSec} onChange={(e) => setHealthSec(Number(e.target.value))} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <label>{t("sched.refreshLabel")} <input type="number" value={refreshSec} onChange={(e) => { setSchedDirty(true); setRefreshSec(Number(e.target.value)); }} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
+          <label>{t("sched.healthLabel")} <input type="number" value={healthSec} onChange={(e) => { setSchedDirty(true); setHealthSec(Number(e.target.value)); }} className="ml-1 w-24 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 py-1" /></label>
           <button
             onClick={async () => {
               try {
                 await desktopApi.schedulerAction("start", { refreshIntervalSec: refreshSec, healthCheckSec: healthSec });
+                setSchedDirty(false);
                 await onRefresh();
                 onNotify(t("toast.schedStarted"));
               } catch (e) { onNotify(String(e), true); }
@@ -649,11 +650,11 @@ export const SettingsPage: React.FC<{
         <label className="block text-[var(--muted)]">{t("settings.modesLabel")}</label>
         <div className="flex flex-wrap gap-4">
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={hostsOptimize} onChange={(e) => setHostsOptimize(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={hostsOptimize} onChange={(e) => { setSettingsDirty(true); setHostsOptimize(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("settings.hoLabel")}</span>
           </label>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input type="checkbox" checked={sniGuard} onChange={(e) => setSniGuard(e.target.checked)} className="h-4 w-4 accent-emerald-500" />
+            <input type="checkbox" checked={sniGuard} onChange={(e) => { setSettingsDirty(true); setSniGuard(e.target.checked); }} className="h-4 w-4 accent-emerald-500" />
             <span>{t("settings.sgLabel")}</span>
           </label>
         </div>

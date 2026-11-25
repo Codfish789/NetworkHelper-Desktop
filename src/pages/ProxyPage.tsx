@@ -72,6 +72,7 @@ export const ProxyPage: React.FC<Props> = ({ snapshot, onRefresh, onNotify }) =>
         <div className="space-y-1 text-xs text-[var(--muted)]">
           <div>{t("ca.exists")}: <strong className="text-[var(--text)]">{String(ca.exists)}</strong> · {t("ca.valid")}: <strong className="text-[var(--text)]">{String(ca.valid)}</strong></div>
           <div>{t("ca.osTrusted")}: <strong className={ca.systemTrusted ? "text-emerald-400" : "text-amber-300"}>{String(ca.systemTrusted)}</strong></div>
+          {ca.notAfter && <div>{t("ca.expiresLabel")}: <code className="text-[var(--text)]">{ca.notAfter.slice(0, 10)}</code></div>}
           <div className="truncate font-mono text-[11px]">{ca.certPath}</div>
           <div>{ca.systemTrustDetail || ca.error || ""}</div>
           {ca.nssDetail && <div>NSS: {ca.nssDetail}</div>}
@@ -79,7 +80,24 @@ export const ProxyPage: React.FC<Props> = ({ snapshot, onRefresh, onNotify }) =>
         <div className="flex flex-wrap gap-2 pt-2">
           <button onClick={() => run(t("ca.initBtn"), () => desktopApi.caAction("init"))} className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-1.5 text-xs font-semibold">{t("ca.initBtn")}</button>
           <button onClick={() => run(t("ca.installBtn"), () => desktopApi.caAction("install"))} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">{t("ca.installBtn")}</button>
-          <button onClick={() => run(t("ca.removeBtn"), () => desktopApi.caAction("remove"))} className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300">{t("ca.removeBtn")}</button>
+          <button
+            onClick={() => {
+              if (!window.confirm(t("ca.confirmRotate"))) return;
+              run(t("toast.caRotated"), () => desktopApi.caRotate(true));
+            }}
+            className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-300"
+          >
+            {t("ca.rotateBtn")}
+          </button>
+          <button
+            onClick={() => {
+              if (!window.confirm(t("ca.confirmRemove"))) return;
+              run(t("ca.removeBtn"), () => desktopApi.caAction("remove"));
+            }}
+            className="rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300"
+          >
+            {t("ca.removeBtn")}
+          </button>
         </div>
 
         <div className="pt-3 border-t border-[var(--border)] text-xs space-y-2">

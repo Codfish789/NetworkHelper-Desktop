@@ -87,6 +87,21 @@ pub fn install_service(
 ) -> Result<(), String> {
     check_conflicting_tui_task()?;
 
+    // Pre-validate install arguments before stopping/deleting an existing working service.
+    if let Some(sid) = allowed_sid {
+        crate::security::validate_allowed_client_sid(sid)?;
+    }
+    if let Some(p) = core_src {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|e| format!("explicit --core-src {} unreadable: {}", p.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "explicit --core-src {} must be a regular non-symlink file",
+                p.display()
+            ));
+        }
+    }
+
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,

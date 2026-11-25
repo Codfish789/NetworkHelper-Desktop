@@ -5,9 +5,6 @@
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",
-    "core:event:allow-unlisten",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-unminimize"
+    "core:event:allow-unlisten"
   ]
 }

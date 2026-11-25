@@ -12,9 +12,8 @@ use tracing_subscriber::EnvFilter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
-        .try_init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let core_client = CoreClient::new();
     let service_bridge = ServiceBridge::new();
@@ -53,6 +52,7 @@ pub fn run() {
             commands::set_ui_locale,
             commands::get_core_endpoint,
             commands::set_core_endpoint,
+            commands::reset_core_endpoint,
             commands::core_snapshot,
             commands::core_doctor,
             commands::core_logs,
@@ -76,6 +76,7 @@ pub fn run() {
             commands::core_patch_config,
             commands::core_proxy_action,
             commands::core_ca_action,
+            commands::core_ca_rotate,
             commands::core_redirect_action,
             commands::core_scheduler_action,
             commands::core_cloudflare_refresh,

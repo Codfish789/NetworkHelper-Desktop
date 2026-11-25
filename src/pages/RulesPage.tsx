@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Plus, Trash2, Download, Upload, Search } from "lucide-react";
+import { Plus, Trash2, Download, Upload, Search, Pencil } from "lucide-react";
 import type { Rule, RuleGroup } from "../types/api";
 import { desktopApi } from "../lib/bridge";
 import { useI18n } from "../i18n";
@@ -16,6 +16,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<"all" | "enabled" | "disabled">("all");
   const [adding, setAdding] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [newRule, setNewRule] = useState({ id: "", name: "", group: "Custom", domains: "", staticIPs: "" });
   const [packText, setPackText] = useState("");
@@ -59,21 +60,43 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
     const domains = newRule.domains.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
     const staticIPs = newRule.staticIPs.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
     try {
-      await desktopApi.upsertRule({
-        id: newRule.id.trim(),
-        name: newRule.name.trim() || newRule.id.trim(),
-        group: newRule.group.trim() || "Custom",
-        enabled: true,
-        domains,
-        staticIPs,
-      });
+      if (editingId) {
+        await desktopApi.patchRule(editingId, {
+          name: newRule.name.trim() || editingId,
+          group: newRule.group.trim() || "Custom",
+          domains,
+          staticIPs,
+        });
+      } else {
+        await desktopApi.upsertRule({
+          id: newRule.id.trim(),
+          name: newRule.name.trim() || newRule.id.trim(),
+          group: newRule.group.trim() || "Custom",
+          enabled: true,
+          domains,
+          staticIPs,
+        });
+      }
       setAdding(false);
+      setEditingId(null);
       setNewRule({ id: "", name: "", group: "Custom", domains: "", staticIPs: "" });
       await onRefresh();
       onNotify(t("toast.ruleSaved"));
     } catch (err) {
       onNotify(String(err), true);
     }
+  }
+
+  function startEditRule(r: Rule) {
+    setEditingId(r.id);
+    setNewRule({
+      id: r.id,
+      name: r.name,
+      group: r.group,
+      domains: (r.domains ?? []).join(", "),
+      staticIPs: (r.staticIPs ?? []).join(", "),
+    });
+    setAdding(true);
   }
 
   async function handleImport() {
@@ -138,7 +161,11 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
           </div>
           <div className="flex gap-2">
             <button
-              onClick={() => setAdding((v) => !v)}
+              onClick={() => {
+                setEditingId(null);
+                setNewRule({ id: "", name: "", group: "Custom", domains: "", staticIPs: "" });
+                setAdding((v) => !v);
+              }}
               className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
             >
               <Plus className="h-3.5 w-3.5" /> {t("rules.addRule")}
@@ -159,12 +186,28 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
         </div>
 
         {adding && (
-          <form onSubmit={submitNewRule} className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-emerald-500/30 bg-[var(--surface-alt)] p-3 md:grid-cols-5">
-            <input required placeholder={t("rules.idPlaceholder")} value={newRule.id} onChange={(e) => setNewRule({ ...newRule, id: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
+          <form onSubmit={submitNewRule} className="mb-4 grid grid-cols-1 gap-2 rounded-lg border border-emerald-500/30 bg-[var(--surface-alt)] p-3 md:grid-cols-6">
+            <input required disabled={Boolean(editingId)} placeholder={t("rules.idPlaceholder")} value={newRule.id} onChange={(e) => setNewRule({ ...newRule, id: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs disabled:opacity-60" />
             <input placeholder={t("rules.namePlaceholder")} value={newRule.name} onChange={(e) => setNewRule({ ...newRule, name: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
             <input placeholder={t("rules.groupPlaceholder")} value={newRule.group} onChange={(e) => setNewRule({ ...newRule, group: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
             <input required placeholder={t("rules.domainsPlaceholder")} value={newRule.domains} onChange={(e) => setNewRule({ ...newRule, domains: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs" />
-            <button type="submit" className="rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">{t("rules.saveRule")}</button>
+            <input placeholder={t("rules.staticIpsPlaceholder")} value={newRule.staticIPs} onChange={(e) => setNewRule({ ...newRule, staticIPs: e.target.value })} className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-mono" />
+            <div className="flex gap-1.5">
+              <button type="submit" className="flex-1 rounded bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white">{t("rules.saveRule")}</button>
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingId(null);
+                    setAdding(false);
+                    setNewRule({ id: "", name: "", group: "Custom", domains: "", staticIPs: "" });
+                  }}
+                  className="rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                >
+                  {t("rules.cancelEdit")}
+                </button>
+              )}
+            </div>
           </form>
         )}
 
@@ -218,9 +261,18 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
                     {(r.domains ?? []).slice(0, 3).join(", ")}
                     {(r.domains ?? []).length > 3 && ` +${(r.domains ?? []).length - 3}`}
                   </td>
-                  <td className="py-2 text-right">
+                  <td className="py-2 text-right whitespace-nowrap">
+                    <button
+                      onClick={() => startEditRule(r)}
+                      className="text-emerald-400 hover:text-emerald-300 p-1 mr-1"
+                      title={t("rules.editBtn")}
+                      aria-label={t("rules.editBtn")}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       onClick={async () => {
+                        if (!window.confirm(t("rules.confirmDelete", { id: r.id }))) return;
                         try {
                           await desktopApi.deleteRule(r.id);
                           await onRefresh();
@@ -231,6 +283,7 @@ export const RulesPage: React.FC<Props> = ({ rules, groups, onRefresh, onNotify 
                       }}
                       className="text-red-400 hover:text-red-300 p-1"
                       title={t("rules.deleteTooltip")}
+                      aria-label={t("rules.deleteTooltip")}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>

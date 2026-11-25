@@ -1,7 +1,8 @@
 use crate::supervisor::CoreSupervisor;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use networkhelper_service_protocol::{
@@ -14,6 +15,29 @@ use tracing::{info, warn};
 #[derive(Clone)]
 struct ApiState {
     supervisor: CoreSupervisor,
+}
+
+async fn ipc_security_middleware(req: Request, next: Next) -> Response {
+    // Local OS-authenticated IPC clients never originate from a browser; reject browser Origin headers.
+    if req.headers().contains_key(header::ORIGIN) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ServiceErrorBody {
+                code: "ORIGIN_FORBIDDEN".into(),
+                message: "browser Origin header is not permitted on local service IPC".into(),
+            }),
+        )
+            .into_response();
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    resp
 }
 
 async fn handle_healthz() -> impl IntoResponse {
@@ -92,6 +116,7 @@ pub fn build_router(supervisor: CoreSupervisor) -> Router {
         .route("/service/v1/core/stop", post(handle_core_stop))
         .route("/service/v1/core/restart", post(handle_core_restart))
         .route("/service/v1/core/endpoint", get(handle_core_endpoint))
+        .layer(middleware::from_fn(ipc_security_middleware))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(state)
 }
@@ -148,7 +173,7 @@ mod win_pipe {
 
                 match server.connect().await {
                     Ok(()) => {
-                        // Pre-create next secured instance immediately so concurrent clients never fail with BUSY.
+                        // Pre-create next secured instance BEFORE handing off so the kernel never drops to 0 instances.
                         self.current = create_secured_pipe(
                             &self.pipe_name,
                             false,
@@ -159,6 +184,14 @@ mod win_pipe {
                     }
                     Err(e) => {
                         warn!("named pipe connect error: {}", e);
+                        // Pre-create replacement instance BEFORE dropping the failed handle to prevent 0-instance pipe squatting.
+                        self.current = create_secured_pipe(
+                            &self.pipe_name,
+                            false,
+                            self.allowed_client_sid.as_deref(),
+                        )
+                        .ok();
+                        drop(server);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
@@ -213,11 +246,19 @@ mod unix_ipc {
                 } else {
                     std::fs::create_dir_all(parent)?;
                 }
+                // Lock down parent directory permissions BEFORE bind() so no unauthorized user can
+                // traverse into the directory during socket creation (avoids MT-unsafe process-wide umask()).
                 if server_euid == 0 {
-                    let _ = chown_path(parent, 0, target_gid);
-                    let _ = chmod_path(parent, 0o750);
+                    chown_path(parent, 0, target_gid).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
+                    })?;
+                    chmod_path(parent, 0o750).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
+                    })?;
                 } else {
-                    let _ = chmod_path(parent, 0o700);
+                    chmod_path(parent, 0o700).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
+                    })?;
                 }
                 if let Err(e) = verify_root_write_protected(parent) {
                     return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
@@ -239,17 +280,16 @@ mod unix_ipc {
                 }
             }
 
-            // Apply restrictive umask (0117 -> 0660) across bind() to close chmod TOCTOU window.
-            let old_umask = unsafe { libc::umask(0o117) };
-            let listener_res = UnixListener::bind(sock_path);
-            unsafe { libc::umask(old_umask) };
-            let inner = listener_res?;
+            let inner = UnixListener::bind(sock_path)?;
 
             if server_euid == 0 {
-                let _ = chown_path(sock_path, 0, target_gid);
-                let _ = chmod_path(sock_path, 0o660);
+                chown_path(sock_path, 0, target_gid)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+                chmod_path(sock_path, 0o660)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
             } else {
-                let _ = chmod_path(sock_path, 0o600);
+                chmod_path(sock_path, 0o600)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
             }
 
             Ok(Self {
@@ -309,29 +349,23 @@ mod unix_ipc {
     }
 }
 
-/// Starts the OS-authenticated local IPC server. When `ready_tx` is provided, signals `Ok(())`
-/// immediately after binding the IPC listener so OS service managers only transition to `Running` once ready.
+/// Starts the OS-authenticated local IPC server.
+/// Binds the IPC listener BEFORE spawning background Core supervision so `ready_tx` signals promptly
+/// and OS service managers never time out waiting for child process startup.
 pub async fn serve_ipc(
     supervisor: CoreSupervisor,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     ready_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) -> std::io::Result<()> {
     let endpoint = default_service_ipc_endpoint();
     info!(ipc = %endpoint, "Starting networkhelper-service OS-authenticated IPC server");
 
-    // Auto-start verified pinned Core on service boot when manifest is present.
-    supervisor.auto_start_if_pinned().await;
-    supervisor.spawn_watchdog(shutdown_rx.clone());
     let app = build_router(supervisor.clone());
 
-    let shutdown_fut = async move {
-        let _ = shutdown_rx.wait_for(|v| *v).await;
-    };
-
     #[cfg(target_os = "windows")]
-    {
+    let listener = {
         let allowed_sid = supervisor.allowed_client_sid().await;
-        let listener = match win_pipe::NamedPipeListener::bind(endpoint, allowed_sid) {
+        match win_pipe::NamedPipeListener::bind(endpoint, allowed_sid) {
             Ok(l) => {
                 if let Some(tx) = ready_tx {
                     let _ = tx.send(Ok(()));
@@ -344,40 +378,73 @@ pub async fn serve_ipc(
                 }
                 return Err(e);
             }
-        };
-        let serve_fut = axum::serve(listener, app).with_graceful_shutdown(shutdown_fut);
-        match tokio::time::timeout(Duration::from_secs(365 * 86400), serve_fut).await {
-            Ok(res) => res?,
-            Err(_) => warn!("IPC serve exited on timeout"),
         }
-    }
+    };
+
+    #[cfg(unix)]
+    let (listener, sock_path_buf) = {
+        use std::path::PathBuf;
+        let sock_path = PathBuf::from(&endpoint);
+        let allowed_uid = supervisor.allowed_client_uid().await;
+        match unix_ipc::PeerAuthUnixListener::bind(&sock_path, allowed_uid) {
+            Ok(l) => {
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Ok(()));
+                }
+                (l, sock_path)
+            }
+            Err(e) => {
+                if let Some(tx) = ready_tx {
+                    let _ = tx.send(Err(e.to_string()));
+                }
+                return Err(e);
+            }
+        }
+    };
+
+    // Start Core supervision after IPC listener is ready so clients and SCM never stall.
+    let boot_sup = supervisor.clone();
+    tokio::spawn(async move {
+        boot_sup.auto_start_if_pinned().await;
+    });
+    supervisor.spawn_watchdog(shutdown_rx.clone());
+
+    let mut graceful_rx = shutdown_rx.clone();
+    let shutdown_fut = async move {
+        let _ = graceful_rx.wait_for(|v| *v).await;
+    };
+
+    let mut drain_guard_rx = shutdown_rx.clone();
+    let serve_fut = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(shutdown_fut),
+    );
+    tokio::pin!(serve_fut);
+
+    let serve_result = tokio::select! {
+        res = &mut serve_fut => Some(res),
+        _ = async {
+            let _ = drain_guard_rx.wait_for(|v| *v).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        } => {
+            warn!("Service IPC graceful drain timed out after 4s; forcing shutdown to stop Core cleanly");
+            None
+        }
+    };
 
     #[cfg(unix)]
     {
-        use std::path::Path;
-        let sock_path = Path::new(&endpoint);
-        let allowed_uid = supervisor.allowed_client_uid().await;
-        let listener = match unix_ipc::PeerAuthUnixListener::bind(sock_path, allowed_uid) {
-            Ok(l) => {
-                if let Some(tx) = ready_tx {
-                    let _ = tx.send(Ok(()));
-                }
-                l
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = std::fs::symlink_metadata(&sock_path_buf) {
+            if meta.file_type().is_socket() {
+                let _ = std::fs::remove_file(&sock_path_buf);
             }
-            Err(e) => {
-                if let Some(tx) = ready_tx {
-                    let _ = tx.send(Err(e.to_string()));
-                }
-                return Err(e);
-            }
-        };
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_fut)
-            .await?;
-        let _ = std::fs::remove_file(sock_path);
+        }
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(8), supervisor.stop_core()).await;
+    if let Some(res) = serve_result {
+        res?;
+    }
     Ok(())
 }
 

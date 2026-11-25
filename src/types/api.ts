@@ -136,6 +136,7 @@ export interface ProxyStatus {
   allowAll: boolean;
   allowedCount: number;
   restartRequired: boolean;
+  startedAt?: string;
   activeConns: number;
   httpsRequests: number;
   httpRequests: number;
@@ -153,6 +154,9 @@ export interface CAStatus {
   valid: boolean;
   permissionsSafe: boolean;
   fingerprintSha256?: string;
+  subject?: string;
+  notBefore?: string;
+  notAfter?: string;
   systemTrusted: boolean;
   systemUntrusted?: boolean;
   systemTrustDetail?: string;
@@ -404,6 +408,7 @@ export interface ModeStatus {
 
 export interface CoreSnapshot {
   info: CoreInfo;
+  activeLocale?: string;
   modes: ModeStatus;
   configVersion: number;
   rulesVersion: number;

@@ -262,6 +262,21 @@ export const enUS = {
   "overview.noBackups": "No retained hosts backups yet.",
   "doctor.exportBundleBtn": "Copy Support Bundle",
   "logs.auditTitle": "Privileged Audit Trail ({count})",
+  "ca.rotateBtn": "Rotate CA & Reinstall",
+  "ca.confirmRotate": "Rotate the local Root CA keypair and reinstall OS trust? Active proxy connections will require a proxy restart.",
+  "ca.confirmRemove": "Remove the local Root CA from OS trust stores?",
+  "ca.expiresLabel": "Expires",
+  "service.resetAutoBtn": "Reset to Auto-Discovery",
+  "service.restartCountLabel": "Restarts",
+  "service.lastErrorLabel": "Last Supervisor Error",
+  "service.confirmUninstall": "Uninstall the SYSTEM service and remove pinned binaries?",
+  "rules.staticIpsPlaceholder": "Static IPs (optional, comma/space separated)",
+  "rules.editBtn": "Edit",
+  "rules.cancelEdit": "Cancel",
+  "rules.confirmDelete": "Delete rule '{id}'?",
+  "chrome.confirmRestore": "Restore hosts file and remove all managed NetworkHelper entries?",
+  "toast.endpointReset": "Endpoint reset to automatic discovery",
+  "toast.caRotated": "Local Root CA rotated successfully",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

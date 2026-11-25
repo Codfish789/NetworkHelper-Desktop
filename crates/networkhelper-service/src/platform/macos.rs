@@ -1,8 +1,8 @@
 use crate::ipc::{serve_ipc, wait_shutdown_signal};
 use crate::manifest::{cleanup_installed_artifacts, install_pinned_binaries};
-use crate::security::unix_sec::chown_path;
+use crate::security::unix_sec::{chmod_path, chown_path};
 use crate::supervisor::CoreSupervisor;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ fn bootout_and_wait() {
     let _ = Command::new(LAUNCHCTL_BIN)
         .args(["bootout", "system", PLIST_PATH])
         .output();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(16);
     while Instant::now() < deadline {
         let still_loaded = Command::new(LAUNCHCTL_BIN)
             .args(["print", &format!("system/{}", PLIST_LABEL)])
@@ -76,7 +76,8 @@ pub fn install_service(
            </array>\n\
            <key>RunAtLoad</key><true/>\n\
            <key>KeepAlive</key><true/>\n\
-           <key>Umask</key><integer>18</integer>\n\
+           <key>ThrottleInterval</key><integer>5</integer>\n\
+           <key>Umask</key><integer>63</integer>\n\
            <key>ExitTimeOut</key><integer>15</integer>\n\
          </dict>\n\
          </plist>\n",
@@ -84,10 +85,28 @@ pub fn install_service(
         exe = escape_xml(&exe_str),
     );
 
-    std::fs::write(PLIST_PATH, plist)
-        .map_err(|e| format!("write {} (root/sudo required): {}", PLIST_PATH, e))?;
-    let _ = chown_path(Path::new(PLIST_PATH), 0, 0);
-    let _ = std::fs::set_permissions(PLIST_PATH, std::fs::Permissions::from_mode(0o644));
+    let plist_path = Path::new(PLIST_PATH);
+    let tmp_path = plist_path.with_extension(format!("plist.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("create {} (root/sudo required): {}", tmp_path.display(), e))?;
+        f.write_all(plist.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {}", tmp_path.display(), e))?;
+    }
+    if let Err(e) = chown_path(&tmp_path, 0, 0).and_then(|_| chmod_path(&tmp_path, 0o644)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, plist_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("install {}: {}", PLIST_PATH, e));
+    }
 
     let out = Command::new(LAUNCHCTL_BIN)
         .args(["bootstrap", "system", PLIST_PATH])

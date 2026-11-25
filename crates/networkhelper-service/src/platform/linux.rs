@@ -1,8 +1,9 @@
 use crate::ipc::{serve_ipc, wait_shutdown_signal};
 use crate::manifest::{cleanup_installed_artifacts, install_pinned_binaries};
+use crate::security::unix_sec::{chmod_path, chown_path};
 use crate::supervisor::CoreSupervisor;
 use networkhelper_service_protocol::SERVICE_DESCRIPTION;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tokio::sync::watch;
@@ -56,7 +57,7 @@ pub fn install_service(
          [Service]\n\
          Type=simple\n\
          User=root\n\
-         RuntimeDirectory=networkhelper-service\n\
+         RuntimeDirectory=networkhelper-service networkhelper-core\n\
          RuntimeDirectoryMode=0750\n\
          ExecStart=\"{exe}\" run\n\
          Restart=always\n\
@@ -65,16 +66,47 @@ pub fn install_service(
          LimitNOFILE=65536\n\
          UMask=0077\n\
          PrivateTmp=true\n\
-         ProtectHome=read-only\n\n\
+         ProtectSystem=strict\n\
+         ProtectHome=read-only\n\
+         ProtectKernelTunables=true\n\
+         ProtectKernelModules=true\n\
+         ProtectControlGroups=true\n\
+         ReadWritePaths=/var/lib/networkhelper-core /etc -/usr/local/share/ca-certificates -/usr/share/pki/trust/anchors -/etc/pki/ca-trust -/etc/ca-certificates\n\
+         CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_SETGID CAP_SETUID\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n",
         desc = SERVICE_DESCRIPTION,
         exe = escape_systemd_arg(&exe_str),
     );
 
-    std::fs::write(SYSTEMD_UNIT_PATH, unit)
-        .map_err(|e| format!("write {} (root/pkexec required): {}", SYSTEMD_UNIT_PATH, e))?;
-    let _ = std::fs::set_permissions(SYSTEMD_UNIT_PATH, std::fs::Permissions::from_mode(0o644));
+    let unit_path = Path::new(SYSTEMD_UNIT_PATH);
+    let tmp_path = unit_path.with_extension(format!("service.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "create {} (root/pkexec required): {}",
+                    tmp_path.display(),
+                    e
+                )
+            })?;
+        f.write_all(unit.as_bytes())
+            .map_err(|e| format!("write {}: {}", tmp_path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {}", tmp_path.display(), e))?;
+    }
+    if let Err(e) = chown_path(&tmp_path, 0, 0).and_then(|_| chmod_path(&tmp_path, 0o644)) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, unit_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("install {}: {}", SYSTEMD_UNIT_PATH, e));
+    }
 
     run_systemctl(&["daemon-reload"])?;
     run_systemctl(&["enable", "--now", "networkhelper-service.service"])?;

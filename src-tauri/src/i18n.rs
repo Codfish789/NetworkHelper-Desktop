@@ -76,6 +76,23 @@ impl Locale {
         #[cfg(target_os = "macos")]
         {
             if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+            {
+                if out.status.success() {
+                    let raw = String::from_utf8_lossy(&out.stdout);
+                    for line in raw.lines() {
+                        let cleaned = line
+                            .trim()
+                            .trim_matches(|c| matches!(c, '(' | ')' | ',' | '"' | '\''))
+                            .trim();
+                        if !cleaned.is_empty() {
+                            return Self::from_tag(cleaned);
+                        }
+                    }
+                }
+            }
+            if let Ok(out) = std::process::Command::new("/usr/bin/defaults")
                 .args(["read", "-g", "AppleLocale"])
                 .output()
             {

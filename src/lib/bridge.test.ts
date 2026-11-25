@@ -14,4 +14,12 @@ describe("Desktop i18n and runtime bridge", () => {
   it("detects non-Tauri environment safely in unit tests", () => {
     expect(isTauriRuntime()).toBe(false);
   });
+
+  it("exposes resetCoreEndpoint and caRotate bridge methods", async () => {
+    const { desktopApi } = await import("./bridge");
+    expect(typeof desktopApi.resetCoreEndpoint).toBe("function");
+    expect(typeof desktopApi.caRotate).toBe("function");
+    await expect(desktopApi.resetCoreEndpoint()).rejects.toThrow(/Tauri runtime unavailable/);
+    await expect(desktopApi.caRotate(true)).rejects.toThrow(/Tauri runtime unavailable/);
+  });
 });

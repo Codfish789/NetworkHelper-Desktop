@@ -61,7 +61,7 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
           </span>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-4">
+        <div className="mt-4 grid grid-cols-1 gap-3 text-xs md:grid-cols-5">
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
             <div className="text-[var(--muted)]">{t("service.platform")}</div>
             <div className="mt-1 font-semibold">
@@ -74,6 +74,12 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
               {serviceStatus?.serviceModeActive
                 ? `${t("common.running")} (PID ${serviceStatus.serviceInfo?.corePid ?? "?"})`
                 : t("common.stopped")}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
+            <div className="text-[var(--muted)]">{t("service.restartCountLabel")}</div>
+            <div className="mt-1 font-semibold">
+              {serviceStatus?.serviceInfo ? String(serviceStatus.serviceInfo.restartCount ?? 0) : "--"}
             </div>
           </div>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] p-3">
@@ -90,6 +96,13 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
           </div>
         </div>
 
+        {serviceStatus?.serviceInfo?.lastError && (
+          <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            <span className="font-semibold">{t("service.lastErrorLabel")}:</span>{" "}
+            <span className="font-mono">{serviceStatus.serviceInfo.lastError}</span>
+          </div>
+        )}
+
         <div className="mt-4 flex flex-wrap gap-2">
           <button
             disabled={busy}
@@ -100,7 +113,10 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
           </button>
           <button
             disabled={busy}
-            onClick={() => runAction(t("service.uninstallBtn"), () => desktopApi.serviceUninstall())}
+            onClick={() => {
+              if (!window.confirm(t("service.confirmUninstall"))) return;
+              runAction(t("service.uninstallBtn"), () => desktopApi.serviceUninstall());
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3.5 py-2 text-xs font-semibold text-red-300 hover:bg-red-500/25 disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" /> {t("service.uninstallBtn")}
@@ -185,19 +201,34 @@ export const ServicePage: React.FC<Props> = ({ serviceStatus, endpoint, onRefres
               placeholder={t("service.secretPlaceholder")}
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2 text-xs font-mono"
             />
-            <button
-              disabled={busy}
-              onClick={() =>
-                runAction(t("service.connectBtn"), async () => {
-                  await desktopApi.setCoreEndpoint(manualUrl, manualSecret.trim() || undefined, "external");
-                  setManualSecret("");
-                  setUrlDirty(false);
-                })
-              }
-              className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90"
-            >
-              {t("service.connectBtn")}
-            </button>
+            <div className="flex flex-wrap gap-2">
+              <button
+                disabled={busy}
+                onClick={() =>
+                  runAction(t("service.connectBtn"), async () => {
+                    await desktopApi.setCoreEndpoint(manualUrl, manualSecret.trim() || undefined, "external");
+                    setManualSecret("");
+                    setUrlDirty(false);
+                  })
+                }
+                className="rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-3.5 py-2 text-xs font-semibold hover:opacity-90"
+              >
+                {t("service.connectBtn")}
+              </button>
+              <button
+                disabled={busy}
+                onClick={() =>
+                  runAction(t("toast.endpointReset"), async () => {
+                    await desktopApi.resetCoreEndpoint();
+                    setManualSecret("");
+                    setUrlDirty(false);
+                  })
+                }
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-2 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+              >
+                {t("service.resetAutoBtn")}
+              </button>
+            </div>
           </div>
         </div>
       </div>

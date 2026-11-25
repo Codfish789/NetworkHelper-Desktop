@@ -57,9 +57,8 @@ fn parse_install_args(args: &[String]) -> Result<InstallArgs, String> {
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
-        .init();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let all_args: Vec<String> = std::env::args().collect();
     let cmd = all_args.get(1).map(|s| s.as_str()).unwrap_or("run");

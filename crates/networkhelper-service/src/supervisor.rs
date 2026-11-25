@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -45,18 +45,21 @@ impl Drop for WinJobGuard {
 }
 
 #[cfg(target_os = "windows")]
-fn assign_child_to_kill_on_close_job(pid: u32) -> Option<WinJobGuard> {
+fn assign_handle_to_kill_on_close_job(
+    raw_handle: Option<*mut std::ffi::c_void>,
+) -> Option<WinJobGuard> {
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
-    };
 
+    let proc_handle = raw_handle? as HANDLE;
+    if proc_handle == 0 {
+        return None;
+    }
     unsafe {
         let job = CreateJobObjectW(null(), null());
         if job == 0 {
@@ -74,13 +77,7 @@ fn assign_child_to_kill_on_close_job(pid: u32) -> Option<WinJobGuard> {
             CloseHandle(job);
             return None;
         }
-        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
-        if proc_handle == 0 {
-            CloseHandle(job);
-            return None;
-        }
         let assigned = AssignProcessToJobObject(job, proc_handle);
-        CloseHandle(proc_handle);
         if assigned == 0 {
             CloseHandle(job);
             return None;
@@ -177,8 +174,10 @@ impl CoreSupervisor {
             st.desired_running && st.manifest.is_some()
         };
         if should_start {
-            if let Err(e) = self.start_core().await {
+            if let Err(e) = self.start_core_internal(true).await {
                 warn!("Auto-start of pinned NetworkHelper-Core failed: {}", e);
+                let mut st = self.inner.lock().await;
+                st.last_error = Some(format!("boot auto-start failed: {}", e));
             }
         }
     }
@@ -188,7 +187,7 @@ impl CoreSupervisor {
     }
 
     /// Spawns a resilient background crash watchdog (sole exit reaper) that restarts Core with
-    /// exponential backoff whenever desired_running=true and the supervised process exits unexpectedly.
+    /// exponential backoff whenever desired_running=true and the supervised process exits or failed to start.
     pub fn spawn_watchdog(&self, mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
         let sup = self.clone();
         tokio::spawn(async move {
@@ -208,8 +207,10 @@ impl CoreSupervisor {
                                 _ = tokio::time::sleep(delay) => {
                                     // Re-check desired_running after backoff in case stop_core() was called meanwhile.
                                     if sup.is_desired_running().await {
-                                        if let Err(e) = sup.start_core().await {
+                                        if let Err(e) = sup.start_core_internal(true).await {
                                             error!("Watchdog auto-restart failed: {}", e);
+                                            let mut st = sup.inner.lock().await;
+                                            st.last_error = Some(format!("watchdog restart failed: {}", e));
                                         }
                                     }
                                 }
@@ -228,33 +229,48 @@ impl CoreSupervisor {
 
     async fn check_and_handle_exit(&self) -> Option<Duration> {
         let mut st = self.inner.lock().await;
-        let exited = if let Some(ref mut mc) = st.running_child {
-            match mc.child.try_wait() {
-                Ok(Some(status)) => {
-                    let uptime = mc.started_at.elapsed();
-                    Some((status, uptime))
+        let failure_reason: Option<(String, Option<Duration>)> =
+            if let Some(ref mut mc) = st.running_child {
+                match mc.child.try_wait() {
+                    Ok(Some(status)) => {
+                        let uptime = mc.started_at.elapsed();
+                        Some((
+                            format!("core exited unexpectedly with {}", status),
+                            Some(uptime),
+                        ))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        st.last_error = Some(e.to_string());
+                        None
+                    }
                 }
-                Ok(None) => None,
-                Err(e) => {
-                    st.last_error = Some(e.to_string());
-                    None
-                }
-            }
-        } else {
-            None
-        };
+            } else if st.desired_running && st.manifest.is_some() {
+                // Initial boot launch or prior restart failed before a child handle could be created.
+                Some((
+                    st.last_error
+                        .clone()
+                        .unwrap_or_else(|| "core process not running".to_string()),
+                    None,
+                ))
+            } else {
+                None
+            };
 
-        if let Some((status, uptime)) = exited {
+        if let Some((reason, uptime_opt)) = failure_reason {
             st.running_child = None;
             if !st.desired_running {
                 return None;
             }
-            if uptime > Duration::from_secs(60) {
+            if uptime_opt
+                .map(|u| u > Duration::from_secs(60))
+                .unwrap_or(false)
+            {
                 st.consecutive_crashes = 1;
             } else {
                 st.consecutive_crashes = st.consecutive_crashes.saturating_add(1);
             }
-            st.last_error = Some(format!("core exited unexpectedly with {}", status));
+            st.last_error = Some(reason.clone());
             if st.consecutive_crashes > MAX_CRASH_BURST {
                 error!(
                     crashes = st.consecutive_crashes,
@@ -262,8 +278,8 @@ impl CoreSupervisor {
                 );
                 st.desired_running = false;
                 st.last_error = Some(format!(
-                    "circuit breaker opened after {} consecutive crashes ({})",
-                    st.consecutive_crashes, status
+                    "circuit breaker opened after {} consecutive failures ({})",
+                    st.consecutive_crashes, reason
                 ));
                 return None;
             }
@@ -282,16 +298,30 @@ impl CoreSupervisor {
     /// Starts the pinned NetworkHelper-Core binary strictly from the root-owned ServiceManifest
     /// after verifying containment, permissions, and exact SHA-256 integrity.
     pub async fn start_core(&self) -> Result<ServiceInfo, SupervisorError> {
-        let _guard = self.action_mu.lock().await;
-        self.start_core_serialized().await
+        self.start_core_internal(false).await
     }
 
-    async fn start_core_serialized(&self) -> Result<ServiceInfo, SupervisorError> {
+    async fn start_core_internal(
+        &self,
+        is_watchdog_retry: bool,
+    ) -> Result<ServiceInfo, SupervisorError> {
+        let _guard = self.action_mu.lock().await;
+        self.start_core_serialized(is_watchdog_retry).await
+    }
+
+    async fn start_core_serialized(
+        &self,
+        is_watchdog_retry: bool,
+    ) -> Result<ServiceInfo, SupervisorError> {
         let manifest = load_manifest(&self.manifest_file)?;
         // Keeps the binary locked against concurrent writers/renames across spawn().
         let verified = verify_pinned_binary(&manifest, &self.trusted_bin_dir)?;
 
         let mut st = self.inner.lock().await;
+        if !is_watchdog_retry {
+            // Explicit operator start clears any prior crash-burst circuit breaker state.
+            st.consecutive_crashes = 0;
+        }
         if let Some(ref mut mc) = st.running_child {
             if matches!(mc.child.try_wait(), Ok(None)) {
                 st.desired_running = true;
@@ -335,11 +365,17 @@ impl CoreSupervisor {
         }
 
         #[cfg(target_os = "linux")]
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
+        {
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
         }
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -349,11 +385,39 @@ impl CoreSupervisor {
         drop(verified);
 
         let pid = child.id();
-        if let Some(stderr) = child.stderr.take() {
+        if let Some(mut stderr) = child.stderr.take() {
+            // Drain stderr as bounded raw byte chunks with lossy UTF-8 decoding so non-UTF8 output
+            // or huge newline-less lines can never stop draining and deadlock Core on a full pipe.
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let trimmed = line.trim();
+                let mut buf = [0u8; 4096];
+                let mut pending = Vec::<u8>::with_capacity(1024);
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for &b in &buf[..n] {
+                                if b == b'\n' || pending.len() >= 1024 {
+                                    let text = String::from_utf8_lossy(&pending);
+                                    let trimmed = text.trim();
+                                    if !trimmed.is_empty() {
+                                        let clipped: String = trimmed.chars().take(512).collect();
+                                        info!(target: "networkhelper_core", "{}", clipped);
+                                    }
+                                    pending.clear();
+                                    if b != b'\n' {
+                                        pending.push(b);
+                                    }
+                                } else {
+                                    pending.push(b);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if !pending.is_empty() {
+                    let text = String::from_utf8_lossy(&pending);
+                    let trimmed = text.trim();
                     if !trimmed.is_empty() {
                         let clipped: String = trimmed.chars().take(512).collect();
                         info!(target: "networkhelper_core", "{}", clipped);
@@ -363,7 +427,7 @@ impl CoreSupervisor {
         }
 
         #[cfg(target_os = "windows")]
-        let job_guard = pid.and_then(assign_child_to_kill_on_close_job);
+        let job_guard = assign_handle_to_kill_on_close_job(child.raw_handle());
 
         info!(
             ?pid,
@@ -384,8 +448,8 @@ impl CoreSupervisor {
         Ok(Self::build_info(&st))
     }
 
-    /// Gracefully shuts down Core via Control API /api/v1/shutdown first (verified loopback + matching PID),
-    /// releasing state locks while waiting up to 4s before falling back to OS termination.
+    /// Gracefully shuts down Core via Control API /api/v1/shutdown (verified loopback + matching PID)
+    /// and/or Unix SIGTERM, releasing state locks while waiting up to 4s before OS forced termination.
     pub async fn stop_core(&self) -> Result<ServiceInfo, SupervisorError> {
         let _guard = self.action_mu.lock().await;
         self.stop_core_serialized().await
@@ -403,10 +467,10 @@ impl CoreSupervisor {
         };
 
         // Best-effort graceful API shutdown ONLY when endpoint is strict loopback and matches our child PID.
+        let mut api_shutdown_sent = false;
         if let Some(endpoint) = ep {
             let pid_matches = match (expected_pid, endpoint.pid) {
                 (Some(exp), Some(got)) => exp == got,
-                (Some(_), None) => false,
                 _ => false,
             };
             if pid_matches {
@@ -427,12 +491,29 @@ impl CoreSupervisor {
                                     req = req.bearer_auth(sec);
                                 }
                             }
-                            let _ = req.send().await;
+                            if req.send().await.is_ok() {
+                                api_shutdown_sent = true;
+                            }
                         }
                     }
                 }
             }
         }
+
+        // On Unix, if HTTP shutdown was unavailable (e.g., IPC-only mode), send SIGTERM before SIGKILL
+        // so Core can cleanly restore loopback hosts and close listeners.
+        #[cfg(unix)]
+        if !api_shutdown_sent {
+            if let Some(pid) = expected_pid {
+                if pid > 0 && pid <= i32::MAX as u32 {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = api_shutdown_sent;
 
         if let Some(mut mc) = child_opt {
             info!(pid = ?mc.pid, "Stopping supervised NetworkHelper-Core");
@@ -462,7 +543,7 @@ impl CoreSupervisor {
             let mut st = self.inner.lock().await;
             st.restart_count += 1;
         }
-        self.start_core_serialized().await
+        self.start_core_serialized(false).await
     }
 
     /// Returns a read-only telemetry snapshot WITHOUT reaping the child exit status
@@ -472,12 +553,22 @@ impl CoreSupervisor {
         Self::build_info(&st)
     }
 
+    /// Returns the live Core endpoint ONLY when Core is actively supervised and `core-endpoint.json`
+    /// matches the running supervised child PID (never serves stale descriptors from exited processes).
     pub async fn read_core_endpoint(&self) -> Option<CoreEndpoint> {
-        let data_dir = {
+        let (data_dir, active_pid) = {
             let st = self.inner.lock().await;
-            st.data_dir.clone()
+            (
+                st.data_dir.clone(),
+                st.running_child.as_ref().and_then(|c| c.pid),
+            )
         };
-        Self::read_core_endpoint_from_dir(&data_dir)
+        let active_pid = active_pid?;
+        let ep = Self::read_core_endpoint_from_dir(&data_dir)?;
+        if ep.pid != Some(active_pid) {
+            return None;
+        }
+        Some(ep)
     }
 
     fn read_core_endpoint_from_dir(data_dir: &Path) -> Option<CoreEndpoint> {
@@ -492,6 +583,13 @@ impl CoreSupervisor {
 
     fn build_info(st: &SupervisorState) -> ServiceInfo {
         let core_pid = st.running_child.as_ref().and_then(|c| c.pid);
+        let core_http_url = if st.control_listen.trim().is_empty()
+            || st.control_listen.trim().eq_ignore_ascii_case("off")
+        {
+            None
+        } else {
+            Some(format!("http://{}", st.control_listen.trim()))
+        };
         ServiceInfo {
             service_name: SERVICE_NAME.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -508,7 +606,7 @@ impl CoreSupervisor {
                 .map(|m| m.core_binary.to_string_lossy().to_string()),
             core_sha256: st.manifest.as_ref().map(|m| m.core_sha256.clone()),
             data_dir: st.data_dir.to_string_lossy().to_string(),
-            core_http_url: Some(format!("http://{}", st.control_listen)),
+            core_http_url,
             core_ipc_path: st.control_ipc.clone(),
             restart_count: st.restart_count,
             last_error: st.last_error.clone(),
@@ -549,6 +647,8 @@ mod tests {
         assert_eq!(st.protocol_version, SERVICE_PROTOCOL_VERSION);
         // Starting without a root-owned pinned manifest MUST fail closed.
         assert!(sup.start_core().await.is_err());
+        // Must not serve any endpoint when no child is running.
+        assert!(sup.read_core_endpoint().await.is_none());
     }
 
     #[test]

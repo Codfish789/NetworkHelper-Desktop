@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.2.0] - 2026-11-25
+
+### Security
+- Hardened `networkhelper-service` filesystem integrity across the full ancestor chain (Windows `FILE_ATTRIBUTE_REPARSE_POINT` checks and `OWNER_SECURITY_INFORMATION` ownership reclamation to `SYSTEM`/`Administrators`; Unix component-by-component creation and ancestor symlink/owner/mode enforcement).
+- Fixed Windows DACL ACE inspection to inspect `ACE_HEADER` first, fail closed on `GetAce`/`sid_to_string` errors or unexpected object/compound allow ACEs, and include `DELETE` and `FILE_DELETE_CHILD` in `WRITE_MASK`.
+- Hardened Windows Service Named Pipe SDDL: accepted strictly validated Entra ID (`S-1-12-1-...`) SIDs alongside `S-1-5-21-...`, failed closed to `SY`/`BA`-only when no valid client SID is configured (eliminating the `IU` fallback), and upgraded mandatory label to `S:(ML;;NWNR;;;ME)`.
+- Eliminated Windows 0-instance pipe-squatting gap by pre-creating replacement pipe instances before dropping failed handles; added `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` on Tauri pipe clients; replaced MT-unsafe Unix `getpwuid` and `umask` mutation with `getpwuid_r` and pre-hardened parent directories; added `Origin` rejection and security headers on Service IPC.
+- Hardened manifest & binary staging (`O_NOFOLLOW`/reparse-point checks, 256 MiB streaming copy, exclusive `create_new` temp files with `sync_all`, ACL enforcement on in-place reinstalls, `dataDir` ACL checks, Windows `MOVEFILE_DELAY_UNTIL_REBOOT` self-cleanup).
+- Hardened Tauri `core_client` & `service_bridge`: canonical origin-only `validate_endpoint_url`, local-only `validate_ipc_path` blocking remote UNC pipes (`\\attacker\pipe\...`), 16 MiB bounded HTTP responses, 30s IPC timeouts, PID-verified `stop_user_sidecar_graceful`, stricter `require_non_empty_id`, elevation stderr capture, and narrowed `capabilities/default.json` to event listeners only.
+
+### Added
+- Added macOS `src-tauri/icons/icon.icns` and release sidecar bundling config (`src-tauri/tauri.release.conf.json`) with 6-target service builds, installer checksums, and provenance attestations in `release.yml`.
+- Added Root CA rotation (`POST /api/v1/ca/rotate` + ProxyPage button & expiry display), Endpoint Reset to Auto-Discovery (`reset_core_endpoint`), ServicePage supervisor `restartCount` & `lastError` banner, RulesPage inline editing (`patchRule`) & `staticIPs` field, and destructive-action confirmations across all 4 locales.
+
+### Fixed
+- Fixed supervisor watchdog boot-failure recovery, manual start circuit-breaker reset, bounded UTF-8-safe stderr draining, direct Windows `raw_handle()` Job Object assignment, Linux `PR_SET_PDEATHSIG` `getppid()` race, Unix `SIGTERM` graceful fallback, and PID validation on `/service/v1/core/endpoint`.
+- Fixed SSE `ep_watch.borrow_and_update()` self-cancellation, monotonic `refreshSeq` in `App.tsx`, Health Check modal filtering (`source === "desktop"`), dirty-form tracking on all Scheduler & Settings controls, macOS `AppleLanguages` detection, and `RUST_LOG` `EnvFilter` override handling.
+
 ## [1.1.0] - 2026-11-24
 
 ### Security

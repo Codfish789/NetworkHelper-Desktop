@@ -12,7 +12,9 @@ use tracing::{debug, info, warn};
 use url::{Host, Url};
 
 const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const SSE_CHUNK_TIMEOUT_SECS: u64 = 45;
+const IPC_REQUEST_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,10 +84,10 @@ fn is_loopback_host(host: &Host<&str>) -> bool {
     }
 }
 
-/// Validates and normalizes an endpoint URL:
+/// Validates and canonicalizes an endpoint URL strictly to origin form (`scheme://host[:port]`):
 /// - `http://` is permitted STRICTLY for loopback hosts (`127.0.0.1`, `::1`, `localhost`)
 /// - Remote hosts require `https://` so Bearer tokens never traverse networks in cleartext
-/// - Embedded credentials (`user:pass@host`) are always rejected
+/// - Embedded credentials, non-empty paths, queries, and fragments are rejected
 pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = Url::parse(trimmed).map_err(|e| format!("invalid Core URL: {}", e))?;
@@ -96,6 +98,14 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Core endpoint URL must not contain embedded credentials".into());
     }
+    if (!parsed.path().is_empty() && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(
+            "Core endpoint URL must be an origin only (no path, query, or fragment)".into(),
+        );
+    }
     let host = parsed
         .host()
         .ok_or_else(|| "Core endpoint URL missing hostname".to_string())?;
@@ -104,6 +114,55 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
             "Cleartext http:// Core endpoints are restricted to loopback; use https:// for remote hosts"
                 .into(),
         );
+    }
+    let host_str = match host {
+        Host::Ipv6(ip) => format!("[{}]", ip),
+        _ => parsed.host_str().unwrap_or_default().to_string(),
+    };
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{}:{}", scheme, host_str, p),
+        None => format!("{}://{}", scheme, host_str),
+    };
+    Ok(origin)
+}
+
+/// Validates a local IPC endpoint path (local Windows Named Pipe `\\.\pipe\...` or absolute non-symlink Unix socket),
+/// preventing UNC/SMB remote pipe connections (`\\attacker\pipe\...`) and path traversal.
+pub fn validate_ipc_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return Err("IPC path must be 1..260 characters".into());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("IPC path must not contain control characters".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with(r"\\.\pipe\") {
+            return Err("Windows IPC path must be a local named pipe (\\\\.\\pipe\\...)".into());
+        }
+        let name = &trimmed[r"\\.\pipe\".len()..];
+        if name.is_empty() || name.contains('\\') || name.contains('/') || name.contains("..") {
+            return Err("invalid Windows named pipe name".into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        let p = std::path::Path::new(trimmed);
+        if !p.is_absolute() {
+            return Err("Unix IPC socket path must be absolute".into());
+        }
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Unix IPC socket path must not contain parent traversal".into());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err("Unix IPC socket path must not be a symlink".into());
+            }
+        }
     }
     Ok(trimmed.to_string())
 }
@@ -213,7 +272,10 @@ impl CoreClient {
                         .http_url
                         .as_deref()
                         .and_then(|u| validate_endpoint_url(u).ok());
-                    let ipc_path = parsed.ipc_path.filter(|s| !s.trim().is_empty());
+                    let ipc_path = parsed
+                        .ipc_path
+                        .as_deref()
+                        .and_then(|p| validate_ipc_path(p).ok());
                     if valid_http.is_some() || ipc_path.is_some() {
                         return Some(EndpointConfig {
                             http_url: valid_http.unwrap_or_default(),
@@ -235,12 +297,15 @@ impl CoreClient {
     ) -> Result<PublicEndpointView, String> {
         if !ep.http_url.trim().is_empty() {
             ep.http_url = validate_endpoint_url(&ep.http_url)?;
-        } else if ep
-            .ipc_path
-            .as_deref()
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true)
-        {
+        }
+        if let Some(ref raw_ipc) = ep.ipc_path {
+            if raw_ipc.trim().is_empty() {
+                ep.ipc_path = None;
+            } else {
+                ep.ipc_path = Some(validate_ipc_path(raw_ipc)?);
+            }
+        }
+        if ep.http_url.trim().is_empty() && ep.ipc_path.is_none() {
             return Err("Core endpoint requires either httpUrl or ipcPath".into());
         }
         let changed = {
@@ -274,6 +339,18 @@ impl CoreClient {
 
     pub async fn get_public_endpoint(&self) -> PublicEndpointView {
         let ep = self.get_endpoint().await;
+        PublicEndpointView::from(&ep)
+    }
+
+    /// Clears any manual endpoint override and re-runs automatic Service IPC / file discovery.
+    pub async fn reset_to_auto_discovery(&self) -> PublicEndpointView {
+        {
+            let mut w = self.endpoint.write().await;
+            w.manual_override = false;
+        }
+        let ep = self.refresh_discovered_endpoint().await;
+        let next = self.endpoint_gen.borrow().wrapping_add(1);
+        let _ = self.endpoint_gen.send(next);
         PublicEndpointView::from(&ep)
     }
 
@@ -329,14 +406,18 @@ impl CoreClient {
                 }
                 let header_refs: Vec<(&str, &str)> =
                     headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let resp = ipc_http_exchange_with_headers(
-                    ipc,
-                    method.as_str(),
-                    path,
-                    &header_refs,
-                    &payload,
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(IPC_REQUEST_TIMEOUT_SECS),
+                    ipc_http_exchange_with_headers(
+                        ipc,
+                        method.as_str(),
+                        path,
+                        &header_refs,
+                        &payload,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| "Core IPC request timed out".to_string())??;
                 return decode_core_json_response(resp.status, &resp.body);
             }
         }
@@ -364,10 +445,7 @@ impl CoreClient {
             .await
             .map_err(|e| format!("Core unreachable ({}): {}", url, e))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| format!("Failed reading Core response: {}", e))?;
+        let text = read_bounded_response_text(resp).await?;
         decode_core_json_response(status, &text)
     }
 
@@ -383,8 +461,12 @@ impl CoreClient {
                 }
                 let header_refs: Vec<(&str, &str)> =
                     headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                let resp =
-                    ipc_http_exchange_with_headers(ipc, "GET", path, &header_refs, &[]).await?;
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(IPC_REQUEST_TIMEOUT_SECS),
+                    ipc_http_exchange_with_headers(ipc, "GET", path, &header_refs, &[]),
+                )
+                .await
+                .map_err(|_| "Core IPC request timed out".to_string())??;
                 if !(200..300).contains(&resp.status) {
                     return Err(format!("HTTP {}", resp.status));
                 }
@@ -402,7 +484,7 @@ impl CoreClient {
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status().as_u16()));
         }
-        resp.text().await.map_err(|e| e.to_string())
+        read_bounded_response_text(resp).await
     }
 
     /// Spawns a resilient byte-buffered SSE forwarder pushing Core events to Tauri's frontend as `core-event`.
@@ -423,6 +505,9 @@ impl CoreClient {
 
             loop {
                 let ep = self.refresh_discovered_endpoint().await;
+                // Mark the endpoint watch generation seen after our own discovery refresh so we don't
+                // immediately self-cancel the connection we are about to establish.
+                let _ = ep_watch.borrow_and_update();
                 if ep.http_url.trim().is_empty() {
                     let _ = app.emit("core-connection", serde_json::json!({ "connected": false }));
                     tokio::select! {
@@ -555,6 +640,19 @@ impl CoreClient {
     }
 }
 
+async fn read_bounded_response_text(resp: reqwest::Response) -> Result<String, String> {
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("Failed reading Core response: {}", e))?;
+        if buf.len() + bytes.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err("Core response exceeded 16 MiB limit".into());
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    String::from_utf8(buf).map_err(|e| format!("Core response is not valid UTF-8: {}", e))
+}
+
 fn decode_core_json_response(status: u16, text: &str) -> Result<Value, String> {
     if !(200..300).contains(&status) {
         if let Ok(val) = serde_json::from_str::<Value>(text) {
@@ -619,15 +717,41 @@ mod tests {
 
     #[test]
     fn validate_endpoint_url_enforces_loopback_http_and_blocks_cleartext_remote() {
-        assert!(validate_endpoint_url("http://127.0.0.1:35566/").is_ok());
-        assert!(validate_endpoint_url("http://[::1]:35566").is_ok());
+        assert_eq!(
+            validate_endpoint_url("http://127.0.0.1:35566/").unwrap(),
+            "http://127.0.0.1:35566"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://[::1]:35566").unwrap(),
+            "http://[::1]:35566"
+        );
         assert!(validate_endpoint_url("http://localhost:35566").is_ok());
         assert!(validate_endpoint_url("https://core.example.com:35566").is_ok());
+        // Reject non-origin paths/queries/fragments so crafted URLs cannot hijack API routes.
+        assert!(validate_endpoint_url("http://127.0.0.1:35566/prefix").is_err());
+        assert!(validate_endpoint_url("http://127.0.0.1:35566/?x=1").is_err());
         // Cleartext remote HTTP must be rejected so Bearer secrets never leak!
         assert!(validate_endpoint_url("http://192.168.1.50:35566").is_err());
         assert!(validate_endpoint_url("http://example.com:35566").is_err());
         assert!(validate_endpoint_url("file:///etc/passwd").is_err());
         assert!(validate_endpoint_url("http://user:pass@127.0.0.1:35566").is_err());
+    }
+
+    #[test]
+    fn validate_ipc_path_blocks_remote_unc_and_traversal() {
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_ipc_path(r"\\.\pipe\networkhelper-core").is_ok());
+            assert!(validate_ipc_path(r"\\attacker.local\pipe\networkhelper-core").is_err());
+            assert!(validate_ipc_path(r"\\.\pipe\..\evil").is_err());
+            assert!(validate_ipc_path(r"\\.\pipe\").is_err());
+        }
+        #[cfg(unix)]
+        {
+            assert!(validate_ipc_path("/run/networkhelper-core/core.sock").is_ok());
+            assert!(validate_ipc_path("relative/core.sock").is_err());
+            assert!(validate_ipc_path("/run/../tmp/core.sock").is_err());
+        }
     }
 
     #[test]
