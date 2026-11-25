@@ -671,6 +671,13 @@ mod tests {
             allowed_client_sid: None,
             allowed_client_uid: None,
         };
+        #[cfg(target_os = "windows")]
+        if crate::security::win::is_process_elevated() {
+            // Unhardened temp paths must fail closed when running elevated (e.g., CI runners).
+            assert!(verify_pinned_binary(&manifest, &dir).is_err());
+            crate::security::win::apply_install_readonly_acl(&dir).unwrap();
+            crate::security::win::apply_install_readonly_acl(&bin).unwrap();
+        }
         assert!(verify_pinned_binary(&manifest, &dir).is_ok());
 
         // Tampered hash must be rejected
