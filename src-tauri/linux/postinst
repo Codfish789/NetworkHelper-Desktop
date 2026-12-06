@@ -1,0 +1,80 @@
+#!/bin/sh
+set -eu
+
+# Debian invokes postinst with "configure", or "abort-remove" / "abort-deconfigure" when rolling
+# back an aborted removal where prerm already stopped the service.
+# RPM invokes %post with "1" (install) or "2" (upgrade).
+case "${1:-configure}" in
+  configure|abort-remove|abort-deconfigure|1|2)
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+
+# Locate bundled sidecars installed by the native package.
+SVC_BIN=""
+CORE_BIN=""
+for candidate in /usr/bin/networkhelper-service /usr/lib/networkhelper-desktop/networkhelper-service; do
+  if [ -f "$candidate" ] && [ ! -L "$candidate" ]; then
+    SVC_BIN="$candidate"
+    break
+  fi
+done
+for candidate in /usr/bin/networkhelper-core /usr/lib/networkhelper-desktop/networkhelper-core; do
+  if [ -f "$candidate" ] && [ ! -L "$candidate" ]; then
+    CORE_BIN="$candidate"
+    break
+  fi
+done
+
+if [ -z "$SVC_BIN" ] || [ -z "$CORE_BIN" ]; then
+  exit 0
+fi
+
+# Skip systemd registration inside containers or chroots where systemd is not PID 1.
+if [ ! -d /run/systemd/system ]; then
+  exit 0
+fi
+
+# Strictly validate interactive desktop UID against ^[1-9][0-9]*$, rejecting nobody (65534)
+# and 32-bit overflow/sentinel values (>= 4294967295).
+is_valid_desktop_uid() {
+  val="$1"
+  case "$val" in
+    ""|[!1-9]*|*[!0-9]*)
+      return 1
+      ;;
+  esac
+  if [ "${#val}" -gt 10 ]; then
+    return 1
+  fi
+  if [ "$val" = "65534" ] || [ "$val" = "4294967295" ]; then
+    return 1
+  fi
+  if [ "${#val}" -eq 10 ]; then
+    case "$val" in
+      [5-9]*|4[3-9]*|429[5-9]*|42949[7-9]*|429496[8-9]*|4294967[3-9]*|429496729[5-9])
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+# Pass invoking desktop user UID only when validated from PKEXEC_UID or SUDO_UID.
+ALLOWED_UID=""
+for candidate_uid in "${PKEXEC_UID:-}" "${SUDO_UID:-}"; do
+  if is_valid_desktop_uid "$candidate_uid"; then
+    ALLOWED_UID="$candidate_uid"
+    break
+  fi
+done
+
+if [ -n "$ALLOWED_UID" ]; then
+  "$SVC_BIN" install --core-src "$CORE_BIN" --allowed-uid "$ALLOWED_UID" || true
+else
+  "$SVC_BIN" install --core-src "$CORE_BIN" || true
+fi
+
+exit 0

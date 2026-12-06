@@ -1,0 +1,1648 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+const invokeMock = vi.fn();
+const listeners = new Map<string, (ev: { payload: unknown }) => void>();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (eventName: string, cb: (ev: { payload: unknown }) => void) => {
+    listeners.set(eventName, cb);
+    return () => {
+      listeners.delete(eventName);
+    };
+  }),
+}));
+
+import { App } from "./App";
+import { DEMO_BACKUPS, DEMO_HOSTS_RAW, DEMO_SNAPSHOT } from "./services/demoData";
+
+function emitTauri(eventName: string, payload: unknown) {
+  const cb = listeners.get(eventName);
+  if (!cb) throw new Error(`No listener registered for '${eventName}'`);
+  cb({ payload });
+}
+
+describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
+  beforeEach(() => {
+    listeners.clear();
+    invokeMock.mockReset();
+    localStorage.clear();
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return structuredClone(DEMO_BACKUPS);
+        case "core_get_hosts_raw":
+          return structuredClone(DEMO_HOSTS_RAW);
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
+  it("sends exact Core v1 PATCH /config fields (hostsOptimize, sniGuard, language, proxySniMode, cloudflareCustomIPs)", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    // 1. Mode switch must send flat hostsOptimize / sniGuard (never nested `modes`)
+    expect(screen.getByRole("tab", { name: "Hosts Optimize + SNI Guard" })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "SNI Proxy" })).toBeDisabled();
+    await user.click(screen.getByRole("tab", { name: "Hosts Optimize" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, hostsOptimize: true, sniGuard: false },
+      });
+    });
+
+    // 2. Proxy SNI strategy must use Core enum (`auto`/`random`/`empty`/`real`) and exact `cloudflareCustomIPs`
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("tab", { name: "Random" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, proxySniMode: "random" },
+      });
+    });
+
+    await user.type(screen.getByPlaceholderText("e.g. 104.16.132.229"), "1.1.1.1");
+    await user.click(screen.getByRole("button", { name: "Add IP" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: {
+          expectedVersion: 12,
+          cloudflareCustomIPs: ["104.16.132.229", "172.64.155.209", "1.1.1.1"],
+          cdnCustomIPs: {
+            cloudflare: ["104.16.132.229", "172.64.155.209", "1.1.1.1"],
+          },
+        },
+      });
+    });
+
+    // Switch to Fastly CDN provider and add a Fastly edge IP
+    const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
+    await user.click(within(providerTabs).getByRole("tab", { name: /Fastly/i }));
+    await user.type(screen.getByPlaceholderText("e.g. 151.101.1.69"), "151.101.1.77");
+    await user.click(screen.getByRole("button", { name: "Add IP" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: {
+          expectedVersion: 12,
+          cdnCustomIPs: {
+            cloudflare: ["104.16.132.229", "172.64.155.209"],
+            fastly: ["151.101.1.77"],
+          },
+        },
+      });
+    });
+
+    // 2b. Rules Probe and Enable All actions invoke Core commands cleanly
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Probe" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_start_probe", {
+        ruleIds: undefined,
+        fresh: false,
+        withSpeed: false,
+      });
+    });
+    await user.click(screen.getByRole("button", { name: "Enable All" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_toggle_group", {
+        group: "*",
+        enabled: true,
+      });
+    });
+
+    // 3. Language switch must send `language` (never `locale`)
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Language" }), "zh-CN");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, language: "zh-CN" },
+      });
+    });
+    expect(document.documentElement.lang).toBe("zh-CN");
+  });
+
+  it("opens PreviewApplyModal on unwrapped ApplyPlan, streams log.entry, renders direct ResolverNodeResult[], and surfaces tray-error", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    // Unwrapped ApplyPlan directly in job.report
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "job-1",
+          kind: "preview",
+          source: "desktop",
+          status: "completed",
+          seq: 1,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-05T00:00:00Z",
+          updatedAt: "2026-12-05T00:00:01Z",
+          report: {
+            planId: "plan-abc",
+            createdAt: "2026-12-05T00:00:01Z",
+            expiresAt: "2026-12-05T00:05:01Z",
+            mode: "combined",
+            configVersion: 1,
+            rulesVersion: 1,
+            hostsDigest: "sha256:abc",
+            consumed: false,
+            entries: [],
+            changes: [{ action: "add", domain: "github.com", newIp: "140.82.121.4" }],
+            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
+          },
+        },
+      });
+    });
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Review Changes")).toBeInTheDocument();
+    expect(within(dialog).getByText("github.com")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Direct ResolverNodeResult[] array + live `log.entry` SSE
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "job-2",
+          kind: "resolvers",
+          source: "desktop",
+          status: "completed",
+          seq: 2,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-05T00:00:00Z",
+          updatedAt: "2026-12-05T00:00:01Z",
+          report: [
+            { name: "Cloudflare DoH", type: "doh", address: "https://1.1.1.1/dns-query", success: true, latencyMs: 15.2 },
+          ],
+        },
+      });
+      emitTauri("core-event", {
+        type: "log.entry",
+        payload: {
+          seq: 99,
+          timestamp: "07:00:00",
+          level: "info",
+          component: "proxy",
+          message: "SSE live log verified",
+        },
+      });
+      emitTauri("tray-error", { message: "Tray hosts locked" });
+    });
+
+    expect(await screen.findByText(/Tray hosts locked/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    expect(await screen.findByText("Cloudflare DoH")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("SSE live log verified")).toBeInTheDocument();
+  });
+
+  it("retains keyboard focus while typing in Dialog inputs and keeps dirty/modal state on backend failure", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Rules" })).toBeInTheDocument();
+    });
+
+    // Typing multiple characters in Add Subscription must NOT lose focus to the Close button
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    await user.click(screen.getByRole("button", { name: "Add Subscription" }));
+
+    const dialog = screen.getByRole("dialog");
+    const nameInput = within(dialog).getByLabelText("Name");
+    await user.type(nameInput, "My Pack");
+    expect(nameInput).toHaveValue("My Pack");
+    expect(document.activeElement).toBe(nameInput);
+    await user.keyboard("{Escape}");
+
+    // Backend failure during Settings Scheduler save must preserve dirty state
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "core_patch_config") throw new Error("disk full");
+      if (cmd === "core_snapshot") return structuredClone(DEMO_SNAPSHOT);
+      if (cmd === "core_hosts_backups") return [];
+      return {};
+    });
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("switch", { name: "Auto-Optimize Schedule" }));
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    expect(saveButtons[0]).toBeEnabled();
+    await user.click(saveButtons[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText(/disk full/)).toBeInTheDocument();
+    });
+    expect(saveButtons[0]).toBeEnabled();
+  });
+
+  it("uses PATCH (not POST) when editing an existing rule and preserves all ipAutoUpdate fields on save", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Rules" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Edit GitHub Core & API" }));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_patch_rule",
+        expect.objectContaining({
+          id: "github-core",
+          patch: expect.objectContaining({ port: 0 }),
+        }),
+      );
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_upsert_rule", expect.anything());
+
+    // Saving Edge IP Auto-Update must preserve refreshCloudflarePool & attemptsPerInterval
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("switch", { name: "Apply automatically" }));
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveButtons[2]);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: {
+          expectedVersion: 12,
+          ipAutoUpdate: expect.objectContaining({
+            enabled: true,
+            refreshCloudflarePool: true,
+            attemptsPerInterval: 3,
+            retryBackoffSec: 30,
+            applyOnUpdate: true,
+          }),
+        },
+      });
+    });
+  });
+
+  it("renders all 5 pages cleanly when Go serializes empty slices as JSON null", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "core_snapshot":
+          return {
+            ...structuredClone(DEMO_SNAPSHOT),
+            rules: null,
+            groups: null,
+            subscriptions: null,
+            lastResults: null,
+            hosts: {
+              ...structuredClone(DEMO_SNAPSHOT.hosts),
+              entryCount: 0,
+              entries: null,
+            },
+            cloudflare: {
+              ...structuredClone(DEMO_SNAPSHOT.cloudflare),
+              customIps: null,
+              sampleIps: null,
+              providers: null,
+            },
+            scheduler: {
+              ...structuredClone(DEMO_SNAPSHOT.scheduler),
+              recentEvents: null,
+            },
+            ipAutoUpdate: {
+              ...structuredClone(DEMO_SNAPSHOT.ipAutoUpdate),
+              customFeedUrls: null,
+              recentEvents: null,
+            },
+            speedTestSchedule: {
+              ...structuredClone(DEMO_SNAPSHOT.speedTestSchedule),
+              recentEvents: null,
+            },
+            logging: {
+              ...structuredClone(DEMO_SNAPSHOT.logging),
+              components: null,
+            },
+          };
+        case "core_hosts_backups":
+          return null;
+        case "core_logs":
+          return null;
+        case "core_doctor":
+          return { checkedAt: "2026-12-05T00:00:00Z", problems: 0, warnings: 0, items: null };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    for (const label of ["Home", "Rules", "Proxy", "Activity", "Settings"]) {
+      await user.click(within(nav).getByRole("button", { name: label }));
+      expect(screen.queryByText("Application Render Error")).not.toBeInTheDocument();
+    }
+  });
+
+  it("requires HTTPS certificate installation before enabling SNI Proxy or SNI Guard and supports Stop when Activated", async () => {
+    const user = userEvent.setup();
+    let trusted = false;
+    let entryCount = 2;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.modes = { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
+          snap.proxy.running = false;
+          snap.ca.systemTrusted = trusted;
+          snap.hosts.entryCount = entryCount;
+          snap.hosts.entries =
+            entryCount > 0
+              ? [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }]
+              : [];
+          return snap;
+        }
+        case "core_ca_action":
+          if (args?.action === "install") {
+            trusted = true;
+            return { ...structuredClone(DEMO_SNAPSHOT.ca), systemTrusted: true };
+          }
+          return structuredClone(DEMO_SNAPSHOT.ca);
+        case "core_restore_hosts":
+          entryCount = 0;
+          return { success: true };
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+
+    // Activated state shows Activated badge and Stop button
+    await waitFor(() => {
+      expect(screen.getByText("Activated")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    });
+
+    // Clicking Stop invokes core_restore_hosts and returns to Not Enabled + Start
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_restore_hosts", { fromBackup: false });
+      expect(screen.getByText("Not Enabled")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    // Switching to SNI Guard without a trusted HTTPS cert must prompt first and NOT call patch_config yet
+    await user.click(screen.getByRole("tab", { name: "SNI Guard" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Install HTTPS Certificate")).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("core_patch_config", expect.anything());
+
+    // Confirming installs the cert first, then patches config to enable SNI Guard
+    await user.click(within(dialog).getByRole("button", { name: "Install & Enable" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_ca_action", { action: "install" });
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, hostsOptimize: false, sniGuard: true },
+      });
+    });
+  });
+
+  it("starts direct apply without Review Changes modal, survives fast SSE race, and handles PreviewApplyModal edge states", async () => {
+    const user = userEvent.setup();
+    let resolveApply!: (job: Record<string, unknown>) => void;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_start_apply":
+          return new Promise((res) => {
+            resolveApply = res;
+          });
+        case "core_commit_preview":
+          return { action: "apply", success: true, partialSuccess: true, warnings: ["DNS flush skipped"] };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    expect(invokeMock).toHaveBeenCalledWith("core_start_apply", {
+      ruleIds: undefined,
+      fresh: false,
+      withSpeed: false,
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_start_preview", expect.anything());
+
+    // SSE delivers job.completed BEFORE startApply's HTTP 202 promise resolves!
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "fast-apply-1",
+          kind: "apply",
+          source: "desktop",
+          status: "completed",
+          seq: 10,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-05T00:00:00Z",
+          updatedAt: "2026-12-05T00:00:00Z",
+          report: {
+            action: "apply",
+            success: true,
+            partialSuccess: true,
+            warnings: ["DNS flush skipped"],
+          },
+        },
+      });
+    });
+
+    // Late HTTP 202 arrives carrying stale "running" status
+    await act(async () => {
+      resolveApply({
+        jobId: "fast-apply-1",
+        kind: "apply",
+        source: "desktop",
+        status: "running",
+        seq: 9,
+        done: 0,
+        total: 1,
+        startedAt: "2026-12-05T00:00:00Z",
+        updatedAt: "2026-12-05T00:00:00Z",
+      });
+    });
+
+    // Hero MUST NOT be stuck in "Starting…", MUST NOT pop up Review Changes modal, and MUST surface apply warning!
+    expect(screen.queryByText("Starting…")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(await screen.findByText(/DNS flush skipped/)).toBeInTheDocument();
+
+    // Direct apply failure surfaces error toast
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "failed-apply-2",
+          kind: "apply",
+          source: "desktop",
+          status: "completed",
+          seq: 11,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-05T00:00:01Z",
+          updatedAt: "2026-12-05T00:00:01Z",
+          report: {
+            action: "apply",
+            success: false,
+            hostsError: "hosts file is read-only",
+          },
+        },
+      });
+    });
+    expect(await screen.findByText(/hosts file is read-only/)).toBeInTheDocument();
+
+    // If a preview event is explicitly emitted, PreviewApplyModal still supports 0-diff loopback & empty states
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "preview-job-1",
+          kind: "preview",
+          source: "desktop",
+          status: "completed",
+          seq: 12,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-05T00:00:02Z",
+          updatedAt: "2026-12-05T00:00:02Z",
+          report: {
+            planId: "plan-loopback-refresh",
+            createdAt: "2026-12-05T00:00:02Z",
+            expiresAt: "2026-12-05T00:05:02Z",
+            mode: "loopback",
+            configVersion: 12,
+            rulesVersion: 8,
+            hostsDigest: "sha256:loop",
+            consumed: false,
+            entries: [{ domain: "github.com", ip: "127.0.0.1", ruleId: "github-core" }],
+            changes: [{ action: "unchanged", domain: "github.com", oldIp: "127.0.0.1", newIp: "127.0.0.1" }],
+            results: [{ ruleId: "github-core", ruleName: "GitHub", group: "Developer", status: "ok", durationMs: 12, measuredAt: "2026-12-05T00:00:02Z" }],
+            summary: { added: 0, replaced: 0, removed: 0, unchanged: 1 },
+          },
+        },
+      });
+    });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/optimized upstream edge IPs/i)).toBeInTheDocument();
+    const applyBtn = within(dialog).getByRole("button", { name: "Apply Changes" });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+
+    // Empty entries plan disables Apply Changes with dedicated no-candidates message
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "empty-job-2",
+          kind: "preview",
+          source: "desktop",
+          status: "completed",
+          seq: 13,
+          done: 0,
+          total: 0,
+          startedAt: "2026-12-05T00:00:00Z",
+          updatedAt: "2026-12-05T00:00:00Z",
+          report: {
+            planId: "plan-empty",
+            createdAt: "2026-12-05T00:00:00Z",
+            expiresAt: "2026-12-05T00:05:00Z",
+            mode: "direct",
+            configVersion: 12,
+            rulesVersion: 8,
+            hostsDigest: "sha256:empty",
+            consumed: false,
+            entries: [],
+            changes: [],
+            results: [],
+            summary: { added: 0, replaced: 0, removed: 0, unchanged: 0 },
+          },
+        },
+      });
+    });
+    const emptyDialog = await screen.findByRole("dialog");
+    expect(within(emptyDialog).getByText(/No enabled rules or reachable candidates/i)).toBeInTheDocument();
+    expect(within(emptyDialog).getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+  });
+
+  it("guards Subscription Sync & Apply Now and tray-cert-required with HTTPS cert prompt, and surfaces cloudflareRefresh lastError", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.modes = { hostsOptimize: false, sniGuard: true, effectiveMode: "sni_guard" };
+          snap.ca.systemTrusted = false;
+          snap.hosts.writeError = "Hosts locked by antivirus";
+          return snap;
+        }
+        case "core_preview_subscription":
+          return {
+            subscriptionId: "community-dev",
+            sha256: "abc123",
+            signatureValid: true,
+            incomingRules: 2,
+            addedIds: ["r1"],
+            updatedIds: [],
+            removedIds: [],
+            checkedAt: "2026-12-05T00:00:00Z",
+          };
+        case "core_cloudflare_refresh":
+          return { ...structuredClone(DEMO_SNAPSHOT.cloudflare), lastError: "upstream 503" };
+        case "core_hosts_backups":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Hosts locked by antivirus")).toBeInTheDocument();
+    });
+
+    // tray-cert-required opens the HTTPS Certificate Install dialog
+    act(() => {
+      emitTauri("tray-cert-required", { action: "optimize" });
+    });
+    const trayDialog = await screen.findByRole("dialog");
+    expect(within(trayDialog).getByText("Install HTTPS Certificate")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Subscription Preview displays signatureValid and Sync & Apply Now triggers cert prompt when untrusted
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    const previewBtns = screen.getAllByRole("button", { name: "Preview" });
+    await user.click(previewBtns[0]);
+    const subDialog = await screen.findByRole("dialog");
+    expect(within(subDialog).getByText("Signature verified")).toBeInTheDocument();
+    await user.click(within(subDialog).getByRole("button", { name: "Sync & Apply Now" }));
+    const certPrompt = await screen.findByRole("dialog");
+    expect(within(certPrompt).getByText("Install HTTPS Certificate")).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("core_sync_subscription", expect.anything());
+    await user.keyboard("{Escape}");
+
+    // Cloudflare refresh soft lastError displays error toast rather than success
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
+    expect(await screen.findByText(/upstream 503/)).toBeInTheDocument();
+  });
+
+  it("integrates Manual Hosts Editor IPC (load, save with expectedDigest, and error preservation)", async () => {
+    const user = userEvent.setup();
+    let hostsDoc = structuredClone(DEMO_HOSTS_RAW);
+    let failNextSave = false;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return structuredClone(DEMO_BACKUPS);
+        case "core_get_hosts_raw":
+          return structuredClone(hostsDoc);
+        case "core_save_hosts_raw":
+          if (failNextSave) {
+            throw new Error('[VALIDATION_FAILED] hosts syntax error on line 3: invalid IP address "bad"');
+          }
+          hostsDoc = {
+            ...hostsDoc,
+            content: String(args?.content ?? ""),
+            digest: "sha256:fresh-digest-2",
+          };
+          return { action: "manual", success: true };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Edit Hosts" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Edit Hosts" }));
+    const editor = await screen.findByRole("textbox", { name: "Edit Hosts" });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_get_hosts_raw", undefined);
+      expect((editor as HTMLTextAreaElement).value).toContain("127.0.0.1 localhost");
+    });
+
+    // Quick-Add entry & save -> sends expectedDigest and refreshes hosts raw document
+    await user.type(screen.getByLabelText(/IP \(e\.g\./i), "185.152.64.1");
+    await user.type(screen.getByLabelText(/Domain \(e\.g\./i), "cdn.example.net");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_save_hosts_raw", {
+        content: expect.stringContaining("185.152.64.1 cdn.example.net"),
+        expectedDigest: "sha256:88ad19f2",
+        createBackup: true,
+        flushDns: true,
+      });
+    });
+    expect(await screen.findByText("Hosts saved")).toBeInTheDocument();
+
+    // Validation failure retains user edits and shows inline error banner
+    failNextSave = true;
+    await user.type(editor, "bad broken.host\n");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_save_hosts_raw",
+        expect.objectContaining({ expectedDigest: "sha256:fresh-digest-2" }),
+      );
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/hosts syntax error on line 3/);
+    expect((editor as HTMLTextAreaElement).value).toContain("bad broken.host");
+    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  });
+
+  it("invokes core_cloudflare_refresh with and without provider, and integrates Scheduled Speed Test IPC + Diagnostics Speed column", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          const bunny = snap.cloudflare.providers?.find((p) => p.id === "bunny");
+          if (bunny) bunny.lastError = "bunny edge fetch timeout";
+          return snap;
+        }
+        case "core_hosts_backups":
+          return [];
+        case "core_cloudflare_refresh":
+          return structuredClone(DEMO_SNAPSHOT.cloudflare);
+        case "core_speed_test_action":
+          if (args?.action === "run") {
+            return {
+              jobId: "speed-job-1",
+              kind: "probe",
+              source: "speed-scheduler",
+              status: "running",
+              seq: 1,
+              message: "Benchmarking throughput…",
+              done: 0,
+              total: 3,
+              startedAt: "2026-12-05T00:00:00Z",
+              updatedAt: "2026-12-05T00:00:00Z",
+            };
+          }
+          return structuredClone(DEMO_SNAPSHOT.speedTestSchedule);
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Proxy" })).toBeInTheDocument();
+    });
+
+    // 1. Proxy: refresh all vs single provider (Bunny CDN) + inline lastError display
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_cloudflare_refresh", undefined);
+    });
+
+    const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
+    await user.click(within(providerTabs).getByRole("tab", { name: /Bunny CDN/i }));
+    expect(screen.getByRole("alert")).toHaveTextContent("bunny edge fetch timeout");
+    await user.click(screen.getByRole("button", { name: "Refresh Bunny CDN" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_cloudflare_refresh", { provider: "bunny" });
+    });
+
+    // 2. Settings: Scheduled Speed Test independent save + Run Now tracking returned JobSnapshot
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const intervalInput = screen.getByLabelText("Speed test interval (sec)");
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "1800");
+    await user.click(screen.getByRole("switch", { name: "Apply fastest automatically" }));
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    expect(saveButtons[0]).toBeDisabled();
+    expect(saveButtons[1]).toBeEnabled();
+    expect(saveButtons[2]).toBeDisabled();
+    await user.click(saveButtons[1]);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: {
+          expectedVersion: 12,
+          speedTestSchedule: {
+            enabled: true,
+            intervalSec: 1800,
+            applyOnSuccess: true,
+          },
+        },
+      });
+      expect(invokeMock).toHaveBeenCalledWith("core_speed_test_action", { action: "start" });
+    });
+
+    const runNowButtons = screen.getAllByRole("button", { name: "Run Now" });
+    await user.click(runNowButtons[0]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_speed_test_action", { action: "run" });
+    });
+
+    // Verify tracked JobSnapshot appears on Home and speedtest.event refreshes snapshot
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByText("Benchmarking throughput…")).toBeInTheDocument();
+
+    const snapCallsBefore = invokeMock.mock.calls.filter(([c]) => c === "core_snapshot").length;
+    act(() => {
+      emitTauri("core-event", { type: "speedtest.event", payload: {} });
+    });
+    await waitFor(() => {
+      const snapCallsAfter = invokeMock.mock.calls.filter(([c]) => c === "core_snapshot").length;
+      expect(snapCallsAfter).toBeGreaterThan(snapCallsBefore);
+    });
+
+    // 3. Activity: Speed column shows formatted throughput
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    expect(screen.getByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
+    expect(screen.getByText("12.16 MB/s")).toBeInTheDocument();
+    expect(screen.getByText("743 KB/s")).toBeInTheDocument();
+  });
+
+  it("integrates Detailed Logging IPC contracts (logLevel, logFileEnabled, core_clear_logs, desktop_logs, open_logs_folder)", async () => {
+    const user = userEvent.setup();
+    let logLevel = "info";
+    let fileEnabled = true;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.logging = {
+            ...snap.logging!,
+            level: logLevel,
+            fileEnabled,
+            lastError: "disk quota warning",
+          };
+          return snap;
+        }
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [
+            {
+              seq: 101,
+              timestamp: "2026-12-06T09:00:00.123Z",
+              level: "debug",
+              component: "netprobe",
+              message: "Structured probe trace",
+              fields: { ruleId: "github-core", latencyMs: 18.5, ip: "140.82.121.4" },
+            },
+          ];
+        case "core_patch_config": {
+          const patch = args?.patch as Record<string, unknown> | undefined;
+          if (typeof patch?.logLevel === "string") logLevel = patch.logLevel;
+          if (typeof patch?.logFileEnabled === "boolean") fileEnabled = patch.logFileEnabled;
+          return {};
+        }
+        case "core_clear_logs":
+          return { cleared: true };
+        case "desktop_logs":
+          return {
+            filePath: "C:\\Users\\Test\\AppData\\Local\\NetworkHelper Desktop\\logs\\desktop.log",
+            fileSize: 2048,
+            ringCount: 1,
+            ringCap: 500,
+            entries: [
+              {
+                seq: 7,
+                timestamp: "2026-12-06T09:00:01.000Z",
+                level: "info",
+                component: "core_client",
+                message: "Desktop IPC channel active",
+                fields: { mode: "ipc" },
+              },
+            ],
+          };
+        case "open_logs_folder":
+          return "C:\\ProgramData\\NetworkHelper\\core\\logs";
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_logs", { limit: 500 });
+    });
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    // Renders structured fields and lastError warning badge
+    expect(await screen.findByText("Structured probe trace")).toBeInTheDocument();
+    expect(screen.getByTitle("ruleId=github-core")).toBeInTheDocument();
+    expect(screen.getByTitle("latencyMs=18.5")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("disk quota warning");
+
+    // 1. Verbosity change -> PATCH /api/v1/config with logLevel
+    const verbosityTabs = screen.getByRole("tablist", { name: "Verbosity" });
+    await user.click(within(verbosityTabs).getByRole("tab", { name: "Debug" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, logLevel: "debug" },
+      });
+    });
+
+    // 2. Persist to Disk switch -> PATCH /api/v1/config with logFileEnabled
+    await user.click(screen.getByRole("switch", { name: "Persist to Disk" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, logFileEnabled: false },
+      });
+    });
+
+    // 3. Open Log Folder (Core) -> open_logs_folder { scope: "core" }
+    await user.click(screen.getByRole("button", { name: "Open Log Folder" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("open_logs_folder", { scope: "core" });
+    });
+
+    // 4. Clear -> core_clear_logs
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_clear_logs", undefined);
+      expect(screen.queryByText("Structured probe trace")).not.toBeInTheDocument();
+    });
+
+    // 5. Switch to Desktop logs -> desktop_logs + Open Log Folder { scope: "desktop" }
+    const sourceTabs = screen.getByRole("tablist", { name: "Log Source" });
+    await user.click(within(sourceTabs).getByRole("tab", { name: "Desktop" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_logs", undefined);
+      expect(screen.getByText("Desktop IPC channel active")).toBeInTheDocument();
+    });
+    expect(screen.getByTitle("mode=ipc")).toBeInTheDocument();
+    expect(screen.getByText("2.0 KB")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Open Log Folder" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("open_logs_folder", { scope: "desktop" });
+    });
+  });
+
+  it("handles 0-entry Direct Start toast, single-job lock across Start/Update/SpeedTest, and keeps Update+Stop visible while updating", async () => {
+    const user = userEvent.setup();
+    let entryCount = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.hosts.entryCount = entryCount;
+          snap.hosts.entries =
+            entryCount > 0
+              ? [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }]
+              : [];
+          return snap;
+        }
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
+    });
+
+    // 1. Direct Start completing with 0 entries shows preview.noCandidates info toast (not appliedSuccess)
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "apply-empty-1",
+          kind: "apply",
+          source: "desktop",
+          status: "completed",
+          seq: 20,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-06T00:00:00Z",
+          updatedAt: "2026-12-06T00:00:01Z",
+          report: {
+            action: "apply",
+            success: true,
+            entryCount: 0,
+          },
+        },
+      });
+    });
+    expect(
+      await screen.findByText(/No enabled rules or reachable candidates/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Changes applied successfully")).not.toBeInTheDocument();
+
+    // 2. While any Core job (e.g. probe) is active, Start AND Settings Speed Test Run Now are disabled
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.started",
+        payload: {
+          jobId: "probe-lock-1",
+          kind: "probe",
+          source: "desktop",
+          status: "running",
+          seq: 21,
+          done: 0,
+          total: 3,
+          startedAt: "2026-12-06T00:00:02Z",
+          updatedAt: "2026-12-06T00:00:02Z",
+        },
+      });
+    });
+    expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const runNowBtn = screen.getAllByRole("button", { name: "Run Now" })[0];
+    expect(runNowBtn).toBeDisabled();
+
+    // Complete probe job and transition to Activated state
+    entryCount = 2;
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "probe-lock-1",
+          kind: "probe",
+          source: "desktop",
+          status: "completed",
+          seq: 22,
+          done: 3,
+          total: 3,
+          startedAt: "2026-12-06T00:00:02Z",
+          updatedAt: "2026-12-06T00:00:03Z",
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole("button", { name: "Run Now" })[0]).toBeEnabled();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Update" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+    });
+
+    // 3. When Activated and apply job starts, Hero keeps Update (disabled) + Stop (disabled), NOT Start
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.started",
+        payload: {
+          jobId: "apply-update-1",
+          kind: "apply",
+          source: "desktop",
+          status: "running",
+          seq: 23,
+          done: 0,
+          total: 2,
+          startedAt: "2026-12-06T00:00:04Z",
+          updatedAt: "2026-12-06T00:00:04Z",
+        },
+      });
+    });
+    expect(screen.getByRole("button", { name: "Update" })).toBeDisabled();
+    const stopButtons = screen.getAllByRole("button", { name: "Stop" });
+    expect(stopButtons.length).toBeGreaterThanOrEqual(2);
+    expect(stopButtons[stopButtons.length - 1]).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
+  });
+
+  it("scopes CDN refresh errors per provider, aggregates Refresh All errors, and checks ApplyOutcome on Stop and RestoreBackup", async () => {
+    const user = userEvent.setup();
+    let refreshMode: "fastly_ok_cf_err" | "fastly_err" | "all_multi_err" = "fastly_ok_cf_err";
+    let restoreOutcome: Record<string, unknown> = {
+      action: "restore",
+      success: false,
+      hostsError: "hosts file locked by endpoint policy",
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.hosts.entryCount = 2;
+          snap.hosts.entries = [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }];
+          return snap;
+        }
+        case "core_hosts_backups":
+          return structuredClone(DEMO_BACKUPS);
+        case "core_logs":
+          return [];
+        case "core_cloudflare_refresh": {
+          const pool = structuredClone(DEMO_SNAPSHOT.cloudflare);
+          if (refreshMode === "fastly_ok_cf_err") {
+            pool.lastError = "stale cloudflare timeout";
+            const bunny = pool.providers?.find((p) => p.id === "bunny");
+            if (bunny) bunny.lastError = "stale bunny 502";
+          } else if (refreshMode === "fastly_err") {
+            pool.lastError = "";
+            const fastly = pool.providers?.find((p) => p.id === "fastly");
+            if (fastly) fastly.lastError = "fastly feed 503";
+          } else {
+            pool.lastError = "";
+            const fastly = pool.providers?.find((p) => p.id === "fastly");
+            const bunny = pool.providers?.find((p) => p.id === "bunny");
+            if (fastly) fastly.lastError = "fastly DNS fail";
+            if (bunny) bunny.lastError = "bunny TLS fail";
+          }
+          return pool;
+        }
+        case "core_restore_hosts":
+        case "core_restore_backup":
+          return restoreOutcome;
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    });
+
+    // 1. Stop failure in ApplyOutcome surfaces error toast instead of "Optimization stopped"
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(await screen.findByText(/hosts file locked by endpoint policy/)).toBeInTheDocument();
+    expect(screen.queryByText("Optimization stopped")).not.toBeInTheDocument();
+
+    // 2. Restore backup partialSuccess surfaces warning toast instead of plain success
+    restoreOutcome = {
+      action: "restore",
+      success: true,
+      partialSuccess: true,
+      warnings: ["DNS cache flush skipped"],
+    };
+    await user.click(screen.getByRole("tab", { name: /Backups/i }));
+    const restoreBtns = screen.getAllByRole("button", { name: "Restore" });
+    await user.click(restoreBtns[restoreBtns.length - 1]);
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "Restore" }));
+    expect(await screen.findByText(/DNS cache flush skipped/)).toBeInTheDocument();
+
+    // 3. Single-provider Fastly refresh ignores unrelated stale Cloudflare/Bunny errors
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
+    await user.click(within(providerTabs).getByRole("tab", { name: /Fastly/i }));
+    await user.click(screen.getByRole("button", { name: "Refresh Fastly" }));
+    expect(await screen.findByText("Edge IPs updated")).toBeInTheDocument();
+    expect(screen.queryByText(/stale cloudflare timeout/)).not.toBeInTheDocument();
+
+    // 4. Single-provider Fastly refresh surfaces Fastly's own lastError
+    refreshMode = "fastly_err";
+    await user.click(screen.getByRole("button", { name: "Refresh Fastly" }));
+    expect(await screen.findByText(/fastly feed 503/)).toBeInTheDocument();
+
+    // 5. Refresh All aggregates all provider lastErrors even when top-level lastError is empty
+    refreshMode = "all_multi_err";
+    await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
+    expect(await screen.findByText(/fastly DNS fail.*bunny TLS fail/i)).toBeInTheDocument();
+  });
+
+  it("resets and re-hydrates logs on Core instanceId restart and resync_required, forwards server-side filters, and ignores non-desktop preview/health modals", async () => {
+    const user = userEvent.setup();
+    let coreLogsReply: unknown[] = [
+      {
+        seq: 1,
+        timestamp: "2026-12-06T09:00:00Z",
+        level: "info",
+        component: "daemon",
+        message: "Old instance boot log",
+      },
+    ];
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return structuredClone(coreLogsReply);
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_logs", { limit: 500 });
+    });
+
+    // Non-desktop preview & health completions MUST NOT open modals in Desktop
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "cli-preview-1",
+          kind: "preview",
+          source: "cli",
+          status: "completed",
+          seq: 30,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-06T09:00:00Z",
+          updatedAt: "2026-12-06T09:00:01Z",
+          report: {
+            planId: "cli-plan",
+            createdAt: "2026-12-06T09:00:01Z",
+            expiresAt: "2026-12-06T09:05:01Z",
+            mode: "combined",
+            configVersion: 12,
+            rulesVersion: 8,
+            hostsDigest: "sha256:cli",
+            consumed: false,
+            entries: [],
+            changes: [{ action: "add", domain: "cli.example.com", newIp: "1.1.1.1" }],
+            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
+          },
+        },
+      });
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "sched-health-1",
+          kind: "health",
+          source: "scheduler",
+          status: "completed",
+          seq: 31,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-06T09:00:00Z",
+          updatedAt: "2026-12-06T09:00:01Z",
+          report: { checkedAt: "2026-12-06T09:00:01Z", total: 1, healthy: 1, unhealthy: 0, items: [] },
+        },
+      });
+    });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    expect(await screen.findByText("Old instance boot log")).toBeInTheDocument();
+
+    // Core restart (new instanceId) resets old logs and replaces with fresh logs without seq:1 collision!
+    coreLogsReply = [
+      {
+        seq: 1,
+        timestamp: "2026-12-06T09:05:00Z",
+        level: "info",
+        component: "daemon",
+        message: "Fresh restarted instance log",
+      },
+    ];
+    act(() => {
+      emitTauri("core-event", {
+        instanceId: "nh-restarted-2",
+        type: "log.entry",
+        payload: {
+          seq: 1,
+          timestamp: "2026-12-06T09:05:00Z",
+          level: "info",
+          component: "daemon",
+          message: "Fresh restarted instance log",
+        },
+      });
+    });
+    expect(await screen.findByText("Fresh restarted instance log")).toBeInTheDocument();
+    expect(screen.queryByText("Old instance boot log")).not.toBeInTheDocument();
+
+    // resync_required triggers clean replacement fetch
+    coreLogsReply = [
+      {
+        seq: 50,
+        timestamp: "2026-12-06T09:06:00Z",
+        level: "warn",
+        component: "proxy",
+        message: "Post-resync warning entry",
+      },
+    ];
+    act(() => {
+      emitTauri("core-event", { instanceId: "nh-restarted-2", type: "resync_required" });
+    });
+    expect(await screen.findByText("Post-resync warning entry")).toBeInTheDocument();
+    expect(screen.queryByText("Fresh restarted instance log")).not.toBeInTheDocument();
+
+    // Filtering by level forwards server-side `level` param to core_logs
+    await user.click(screen.getByRole("button", { name: /^Warn/ }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_logs",
+        expect.objectContaining({ limit: 500, level: "warn" }),
+      );
+    });
+  });
+
+  it("guards Manual Hosts Editor against initial-load truncation and requires Reload after post-save reload failure", async () => {
+    const user = userEvent.setup();
+    let resolveSave!: (v: unknown) => void;
+    let rawCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "core_get_hosts_raw":
+          rawCalls += 1;
+          // 1st call: initial load fails -> editor/Quick-Add/Save must stay disabled!
+          if (rawCalls === 1) throw new Error("initial hosts read failed");
+          // 2nd call: explicit Reload succeeds with initial digest
+          if (rawCalls === 2) return structuredClone(DEMO_HOSTS_RAW);
+          // 3rd call: post-save reload fails -> Save must stay disabled until Reload succeeds!
+          if (rawCalls === 3) throw new Error("reload read timeout");
+          // 4th call: user clicks Reload -> fresh digest returned
+          return {
+            ...structuredClone(DEMO_HOSTS_RAW),
+            digest: "sha256:fresh-post-save",
+            content: `${DEMO_HOSTS_RAW.content}\n1.1.1.1 test.local`,
+          };
+        case "core_save_hosts_raw":
+          if (rawCalls === 2) {
+            return new Promise((res) => {
+              resolveSave = res;
+            });
+          }
+          return { action: "manual", success: true };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Edit Hosts" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Edit Hosts" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/initial hosts read failed/);
+
+    // When initial load fails (hostsDoc === null), textarea, Quick-Add, and Save MUST be disabled
+    const editor = screen.getByRole("textbox", { name: "Edit Hosts" });
+    expect(editor).toBeDisabled();
+    expect(screen.getByLabelText(/IP \(e\.g\./i)).toBeDisabled();
+    expect(screen.getByLabelText(/Domain \(e\.g\./i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    // Clicking Reload recovers cleanly and populates hosts content
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => {
+      expect((editor as HTMLTextAreaElement).value).toContain("127.0.0.1 localhost");
+    });
+    expect(editor).toBeEnabled();
+
+    await user.type(editor, "\n1.1.1.1 test.local");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    // While saving is in flight, textarea and Quick-Add controls are locked
+    expect(editor).toBeDisabled();
+    expect(screen.getByLabelText(/IP \(e\.g\./i)).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+
+    // Finish save -> post-save reload fails -> textarea preserves edits (readOnly), Save stays DISABLED!
+    await act(async () => {
+      resolveSave({ action: "manual", success: true });
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(/reload read timeout/);
+    expect((editor as HTMLTextAreaElement).value).toContain("1.1.1.1 test.local");
+    expect(editor).toBeEnabled();
+    expect(editor).toHaveAttribute("readonly");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    // Only 1 save call happened (never sends undefined/empty expectedDigest to Core)
+    expect(invokeMock.mock.calls.filter(([c]) => c === "core_save_hosts_raw")).toHaveLength(1);
+    expect(invokeMock.mock.calls.filter(([c]) => c === "core_save_hosts_raw")[0][1]).toEqual(
+      expect.objectContaining({ expectedDigest: "sha256:88ad19f2" }),
+    );
+
+    // Reload refreshes digest and re-enables editing & saving with the fresh digest
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => {
+      expect(editor).not.toHaveAttribute("readonly");
+    });
+    await user.type(editor, "\n8.8.8.8 dns.local");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      const saveCalls = invokeMock.mock.calls.filter(([c]) => c === "core_save_hosts_raw");
+      expect(saveCalls).toHaveLength(2);
+      expect(saveCalls[1][1]).toEqual(
+        expect.objectContaining({ expectedDigest: "sha256:fresh-post-save" }),
+      );
+    });
+  });
+
+  it("resets stale server-side log filters when LogsTab remounts after Diagnostics", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Activity" })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    // Apply server-side Warn filter
+    await user.click(screen.getByRole("button", { name: /^Warn/ }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_logs",
+        expect.objectContaining({ limit: 500, level: "warn" }),
+      );
+    });
+
+    invokeMock.mockClear();
+
+    // Leave LogsTab for Diagnostics, then return to LogsTab -> must reset server-side filter to All
+    await user.click(screen.getByRole("tab", { name: "Diagnostics" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    await waitFor(() => {
+      const logCalls = invokeMock.mock.calls.filter(([c]) => c === "core_logs");
+      expect(logCalls.length).toBeGreaterThanOrEqual(1);
+      expect(logCalls[logCalls.length - 1][1]).toEqual({ limit: 500 });
+    });
+  });
+
+  it("surfaces localized service_access_denied error immediately without HTTP 401 snapshot loop", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return {
+            ready: false,
+            mode: "service",
+            actionTaken: "service_access_denied",
+            serviceReachable: false,
+            serviceUpgradeNeeded: false,
+            detail: "IPC pipe denied (os error 5)",
+          };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    expect(
+      await screen.findByText(/NetworkHelperService is installed on this computer/i),
+    ).toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "core_snapshot")).toHaveLength(0);
+  });
+
+  it("checks for updates, displays SHA-256 + plain-text notes, streams update-progress, and installs verified release", async () => {
+    const user = userEvent.setup();
+    let resolveInstall!: (v: unknown) => void;
+    const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "check_desktop_update":
+          return {
+            currentVersion: "1.5.7",
+            latestVersion: "1.6.0",
+            updateAvailable: true,
+            releaseName: "NetworkHelper Desktop v1.6.0",
+            releaseNotes: "Highlights:\n- Faster startup\n<img src=x onerror=alert(1)>",
+            publishedAt: "2026-12-10T10:00:00Z",
+            releaseUrl: "https://github.com/Codfish789/NetworkHelper-Desktop/releases/tag/v1.6.0",
+            assetName: "NetworkHelper.Desktop_1.6.0_x64-setup.exe",
+            assetSize: 18_874_368,
+            sha256: sha,
+            canAutoInstall: true,
+            checkedAt: "2026-12-10T10:05:00Z",
+            noReleaseYet: false,
+          };
+        case "download_and_install_update":
+          return new Promise((res) => {
+            resolveInstall = res;
+          });
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    });
+
+    // Click bottom-left Update icon right next to version number
+    const updateIconBtn = screen.getByRole("button", { name: "Check for Updates" });
+    await user.click(updateIconBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText("v1.6.0 available")).toBeInTheDocument();
+    expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
+    // Release notes render strictly as escaped plain text (no <img> element created)
+    expect(within(dialog).getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
+    expect(dialog.querySelector("img")).toBeNull();
+
+    // Start Download & Install and emit live update-progress events
+    await user.click(within(dialog).getByRole("button", { name: "Download & Install" }));
+    expect(invokeMock).toHaveBeenCalledWith("download_and_install_update", {
+      expectedVersion: "1.6.0",
+      silent: false,
+    });
+
+    act(() => {
+      emitTauri("update-progress", {
+        stage: "downloading",
+        downloadedBytes: 9_437_184,
+        totalBytes: 18_874_368,
+        percent: 50,
+      });
+    });
+    expect(await within(dialog).findByText(/50%/)).toBeInTheDocument();
+
+    act(() => {
+      emitTauri("update-progress", {
+        stage: "verifying",
+        downloadedBytes: 18_874_368,
+        totalBytes: 18_874_368,
+        percent: 100,
+      });
+    });
+    expect(await within(dialog).findByText("Verifying SHA-256 checksum…")).toBeInTheDocument();
+
+    await act(async () => {
+      resolveInstall({
+        version: "1.6.0",
+        assetName: "NetworkHelper.Desktop_1.6.0_x64-setup.exe",
+        sha256: sha,
+        installerPath: "C:\\Users\\PC\\AppData\\Local\\NetworkHelper Desktop\\updates\\setup.exe",
+        launched: true,
+        shouldExit: true,
+      });
+    });
+    expect(
+      await screen.findByText(/Installer launched\. Closing NetworkHelper Desktop/),
+    ).toBeInTheDocument();
+  });
+});

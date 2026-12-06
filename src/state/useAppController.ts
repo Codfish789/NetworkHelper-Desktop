@@ -1,0 +1,1067 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  AccentPreset,
+  ApplyOutcome,
+  ApplyPlan,
+  CoreSnapshot,
+  DesktopLogsSnapshot,
+  DoctorReport,
+  HealthReport,
+  HostsBackupInfo,
+  JobSnapshot,
+  LogEntry,
+  LogQueryOptions,
+  NavPage,
+  ResolvedTheme,
+  ResolverNodeResult,
+  ThemePreference,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+} from "../types/api";
+import { desktopClient, isTauriRuntime, normalizeHealthReport } from "../services/client";
+import {
+  DEMO_BACKUPS,
+  DEMO_DESKTOP_LOGS,
+  DEMO_DOCTOR,
+  DEMO_LOGS,
+  DEMO_RESOLVERS,
+  DEMO_SNAPSHOT,
+} from "../services/demoData";
+import {
+  detectInitialLocale,
+  normalizeLocale,
+  translate,
+  type LocaleCode,
+  type TranslationKey,
+} from "../i18n";
+import type { ToastItem } from "../components/ui";
+
+const REFRESH_EVENT_TYPES = new Set([
+  "hosts.applied",
+  "hosts.restored",
+  "rules.updated",
+  "config.updated",
+  "proxy.started",
+  "proxy.stopped",
+  "ca.updated",
+  "redirect.updated",
+  "scheduler.started",
+  "scheduler.stopped",
+  "scheduler.event",
+  "ip_update.started",
+  "ip_update.stopped",
+  "ip_update.event",
+  "speedtest.event",
+  "subscription.synced",
+  "subscriptions.updated",
+  "cloudflare.updated",
+  "resync_required",
+]);
+
+const MAX_TERMINAL_JOB_IDS = 128;
+
+function isTerminalJobStatus(status?: string): boolean {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+
+function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key) as T | null;
+    if (raw && allowed.includes(raw)) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
+}
+
+function getSystemTheme(): ResolvedTheme {
+  if (typeof window !== "undefined" && window.matchMedia) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
+
+function normalizeApplyPlan(raw: Record<string, unknown>): ApplyPlan {
+  const plan = raw as unknown as ApplyPlan;
+  return {
+    ...plan,
+    entries: Array.isArray(plan.entries) ? plan.entries : [],
+    changes: Array.isArray(plan.changes) ? plan.changes : [],
+    results: Array.isArray(plan.results) ? plan.results : [],
+    summary: plan.summary ?? { added: 0, replaced: 0, removed: 0, unchanged: 0 },
+  };
+}
+
+function extractApplyPlan(report: unknown): ApplyPlan | null {
+  if (!report || typeof report !== "object") return null;
+  const obj = report as Record<string, unknown>;
+  if (typeof obj.planId === "string") {
+    return normalizeApplyPlan(obj);
+  }
+  if (obj.plan && typeof obj.plan === "object") {
+    const nested = obj.plan as Record<string, unknown>;
+    if (typeof nested.planId === "string") {
+      return normalizeApplyPlan(nested);
+    }
+  }
+  return null;
+}
+
+function extractApplyOutcome(report: unknown): ApplyOutcome | null {
+  if (!report || typeof report !== "object") return null;
+  const obj = report as Record<string, unknown>;
+  if (typeof obj.action === "string" || typeof obj.success === "boolean") {
+    return obj as unknown as ApplyOutcome;
+  }
+  if (obj.outcome && typeof obj.outcome === "object") {
+    const nested = obj.outcome as Record<string, unknown>;
+    if (typeof nested.action === "string" || typeof nested.success === "boolean") {
+      return nested as unknown as ApplyOutcome;
+    }
+  }
+  return null;
+}
+
+export function extractApplyOutcomeDetail(outcome?: ApplyOutcome): string {
+  if (!outcome) return "";
+  const parts: string[] = [];
+  if (outcome.hostsError) parts.push(outcome.hostsError);
+  if (outcome.flushError) parts.push(outcome.flushError);
+  if (outcome.flush?.error) parts.push(outcome.flush.error);
+  if (outcome.stateError) parts.push(outcome.stateError);
+  if (Array.isArray(outcome.warnings)) {
+    for (const w of outcome.warnings) {
+      if (w) parts.push(w);
+    }
+  }
+  return parts.join("; ");
+}
+
+function extractResolverNodes(report: unknown): ResolverNodeResult[] | null {
+  if (Array.isArray(report)) {
+    return report as ResolverNodeResult[];
+  }
+  if (report && typeof report === "object") {
+    const obj = report as { nodes?: unknown };
+    if (Array.isArray(obj.nodes)) {
+      return obj.nodes as ResolverNodeResult[];
+    }
+  }
+  return null;
+}
+
+export function useAppController() {
+  const isDesktop = isTauriRuntime();
+
+  const [activePage, setActivePage] = useState<NavPage>("home");
+  const [locale, setLocaleState] = useState<LocaleCode>(detectInitialLocale);
+  const [themePref, setThemePref] = useState<ThemePreference>(() =>
+    readStored("nh.theme", ["auto", "light", "dark"] as const, "auto"),
+  );
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
+  const [accent, setAccent] = useState<AccentPreset>(() =>
+    readStored("nh.accent", ["blue", "indigo", "emerald", "slate"] as const, "blue"),
+  );
+
+  const [snapshot, setSnapshot] = useState<CoreSnapshot | null>(
+    isDesktop ? null : DEMO_SNAPSHOT,
+  );
+  const [connected, setConnected] = useState<boolean>(!isDesktop);
+  const [booting, setBooting] = useState<boolean>(isDesktop);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null);
+  const [previewPlan, setPreviewPlan] = useState<ApplyPlan | null>(null);
+
+  const [backups, setBackups] = useState<HostsBackupInfo[]>(isDesktop ? [] : DEMO_BACKUPS);
+  const [doctor, setDoctor] = useState<DoctorReport | null>(isDesktop ? null : DEMO_DOCTOR);
+  const [health, setHealth] = useState<HealthReport | null>(null);
+  const [resolvers, setResolvers] = useState<ResolverNodeResult[]>(
+    isDesktop ? [] : DEMO_RESOLVERS,
+  );
+  const [logs, setLogs] = useState<LogEntry[]>(isDesktop ? [] : DEMO_LOGS);
+  const [desktopLogs, setDesktopLogs] = useState<DesktopLogsSnapshot | null>(
+    isDesktop ? null : DEMO_DESKTOP_LOGS,
+  );
+
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [trayCertAction, setTrayCertAction] = useState<string | null>(null);
+
+  // Software update state & persistent preferences
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdatesState] = useState<boolean>(() =>
+    readStoredBool("nh.autoCheckUpdates", true),
+  );
+  const [autoInstallUpdates, setAutoInstallUpdatesState] = useState<boolean>(() =>
+    readStoredBool("nh.autoInstallUpdates", false),
+  );
+
+  const toastSeqRef = useRef(1);
+  const toastTimersRef = useRef<Map<number, number>>(new Map());
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+  const snapshotRef = useRef<CoreSnapshot | null>(snapshot);
+  snapshotRef.current = snapshot;
+  const activePageRef = useRef<NavPage>(activePage);
+  activePageRef.current = activePage;
+  const snapshotReqSeqRef = useRef(0);
+  const logsReqSeqRef = useRef(0);
+  const logsHydratedRef = useRef(false);
+  const lastLogSeqRef = useRef(0);
+  const logFilterOptsRef = useRef<LogQueryOptions>({});
+  const lastInstanceIdRef = useRef<string | null>(null);
+  const terminalJobIdsRef = useRef<Set<string>>(new Set());
+  const updateCheckingRef = useRef(false);
+  const updateInstallingRef = useRef(false);
+  const updateInfoRef = useRef<UpdateCheckResult | null>(null);
+  updateInfoRef.current = updateInfo;
+  const autoInstallUpdatesRef = useRef(autoInstallUpdates);
+  autoInstallUpdatesRef.current = autoInstallUpdates;
+  const notifiedUpdateVerRef = useRef<string | null>(null);
+  const autoInstalledVerRef = useRef<string | null>(null);
+  const startupUpdateScheduledRef = useRef(false);
+
+  const markJobTerminal = useCallback((jobId?: string) => {
+    if (!jobId) return;
+    const set = terminalJobIdsRef.current;
+    if (!set.has(jobId)) {
+      if (set.size >= MAX_TERMINAL_JOB_IDS) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined) set.delete(oldest);
+      }
+      set.add(jobId);
+    }
+  }, []);
+
+  const trackStartedJob = useCallback(
+    (job: JobSnapshot | null | undefined) => {
+      if (!job || !job.jobId) return;
+      if (isTerminalJobStatus(job.status)) {
+        markJobTerminal(job.jobId);
+        return;
+      }
+      if (terminalJobIdsRef.current.has(job.jobId)) {
+        return;
+      }
+      setActiveJob(job);
+    },
+    [markJobTerminal],
+  );
+
+  const clearTrayCertAction = useCallback(() => setTrayCertAction(null), []);
+
+  const resolvedTheme: ResolvedTheme = themePref === "auto" ? systemTheme : themePref;
+
+  const t = useCallback(
+    (key: TranslationKey, vars?: Record<string, string | number>) =>
+      translate(locale, key, vars),
+    [locale],
+  );
+
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback((tone: ToastItem["tone"], message: string) => {
+    const id = toastSeqRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 3600);
+    toastTimersRef.current.set(id, timer);
+  }, []);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
+
+  // Sync HTML lang attribute with active locale
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
+  // Sync OS prefers-color-scheme when theme is Auto
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = (ev: MediaQueryListEvent) => {
+      setSystemTheme(ev.matches ? "dark" : "light");
+    };
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  // Apply theme & accent tokens to root element
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.setAttribute("data-accent", accent);
+    try {
+      localStorage.setItem("nh.theme", themePref);
+      localStorage.setItem("nh.accent", accent);
+    } catch {
+      // ignore
+    }
+  }, [resolvedTheme, themePref, accent]);
+
+  const cycleTheme = useCallback(() => {
+    setThemePref((prev) => {
+      if (prev === "auto") return resolvedTheme === "dark" ? "light" : "dark";
+      return prev === "light" ? "dark" : "light";
+    });
+  }, [resolvedTheme]);
+
+  const refreshBackups = useCallback(async () => {
+    if (!isDesktop) return;
+    try {
+      const list = await desktopClient.hostsBackups();
+      setBackups(Array.isArray(list) ? list : []);
+    } catch {
+      // non-fatal
+    }
+  }, [isDesktop]);
+
+  const refreshLogs = useCallback(
+    async (opts?: LogQueryOptions) => {
+      if (!isDesktop) return;
+      const isIncremental = typeof opts?.sinceSeq === "number" && opts.sinceSeq > 0;
+      if (!isIncremental && opts !== undefined) {
+        const nextFilter: LogQueryOptions = {};
+        if (opts.level) nextFilter.level = opts.level;
+        if (opts.minLevel) nextFilter.minLevel = opts.minLevel;
+        if (opts.component) nextFilter.component = opts.component;
+        if (opts.query) nextFilter.query = opts.query;
+        if (typeof opts.limit === "number") nextFilter.limit = opts.limit;
+        logFilterOptsRef.current = nextFilter;
+      }
+      const effectiveOpts: LogQueryOptions = isIncremental
+        ? { ...logFilterOptsRef.current, limit: 500, ...opts }
+        : { limit: 500, ...logFilterOptsRef.current, ...(opts ?? {}) };
+      const reqSeq = ++logsReqSeqRef.current;
+      try {
+        const list = await desktopClient.logs(effectiveOpts);
+        if (reqSeq < logsReqSeqRef.current || !Array.isArray(list)) return;
+        logsHydratedRef.current = true;
+        if (isIncremental) {
+          setLogs((prev) => {
+            const bySeq = new Map<number, LogEntry>();
+            for (const item of prev) bySeq.set(item.seq, item);
+            for (const item of list) bySeq.set(item.seq, item);
+            const merged = Array.from(bySeq.values())
+              .sort((a, b) => a.seq - b.seq)
+              .slice(-1000);
+            lastLogSeqRef.current =
+              merged.length > 0 ? merged[merged.length - 1].seq : 0;
+            return merged;
+          });
+        } else {
+          // Non-incremental fetch replaces logs cleanly so cleared/prior-instance entries never linger.
+          const next = [...list].sort((a, b) => a.seq - b.seq).slice(-1000);
+          lastLogSeqRef.current = next.length > 0 ? next[next.length - 1].seq : 0;
+          setLogs(next);
+        }
+      } catch {
+        // non-fatal
+      }
+    },
+    [isDesktop],
+  );
+
+  const resetCoreLogFilters = useCallback(async () => {
+    const cur = logFilterOptsRef.current;
+    const hadFilter = Boolean(cur.level || cur.minLevel || cur.component || cur.query);
+    logFilterOptsRef.current = {};
+    if (hadFilter && isDesktop) {
+      await refreshLogs({ limit: 500 });
+    }
+  }, [isDesktop, refreshLogs]);
+
+  const refreshDesktopLogs = useCallback(async () => {
+    if (!isDesktop) {
+      setDesktopLogs(DEMO_DESKTOP_LOGS);
+      return;
+    }
+    try {
+      const snap = await desktopClient.desktopLogs();
+      setDesktopLogs(snap);
+    } catch {
+      // non-fatal
+    }
+  }, [isDesktop]);
+
+  const refreshDoctor = useCallback(async () => {
+    if (!isDesktop) {
+      setDoctor(DEMO_DOCTOR);
+      return;
+    }
+    try {
+      const rep = await desktopClient.doctor();
+      setDoctor(rep);
+    } catch (e) {
+      pushToast(
+        "error",
+        translate(localeRef.current, "toast.actionFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
+    }
+  }, [isDesktop, pushToast]);
+
+  const refreshSnapshot = useCallback(async () => {
+    if (!isDesktop) return true;
+    const reqSeq = ++snapshotReqSeqRef.current;
+    try {
+      const snap = await desktopClient.snapshot();
+      if (reqSeq < snapshotReqSeqRef.current) {
+        return true;
+      }
+      const nextInstanceId = snap.info?.instanceId ?? null;
+      const instanceChanged = Boolean(
+        nextInstanceId &&
+          lastInstanceIdRef.current &&
+          lastInstanceIdRef.current !== nextInstanceId,
+      );
+      if (instanceChanged) {
+        lastInstanceIdRef.current = nextInstanceId;
+        lastLogSeqRef.current = 0;
+        logsHydratedRef.current = false;
+        setLogs([]);
+        void refreshLogs();
+      } else if (nextInstanceId) {
+        lastInstanceIdRef.current = nextInstanceId;
+      }
+      snapshotRef.current = snap;
+      setSnapshot(snap);
+      setConnected(true);
+      setBooting(false);
+      setBootError(null);
+      const nextActive = snap.activeJob ?? null;
+      if (nextActive && (isTerminalJobStatus(nextActive.status) || terminalJobIdsRef.current.has(nextActive.jobId))) {
+        markJobTerminal(nextActive.jobId);
+        setActiveJob(null);
+      } else {
+        setActiveJob(nextActive);
+      }
+      return true;
+    } catch {
+      if (reqSeq < snapshotReqSeqRef.current) {
+        return false;
+      }
+      setConnected(false);
+      return false;
+    }
+  }, [isDesktop, markJobTerminal, refreshLogs]);
+
+  const setAutoCheckUpdates = useCallback((enabled: boolean) => {
+    setAutoCheckUpdatesState(enabled);
+    try {
+      localStorage.setItem("nh.autoCheckUpdates", String(enabled));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setAutoInstallUpdates = useCallback((enabled: boolean) => {
+    setAutoInstallUpdatesState(enabled);
+    try {
+      localStorage.setItem("nh.autoInstallUpdates", String(enabled));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const installUpdate = useCallback(
+    async (expectedVersion?: string) => {
+      if (updateInstallingRef.current) return;
+      const targetVersion = expectedVersion || updateInfoRef.current?.latestVersion;
+      if (!isDesktop) {
+        return;
+      }
+      updateInstallingRef.current = true;
+      setUpdateInstalling(true);
+      setUpdateError(null);
+      setUpdateProgress({ stage: "downloading", downloadedBytes: 0 });
+      try {
+        const res = await desktopClient.downloadAndInstallUpdate(targetVersion, false);
+        pushToast(
+          "success",
+          res.shouldExit
+            ? translate(localeRef.current, "update.installerLaunchedClosing")
+            : translate(localeRef.current, "update.installerReady", { asset: res.assetName }),
+        );
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        setUpdateError(msg);
+        pushToast(
+          "error",
+          translate(localeRef.current, "toast.actionFailed", { error: msg }),
+        );
+      } finally {
+        updateInstallingRef.current = false;
+        setUpdateInstalling(false);
+        setUpdateProgress(null);
+      }
+    },
+    [isDesktop, pushToast],
+  );
+
+  const checkForUpdates = useCallback(
+    async (opts?: { silent?: boolean; currentVersion?: string }) => {
+      if (updateCheckingRef.current || updateInstallingRef.current) return;
+      const silent = Boolean(opts?.silent);
+      updateCheckingRef.current = true;
+      setUpdateChecking(true);
+      if (!silent) {
+        setUpdateError(null);
+      }
+      try {
+        if (!isDesktop) {
+          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.7");
+          setUpdateInfo({
+            currentVersion: cur,
+            latestVersion: cur,
+            updateAvailable: false,
+            canAutoInstall: false,
+            checkedAt: new Date().toISOString(),
+            noReleaseYet: false,
+          });
+          return;
+        }
+        const res = await desktopClient.checkDesktopUpdate();
+        setUpdateInfo(res);
+        setUpdateError(null);
+
+        if (silent && res.updateAvailable) {
+          let alreadyAutoAttempted = autoInstalledVerRef.current === res.latestVersion;
+          try {
+            if (sessionStorage.getItem("nh.autoInstallAttemptedVersion") === res.latestVersion) {
+              alreadyAutoAttempted = true;
+            }
+          } catch {
+            // ignore
+          }
+          if (autoInstallUpdatesRef.current && res.canAutoInstall && !alreadyAutoAttempted) {
+            autoInstalledVerRef.current = res.latestVersion;
+            try {
+              sessionStorage.setItem("nh.autoInstallAttemptedVersion", res.latestVersion);
+            } catch {
+              // ignore
+            }
+            pushToast(
+              "info",
+              translate(localeRef.current, "update.autoInstallingToast", {
+                version: res.latestVersion,
+              }),
+            );
+            // Release checking lock before kicking off installation.
+            updateCheckingRef.current = false;
+            setUpdateChecking(false);
+            await installUpdate(res.latestVersion);
+            return;
+          }
+          if (notifiedUpdateVerRef.current !== res.latestVersion) {
+            notifiedUpdateVerRef.current = res.latestVersion;
+            pushToast(
+              "info",
+              translate(localeRef.current, "update.availableToast", {
+                version: res.latestVersion,
+              }),
+            );
+          }
+        }
+      } catch (e) {
+        if (!silent) {
+          setUpdateError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        updateCheckingRef.current = false;
+        setUpdateChecking(false);
+      }
+    },
+    [installUpdate, isDesktop, pushToast],
+  );
+
+  const openUpdateModal = useCallback(() => {
+    setUpdateModalOpen(true);
+    if (!updateCheckingRef.current && !updateInstallingRef.current) {
+      void checkForUpdates({ silent: false });
+    }
+  }, [checkForUpdates]);
+
+  const reconnect = useCallback(async () => {
+    if (!isDesktop) return;
+    setBootError(null);
+    const res = await desktopClient.ensureReady();
+    if (!res.ready) {
+      if (res.actionTaken === "service_access_denied") {
+        setBootError(translate(localeRef.current, "common.serviceAccessDenied"));
+        setConnected(false);
+        return;
+      }
+      if (res.detail) {
+        setBootError(res.detail);
+      }
+    }
+    const ok = await refreshSnapshot();
+    if (ok) {
+      void refreshBackups();
+      if (activePage === "activity") {
+        void refreshLogs();
+      }
+    }
+  }, [activePage, isDesktop, refreshBackups, refreshLogs, refreshSnapshot]);
+
+  // Initial automatic boot & event subscription
+  useEffect(() => {
+    if (!isDesktop) return;
+    let disposed = false;
+
+    const boot = async () => {
+      await desktopClient.setUiLocale(localeRef.current).catch(() => {});
+      const readyRes = await desktopClient.ensureReady();
+      if (!disposed && !readyRes.ready) {
+        if (readyRes.actionTaken === "service_access_denied") {
+          setBootError(translate(localeRef.current, "common.serviceAccessDenied"));
+          setBooting(false);
+          return;
+        }
+        if (readyRes.detail) {
+          setBootError(readyRes.detail);
+        }
+      }
+      for (let attempt = 0; attempt < 8 && !disposed; attempt++) {
+        const ok = await refreshSnapshot();
+        if (ok) {
+          void refreshBackups();
+          void refreshLogs({ limit: 500 });
+          return;
+        }
+        await new Promise((r) => window.setTimeout(r, 450));
+      }
+      if (!disposed) setBooting(false);
+    };
+
+    void boot();
+
+    let unlistenEvent: (() => void) | null = null;
+    let unlistenConn: (() => void) | null = null;
+    let unlistenTray: (() => void) | null = null;
+    let unlistenTrayCert: (() => void) | null = null;
+    let unlistenUpdateProgress: (() => void) | null = null;
+
+    void desktopClient
+      .onCoreEvent((ev) => {
+        if (disposed) return;
+        const type = String(ev.type || "");
+        const payload = ev.payload as Record<string, unknown> | undefined;
+        const evInstanceId =
+          typeof ev.instanceId === "string" && ev.instanceId ? ev.instanceId : null;
+        let instanceRestarted = false;
+        if (evInstanceId) {
+          if (lastInstanceIdRef.current && lastInstanceIdRef.current !== evInstanceId) {
+            instanceRestarted = true;
+            lastInstanceIdRef.current = evInstanceId;
+            lastLogSeqRef.current = 0;
+            logsHydratedRef.current = false;
+            setLogs([]);
+            void refreshLogs();
+          } else if (!lastInstanceIdRef.current) {
+            lastInstanceIdRef.current = evInstanceId;
+          }
+        }
+
+        if (type === "logs.cleared") {
+          lastLogSeqRef.current = 0;
+          setLogs([]);
+          void refreshSnapshot();
+          return;
+        }
+
+        if (type === "log.entry" && payload) {
+          const entry = payload as unknown as LogEntry;
+          setLogs((prev) => {
+            const base = instanceRestarted ? [] : prev;
+            if (typeof entry.seq === "number" && base.some((item) => item.seq === entry.seq)) {
+              return base;
+            }
+            const next = [...base.slice(-999), entry];
+            if (typeof entry.seq === "number" && entry.seq > lastLogSeqRef.current) {
+              lastLogSeqRef.current = entry.seq;
+            }
+            return next;
+          });
+          return;
+        }
+
+        if (
+          (type === "job.started" || type === "job.progress" || type === "job.canceling") &&
+          payload
+        ) {
+          const job = payload as unknown as JobSnapshot;
+          if (!terminalJobIdsRef.current.has(job.jobId)) {
+            setActiveJob(job);
+          }
+          return;
+        }
+
+        if (type === "job.completed" && payload) {
+          const job = payload as unknown as JobSnapshot;
+          const isDesktopSource = !job.source || job.source === "desktop";
+          markJobTerminal(job.jobId);
+          setActiveJob((cur) => (!cur || cur.jobId === job.jobId ? null : cur));
+          if (job.kind === "preview") {
+            if (isDesktopSource) {
+              const plan = extractApplyPlan(job.report);
+              if (plan) setPreviewPlan(plan);
+            }
+          } else if (job.kind === "apply") {
+            const outcome = extractApplyOutcome(job.report);
+            const isInteractiveSource =
+              !job.source || job.source === "desktop" || job.source === "desktop-tray";
+            if (outcome && outcome.success === false) {
+              const detail = extractApplyOutcomeDetail(outcome);
+              pushToast(
+                "error",
+                translate(localeRef.current, "toast.actionFailed", {
+                  error: detail || "Apply failed",
+                }),
+              );
+            } else if (isInteractiveSource) {
+              if (
+                outcome?.partialSuccess ||
+                (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
+              ) {
+                const detail = extractApplyOutcomeDetail(outcome);
+                pushToast(
+                  "info",
+                  translate(localeRef.current, "toast.appliedPartial", {
+                    detail: detail || "partial",
+                  }),
+                );
+              } else if (outcome && outcome.entryCount === 0) {
+                pushToast("info", translate(localeRef.current, "preview.noCandidates"));
+              } else {
+                pushToast("success", translate(localeRef.current, "toast.appliedSuccess"));
+              }
+            }
+          } else if (job.kind === "health" && job.report) {
+            if (isDesktopSource) {
+              const rep = normalizeHealthReport(job.report);
+              if (rep) setHealth(rep);
+            }
+          } else if (job.kind === "resolvers") {
+            const nodes = extractResolverNodes(job.report);
+            if (nodes) setResolvers(nodes);
+          }
+          void refreshSnapshot();
+          void refreshBackups();
+          return;
+        }
+
+        if (type === "job.failed" || type === "job.canceled") {
+          const failedJob = payload as unknown as JobSnapshot | undefined;
+          markJobTerminal(failedJob?.jobId);
+          setActiveJob((cur) =>
+            !cur || !failedJob?.jobId || cur.jobId === failedJob.jobId ? null : cur,
+          );
+          if (type === "job.failed" && failedJob?.error?.message) {
+            pushToast(
+              "error",
+              translate(localeRef.current, "toast.actionFailed", {
+                error: failedJob.error.message,
+              }),
+            );
+          }
+          void refreshSnapshot();
+          return;
+        }
+
+        if (REFRESH_EVENT_TYPES.has(type)) {
+          void refreshSnapshot();
+          if (
+            type === "hosts.applied" ||
+            type === "hosts.restored" ||
+            type === "resync_required"
+          ) {
+            void refreshBackups();
+          }
+          if (type === "resync_required") {
+            void refreshLogs();
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenEvent = fn;
+      });
+
+    void desktopClient
+      .onCoreConnection((isOnline) => {
+        if (disposed) return;
+        setConnected(isOnline);
+        if (isOnline) {
+          setBooting(false);
+          setBootError(null);
+          void refreshSnapshot();
+          void refreshBackups();
+          if (activePageRef.current === "activity") {
+            void refreshLogs();
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenConn = fn;
+      });
+
+    void desktopClient
+      .onTrayError((message) => {
+        if (disposed) return;
+        pushToast(
+          "error",
+          translate(localeRef.current, "toast.actionFailed", { error: message }),
+        );
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenTray = fn;
+      });
+
+    void desktopClient
+      .onTrayCertRequired((action) => {
+        if (disposed) return;
+        setTrayCertAction(action || "optimize");
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenTrayCert = fn;
+      });
+
+    void desktopClient
+      .onUpdateProgress((progress) => {
+        if (disposed) return;
+        setUpdateProgress(progress);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenUpdateProgress = fn;
+      });
+
+    return () => {
+      disposed = true;
+      unlistenEvent?.();
+      unlistenConn?.();
+      unlistenTray?.();
+      unlistenTrayCert?.();
+      unlistenUpdateProgress?.();
+    };
+  }, [isDesktop, markJobTerminal, pushToast, refreshBackups, refreshLogs, refreshSnapshot]);
+
+  // Single silent background update check ~5s after Desktop startup when autoCheckUpdates is enabled.
+  useEffect(() => {
+    if (!isDesktop || !autoCheckUpdates || startupUpdateScheduledRef.current) return;
+    startupUpdateScheduledRef.current = true;
+    const timer = window.setTimeout(() => {
+      void checkForUpdates({ silent: true });
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [autoCheckUpdates, checkForUpdates, isDesktop]);
+
+  // Refresh contextual data on page transitions
+  useEffect(() => {
+    if (!isDesktop || !connected) return;
+    if (activePage === "home") {
+      void refreshBackups();
+    } else if (activePage === "activity") {
+      if (logsHydratedRef.current && lastLogSeqRef.current > 0) {
+        void refreshLogs({ sinceSeq: lastLogSeqRef.current });
+      } else {
+        void refreshLogs();
+      }
+    }
+  }, [activePage, connected, isDesktop, refreshBackups, refreshLogs]);
+
+  // Executes an action, shows success/error toast, and rethrows errors so modals/forms preserve state on failure.
+  const runAction = useCallback(
+    async <T,>(
+      fn: () => Promise<T>,
+      successKey?: TranslationKey,
+      afterRefresh = true,
+    ): Promise<T> => {
+      try {
+        const res = await fn();
+        if (afterRefresh && isDesktop) {
+          await refreshSnapshot();
+        }
+        if (successKey) {
+          pushToast("success", translate(localeRef.current, successKey));
+        }
+        return res;
+      } catch (e) {
+        pushToast(
+          "error",
+          translate(localeRef.current, "toast.actionFailed", {
+            error: e instanceof Error ? e.message : String(e),
+          }),
+        );
+        throw e;
+      }
+    },
+    [isDesktop, pushToast, refreshSnapshot],
+  );
+
+  const setLocale = useCallback(
+    async (next: LocaleCode) => {
+      const normalized = normalizeLocale(next);
+      setLocaleState(normalized);
+      try {
+        localStorage.setItem("nh.locale", normalized);
+      } catch {
+        // ignore
+      }
+      if (!isDesktop) {
+        pushToast("success", translate(normalized, "toast.langUpdated"));
+        return;
+      }
+      try {
+        await desktopClient.setUiLocale(normalized);
+        if (connected) {
+          const ver = snapshotRef.current?.configVersion;
+          const patch: Record<string, unknown> = { language: normalized };
+          if (typeof ver === "number") patch.expectedVersion = ver;
+          await desktopClient.patchConfig(patch);
+          await refreshSnapshot();
+        }
+        pushToast("success", translate(normalized, "toast.langUpdated"));
+      } catch (e) {
+        pushToast(
+          "error",
+          translate(normalized, "toast.actionFailed", {
+            error: e instanceof Error ? e.message : String(e),
+          }),
+        );
+      }
+    },
+    [connected, isDesktop, pushToast, refreshSnapshot],
+  );
+
+  const clearLogs = useCallback(async (): Promise<boolean> => {
+    if (!isDesktop) {
+      setLogs([]);
+      setSnapshot((prev) =>
+        prev?.logging ? { ...prev, logging: { ...prev.logging, ringCount: 0 } } : prev,
+      );
+      return true;
+    }
+    try {
+      await desktopClient.clearLogs();
+      lastLogSeqRef.current = 0;
+      setLogs([]);
+      void refreshSnapshot();
+      return true;
+    } catch (e) {
+      pushToast(
+        "error",
+        translate(localeRef.current, "toast.actionFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
+      return false;
+    }
+  }, [isDesktop, pushToast, refreshSnapshot]);
+
+  const updateDemoSnapshot = useCallback(
+    (updater: (prev: CoreSnapshot) => CoreSnapshot) => {
+      if (!isDesktop) {
+        setSnapshot((prev) => (prev ? updater(prev) : prev));
+      }
+    },
+    [isDesktop],
+  );
+
+  return {
+    isDesktop,
+    activePage,
+    setActivePage,
+    locale,
+    setLocale,
+    t,
+    themePref,
+    setThemePref,
+    resolvedTheme,
+    cycleTheme,
+    accent,
+    setAccent,
+    snapshot,
+    snapshotRef,
+    updateDemoSnapshot,
+    connected,
+    booting,
+    bootError,
+    reconnect,
+    activeJob,
+    setActiveJob,
+    trackStartedJob,
+    trayCertAction,
+    clearTrayCertAction,
+    previewPlan,
+    setPreviewPlan,
+    backups,
+    refreshBackups,
+    doctor,
+    refreshDoctor,
+    health,
+    setHealth,
+    resolvers,
+    logs,
+    setLogs,
+    refreshLogs,
+    resetCoreLogFilters,
+    clearLogs,
+    desktopLogs,
+    refreshDesktopLogs,
+    updateModalOpen,
+    setUpdateModalOpen,
+    openUpdateModal,
+    updateChecking,
+    updateInstalling,
+    updateInfo,
+    updateError,
+    updateProgress,
+    autoCheckUpdates,
+    setAutoCheckUpdates,
+    autoInstallUpdates,
+    setAutoInstallUpdates,
+    checkForUpdates,
+    installUpdate,
+    toasts,
+    pushToast,
+    dismissToast,
+    runAction,
+    refreshSnapshot,
+  };
+}

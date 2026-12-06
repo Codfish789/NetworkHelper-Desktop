@@ -1,0 +1,95 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatShortTime,
+  formatThroughput,
+  isRoutablePublicIP,
+  isValidHostsDomain,
+  isValidHostsIP,
+  parseClampedInt,
+} from "./validation";
+
+describe("validation helpers", () => {
+  it("accepts valid public IPv4 and IPv6 addresses and rejects private/loopback/CIDR/malformed inputs", () => {
+    // Valid globally routable IPv4 & IPv6
+    expect(isRoutablePublicIP("1.1.1.1")).toBe(true);
+    expect(isRoutablePublicIP("104.16.132.229")).toBe(true);
+    expect(isRoutablePublicIP("151.101.1.69")).toBe(true);
+    expect(isRoutablePublicIP("2606:4700:4700::1111")).toBe(true);
+    expect(isRoutablePublicIP("2001:4860:4860::8888")).toBe(true);
+
+    // Invalid syntax, CIDR, ports, hostnames
+    expect(isRoutablePublicIP("")).toBe(false);
+    expect(isRoutablePublicIP("not-an-ip")).toBe(false);
+    expect(isRoutablePublicIP("example.com")).toBe(false);
+    expect(isRoutablePublicIP("104.16.132.0/24")).toBe(false);
+    expect(isRoutablePublicIP("1.1.1.1:443")).toBe(false);
+    expect(isRoutablePublicIP("999.1.1.1")).toBe(false);
+    expect(isRoutablePublicIP("01.2.3.4")).toBe(false);
+    expect(isRoutablePublicIP("2606:4700::/32")).toBe(false);
+    expect(isRoutablePublicIP("fe80::1%eth0")).toBe(false);
+
+    // Non-routable / special-purpose IPv4
+    expect(isRoutablePublicIP("0.0.0.0")).toBe(false);
+    expect(isRoutablePublicIP("10.0.0.1")).toBe(false);
+    expect(isRoutablePublicIP("100.64.0.1")).toBe(false);
+    expect(isRoutablePublicIP("127.0.0.1")).toBe(false);
+    expect(isRoutablePublicIP("169.254.169.254")).toBe(false);
+    expect(isRoutablePublicIP("172.16.0.1")).toBe(false);
+    expect(isRoutablePublicIP("192.168.1.1")).toBe(false);
+    expect(isRoutablePublicIP("192.0.2.1")).toBe(false);
+    expect(isRoutablePublicIP("224.0.0.1")).toBe(false);
+    expect(isRoutablePublicIP("255.255.255.255")).toBe(false);
+
+    // Non-routable / special-purpose IPv6
+    expect(isRoutablePublicIP("::")).toBe(false);
+    expect(isRoutablePublicIP("::1")).toBe(false);
+    expect(isRoutablePublicIP("fc00::1")).toBe(false);
+    expect(isRoutablePublicIP("fd12:3456:789a::1")).toBe(false);
+    expect(isRoutablePublicIP("fe80::1")).toBe(false);
+    expect(isRoutablePublicIP("ff02::1")).toBe(false);
+    expect(isRoutablePublicIP("2001:db8::1")).toBe(false);
+    expect(isRoutablePublicIP("::ffff:127.0.0.1")).toBe(false);
+  });
+
+  it("guards Go zero timestamps and invalid dates in formatShortTime", () => {
+    expect(formatShortTime(undefined)).toBe("—");
+    expect(formatShortTime("")).toBe("—");
+    expect(formatShortTime("0001-01-01T00:00:00Z")).toBe("—");
+    expect(formatShortTime("not-a-date")).toBe("—");
+    expect(formatShortTime("2026-11-27T08:30:00Z")).not.toBe("—");
+  });
+
+  it("clamps numeric string drafts cleanly on save", () => {
+    expect(parseClampedInt("1200", 60, 86400, 1800)).toBe(1200);
+    expect(parseClampedInt("10", 60, 86400, 1800)).toBe(60);
+    expect(parseClampedInt("999999", 60, 86400, 1800)).toBe(86400);
+    expect(parseClampedInt("", 60, 86400, 1800)).toBe(1800);
+  });
+
+  it("validates hosts file IPs (including loopback/LAN) and hostnames aligned with Core", () => {
+    expect(isValidHostsIP("127.0.0.1")).toBe(true);
+    expect(isValidHostsIP("192.168.1.50")).toBe(true);
+    expect(isValidHostsIP("140.82.121.4")).toBe(true);
+    expect(isValidHostsIP("::1")).toBe(true);
+    expect(isValidHostsIP("fe80::1%lo0")).toBe(true);
+    expect(isValidHostsIP("not-an-ip")).toBe(false);
+    expect(isValidHostsIP("10.0.0.0/24")).toBe(false);
+
+    expect(isValidHostsDomain("localhost")).toBe(true);
+    expect(isValidHostsDomain("github.com")).toBe(true);
+    expect(isValidHostsDomain("cdn_1.example.com.")).toBe(true);
+    expect(isValidHostsDomain("")).toBe(false);
+    expect(isValidHostsDomain("https://example.com")).toBe(false);
+    expect(isValidHostsDomain("example..com")).toBe(false);
+    expect(isValidHostsDomain("bad host")).toBe(false);
+  });
+
+  it("formats download throughput in KB/s and MB/s cleanly", () => {
+    expect(formatThroughput(undefined)).toBe("—");
+    expect(formatThroughput(0)).toBe("—");
+    expect(formatThroughput(-10)).toBe("—");
+    expect(formatThroughput(742.5)).toBe("743 KB/s");
+    expect(formatThroughput(1024)).toBe("1.00 MB/s");
+    expect(formatThroughput(12450)).toBe("12.16 MB/s");
+  });
+});

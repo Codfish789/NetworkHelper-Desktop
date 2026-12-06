@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+# Debian invokes prerm with "remove" or "deconfigure" on package removal (skip on "upgrade").
+# RPM invokes %preun with "0" on final removal (skip on "1" which indicates an upgrade).
+case "${1:-remove}" in
+  remove|deconfigure|0)
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+
+PINNED_SVC="/usr/libexec/networkhelper/networkhelper-service"
+FALLBACK_SVC="/usr/bin/networkhelper-service"
+
+if [ -f "$PINNED_SVC" ] && [ ! -L "$PINNED_SVC" ]; then
+  "$PINNED_SVC" uninstall || true
+elif [ -f "$FALLBACK_SVC" ] && [ ! -L "$FALLBACK_SVC" ]; then
+  "$FALLBACK_SVC" uninstall || true
+fi
+
+exit 0

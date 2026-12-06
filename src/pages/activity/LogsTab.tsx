@@ -1,0 +1,570 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Download, FolderOpen, RefreshCw, Search, Trash2 } from "lucide-react";
+import type {
+  DesktopLogsSnapshot,
+  LogEntry,
+  LoggingStatus,
+  LogQueryOptions,
+} from "../../types/api";
+import { useI18n } from "../../i18n";
+import {
+  Badge,
+  Button,
+  Card,
+  CopyButton,
+  EmptyState,
+  SegmentedControl,
+  Switch,
+} from "../../components/ui";
+
+export type LogSource = "core" | "desktop";
+export type LogLevelSetting = "debug" | "info" | "warn" | "error";
+type LevelFilter = "all" | LogLevelSetting;
+
+interface LogsTabProps {
+  isDesktop: boolean;
+  logs: LogEntry[];
+  logging?: LoggingStatus;
+  desktopLogs: DesktopLogsSnapshot | null;
+  onRefreshCore: (opts?: LogQueryOptions) => Promise<void>;
+  onResetCoreFilters?: () => Promise<void>;
+  onRefreshDesktop: () => Promise<void>;
+  onClearCore: () => Promise<void>;
+  onUpdateLogging: (patch: {
+    logLevel?: LogLevelSetting;
+    logFileEnabled?: boolean;
+  }) => Promise<void>;
+  onOpenLogsFolder: (scope: LogSource) => Promise<void>;
+  onExportReport: () => Promise<void>;
+}
+
+function normalizeLevel(raw?: string): LogLevelSetting {
+  const lv = String(raw ?? "info").toLowerCase();
+  if (lv === "debug" || lv === "trace") return "debug";
+  if (lv === "warn" || lv === "warning") return "warn";
+  if (lv === "error") return "error";
+  return "info";
+}
+
+function formatBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe < 1024) return `${safe} B`;
+  if (safe < 1024 * 1024) return `${(safe / 1024).toFixed(1)} KB`;
+  return `${(safe / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatFieldValue(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function extractFieldEntries(fields: unknown): [string, string][] {
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return [];
+  const out: [string, string][] = [];
+  for (const [key, val] of Object.entries(fields as Record<string, unknown>)) {
+    const formatted = formatFieldValue(val);
+    if (formatted !== "") out.push([key, formatted]);
+  }
+  return out;
+}
+
+function formatTimestampShort(ts: string): string {
+  const tIdx = ts.indexOf("T");
+  if (tIdx > 0 && ts.length > tIdx + 8) {
+    const timePart = ts.slice(tIdx + 1).replace(/Z$/, "");
+    return timePart.slice(0, 12);
+  }
+  return ts;
+}
+
+export function LogsTab({
+  isDesktop,
+  logs,
+  logging,
+  desktopLogs,
+  onRefreshCore,
+  onResetCoreFilters,
+  onRefreshDesktop,
+  onClearCore,
+  onUpdateLogging,
+  onOpenLogsFolder,
+  onExportReport,
+}: LogsTabProps) {
+  const { t } = useI18n();
+  const [source, setSource] = useState<LogSource>("core");
+  const [level, setLevel] = useState<LevelFilter>("all");
+  const [component, setComponent] = useState("");
+  const [query, setQuery] = useState("");
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [updatingConfig, setUpdatingConfig] = useState(false);
+  const endRef = useRef<HTMLDivElement>(null);
+  const filterChangedRef = useRef(false);
+  const onRefreshCoreRef = useRef(onRefreshCore);
+  onRefreshCoreRef.current = onRefreshCore;
+  const onResetCoreFiltersRef = useRef(onResetCoreFilters);
+  onResetCoreFiltersRef.current = onResetCoreFilters;
+
+  // When LogsTab mounts (e.g. returning from Diagnostics), ensure any prior server-side
+  // filter state in the controller is reset back to match the freshly mounted "All" controls.
+  useEffect(() => {
+    if (!isDesktop) return;
+    void onResetCoreFiltersRef.current?.();
+  }, [isDesktop]);
+
+  const activeLogs = useMemo(
+    () => (source === "core" ? logs : (desktopLogs?.entries ?? [])),
+    [desktopLogs, logs, source],
+  );
+
+  const availableComponents = useMemo(() => {
+    const set = new Set<string>();
+    if (source === "core") {
+      for (const comp of logging?.components ?? []) {
+        const clean = String(comp ?? "").trim();
+        if (clean) set.add(clean);
+      }
+    }
+    for (const entry of activeLogs) {
+      const comp = String(entry?.component ?? "").trim();
+      if (comp) set.add(comp);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [activeLogs, logging?.components, source]);
+
+  const activeComponent = availableComponents.includes(component) ? component : "";
+
+  const buildCoreQueryOpts = (
+    lv: LevelFilter,
+    comp: string,
+    q: string,
+  ): LogQueryOptions => {
+    const opts: LogQueryOptions = { limit: 500 };
+    if (lv !== "all") opts.level = lv;
+    if (comp.trim()) opts.component = comp.trim();
+    if (q.trim()) opts.query = q.trim();
+    return opts;
+  };
+
+  useEffect(() => {
+    if (!isDesktop || source !== "core" || !filterChangedRef.current) return;
+    const opts = buildCoreQueryOpts(level, activeComponent, query);
+    const delay = query.trim() ? 220 : 0;
+    const timer = window.setTimeout(() => {
+      void onRefreshCoreRef.current(opts);
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [activeComponent, isDesktop, level, query, source]);
+
+  const levelCounts = useMemo(() => {
+    const counts: Record<LevelFilter, number> = {
+      all: 0,
+      debug: 0,
+      info: 0,
+      warn: 0,
+      error: 0,
+    };
+    for (const entry of activeLogs) {
+      if (activeComponent && String(entry?.component ?? "").trim() !== activeComponent) {
+        continue;
+      }
+      const lv = normalizeLevel(entry?.level);
+      counts.all += 1;
+      counts[lv] += 1;
+    }
+    return counts;
+  }, [activeComponent, activeLogs]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return activeLogs.filter((entry) => {
+      const lv = normalizeLevel(entry?.level);
+      if (level !== "all" && lv !== level) return false;
+      const comp = String(entry?.component ?? "").trim();
+      if (activeComponent && comp !== activeComponent) return false;
+      if (!q) return true;
+      if (
+        String(entry?.message ?? "").toLowerCase().includes(q) ||
+        comp.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      const fieldEntries = extractFieldEntries(entry?.fields);
+      return fieldEntries.some(
+        ([k, v]) =>
+          k.toLowerCase().includes(q) ||
+          v.toLowerCase().includes(q) ||
+          `${k}=${v}`.toLowerCase().includes(q),
+      );
+    });
+  }, [activeComponent, activeLogs, level, query]);
+
+  const lastFilteredSeq =
+    filtered.length > 0 ? (filtered[filtered.length - 1]?.seq ?? 0) : 0;
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    const reduceMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    endRef.current?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+  }, [autoScroll, filtered.length, lastFilteredSeq]);
+
+  const plainText = useMemo(
+    () =>
+      filtered
+        .map((e) => {
+          const base = `${String(e?.timestamp ?? "")} [${normalizeLevel(e?.level).toUpperCase()}] ${String(e?.component ?? "")}: ${String(e?.message ?? "")}`;
+          const fieldEntries = extractFieldEntries(e?.fields);
+          if (fieldEntries.length === 0) return base;
+          const suffix = fieldEntries.map(([k, v]) => `${k}=${v}`).join(" ");
+          return `${base} ${suffix}`;
+        })
+        .join("\n"),
+    [filtered],
+  );
+
+  const handleSourceChange = (next: LogSource) => {
+    setSource(next);
+    setComponent("");
+    if (next === "desktop") {
+      void onRefreshDesktop();
+    }
+  };
+
+  const handleUpdateLogging = async (patch: {
+    logLevel?: LogLevelSetting;
+    logFileEnabled?: boolean;
+  }) => {
+    setUpdatingConfig(true);
+    try {
+      await onUpdateLogging(patch);
+    } catch {
+      // toast already handled by parent
+    } finally {
+      setUpdatingConfig(false);
+    }
+  };
+
+  const levelOptions: { id: LevelFilter; label: string }[] = [
+    { id: "all", label: t("activity.levelAll") },
+    { id: "debug", label: t("activity.levelDebug") },
+    { id: "info", label: t("activity.levelInfo") },
+    { id: "warn", label: t("activity.levelWarn") },
+    { id: "error", label: t("activity.levelError") },
+  ];
+
+  const verbosityOptions: { value: LogLevelSetting; label: string }[] = [
+    { value: "debug", label: t("activity.levelDebug") },
+    { value: "info", label: t("activity.levelInfo") },
+    { value: "warn", label: t("activity.levelWarn") },
+    { value: "error", label: t("activity.levelError") },
+  ];
+
+  const currentCoreLevel = normalizeLevel(logging?.level);
+  const metaFilePath = source === "core" ? logging?.filePath : desktopLogs?.filePath;
+  const metaFileSize = source === "core" ? (logging?.fileSize ?? 0) : (desktopLogs?.fileSize ?? 0);
+  const metaRingCount =
+    source === "core" ? (logging?.ringCount ?? logs.length) : (desktopLogs?.ringCount ?? 0);
+  const metaRingCap = source === "core" ? (logging?.ringCap ?? 0) : (desktopLogs?.ringCap ?? 0);
+  const metaLastError = source === "core" ? logging?.lastError : desktopLogs?.lastError;
+
+  return (
+    <div className="space-y-3.5">
+      {/* Compact Logging Controls & File Metadata Card */}
+      <Card className="p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3.5">
+            <SegmentedControl<LogSource>
+              ariaLabel={t("activity.logsSource")}
+              value={source}
+              onChange={handleSourceChange}
+              options={[
+                { value: "core", label: t("activity.logsSourceCore") },
+                { value: "desktop", label: t("activity.logsSourceDesktop") },
+              ]}
+            />
+
+            {source === "core" && (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                    {t("activity.logsVerbosity")}
+                  </span>
+                  <SegmentedControl<LogLevelSetting>
+                    ariaLabel={t("activity.logsVerbosity")}
+                    value={currentCoreLevel}
+                    disabled={updatingConfig}
+                    onChange={(nextLevel) => void handleUpdateLogging({ logLevel: nextLevel })}
+                    options={verbosityOptions}
+                  />
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                    {t("activity.logsPersist")}
+                  </span>
+                  <Switch
+                    checked={Boolean(logging?.fileEnabled)}
+                    disabled={updatingConfig}
+                    label={t("activity.logsPersist")}
+                    onChange={(checked) =>
+                      void handleUpdateLogging({ logFileEnabled: checked })
+                    }
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          {isDesktop && (
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<FolderOpen className="w-3.5 h-3.5" />}
+              onClick={() => void onOpenLogsFolder(source)}
+            >
+              {t("activity.logsOpenFolder")}
+            </Button>
+          )}
+        </div>
+
+        {/* Live File & Buffer Status Strip */}
+        {(metaFilePath || metaRingCap > 0 || metaLastError || (source === "core" && logging)) && (
+          <div className="pt-2.5 border-t border-[var(--divider)] flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
+            {source === "core" && logging && !logging.fileEnabled ? (
+              <Badge tone="neutral">{t("activity.logsFileOff")}</Badge>
+            ) : metaFilePath ? (
+              <>
+                <span
+                  title={metaFilePath}
+                  className="font-mono text-[11px] text-[var(--text-secondary)] bg-[var(--bg)] px-2 py-0.5 rounded border border-[var(--divider)] truncate max-w-[380px]"
+                >
+                  {metaFilePath}
+                </span>
+                <Badge tone="neutral" className="tabular-nums">
+                  {formatBytes(metaFileSize)}
+                </Badge>
+              </>
+            ) : null}
+
+            {metaRingCap > 0 && (
+              <Badge tone="neutral" className="tabular-nums">
+                {t("activity.logsBufferStats", { count: metaRingCount, cap: metaRingCap })}
+              </Badge>
+            )}
+
+            {source === "core" && typeof logging?.totalLogged === "number" && (
+              <Badge tone="neutral" className="tabular-nums">
+                {t("activity.logsTotalLogged", { total: logging.totalLogged })}
+              </Badge>
+            )}
+
+            {metaLastError && (
+              <Badge tone="warn" className="max-w-full">
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                <span role="alert" className="truncate">
+                  {metaLastError}
+                </span>
+              </Badge>
+            )}
+          </div>
+        )}
+      </Card>
+
+      {/* Filter & Action Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            {levelOptions.map((opt) => {
+              const active = level === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    filterChangedRef.current = true;
+                    setLevel(opt.id);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-[var(--primary-soft)] text-[var(--primary-text)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)]"
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10.5px] tabular-nums ${
+                      active
+                        ? "bg-[var(--primary)]/15 text-[var(--primary-text)]"
+                        : "bg-[var(--surface-hover)] text-[var(--muted)]"
+                    }`}
+                  >
+                    {levelCounts[opt.id]}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <select
+            aria-label={t("activity.logsComponentFilter")}
+            value={activeComponent}
+            onChange={(e) => {
+              filterChangedRef.current = true;
+              setComponent(e.target.value);
+            }}
+            className="h-7 px-2.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[12px] text-[var(--text)] cursor-pointer"
+          >
+            <option value="">{t("activity.logsAllComponents")}</option>
+            {availableComponents.map((comp) => (
+              <option key={comp} value={comp}>
+                {comp}
+              </option>
+            ))}
+          </select>
+
+          <div className="relative w-52">
+            <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              aria-label={t("common.search")}
+              value={query}
+              onChange={(e) => {
+                filterChangedRef.current = true;
+                setQuery(e.target.value);
+              }}
+              placeholder={t("common.search")}
+              className="w-full pl-8 pr-2.5 py-1 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[12.5px] text-[var(--text)] placeholder:text-[var(--muted)]"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] mr-1">
+            <span>{t("activity.logsAutoScroll")}</span>
+            <Switch
+              checked={autoScroll}
+              onChange={setAutoScroll}
+              label={t("activity.logsAutoScroll")}
+            />
+          </div>
+          <CopyButton
+            text={plainText}
+            label={t("common.copy")}
+            copiedLabel={t("common.copied")}
+          />
+          <Button
+            variant="ghost"
+            size="sm"
+            icon={<RefreshCw className="w-3.5 h-3.5" />}
+            loading={refreshing}
+            onClick={async () => {
+              setRefreshing(true);
+              try {
+                if (source === "core") {
+                  await onRefreshCore(buildCoreQueryOpts(level, activeComponent, query));
+                } else {
+                  await onRefreshDesktop();
+                }
+              } finally {
+                setRefreshing(false);
+              }
+            }}
+          >
+            {t("common.refresh")}
+          </Button>
+          {source === "core" && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<Trash2 className="w-3.5 h-3.5" />}
+              loading={clearing}
+              onClick={async () => {
+                setClearing(true);
+                try {
+                  await onClearCore();
+                } finally {
+                  setClearing(false);
+                }
+              }}
+            >
+              {t("activity.logsClear")}
+            </Button>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            icon={<Download className="w-3.5 h-3.5" />}
+            onClick={() => void onExportReport()}
+          >
+            {t("activity.exportReport")}
+          </Button>
+        </div>
+      </div>
+
+      {/* Console */}
+      <Card className="overflow-hidden">
+        {filtered.length === 0 ? (
+          <EmptyState message={t("activity.logsEmpty")} />
+        ) : (
+          <div className="bg-[var(--console-bg)] text-slate-200 font-mono text-[12px] leading-relaxed p-4 max-h-[460px] overflow-y-auto space-y-1.5">
+            {filtered.map((entry, idx) => {
+              const lv = normalizeLevel(entry?.level);
+              const ts = String(entry?.timestamp ?? "");
+              const comp = String(entry?.component ?? "");
+              const msg = String(entry?.message ?? "");
+              const fieldEntries = extractFieldEntries(entry?.fields);
+              const color =
+                lv === "error"
+                  ? "text-red-400"
+                  : lv === "warn"
+                    ? "text-amber-400"
+                    : lv === "debug"
+                      ? "text-purple-400"
+                      : "text-sky-400";
+              return (
+                <div
+                  key={`${source}-${entry?.seq ?? idx}-${ts}`}
+                  className="flex items-start gap-2.5"
+                >
+                  <span className="text-slate-500 shrink-0 tabular-nums" title={ts}>
+                    {formatTimestampShort(ts)}
+                  </span>
+                  <span className={`uppercase w-11 shrink-0 font-semibold ${color}`}>{lv}</span>
+                  <span className="text-slate-400 shrink-0">{comp}</span>
+                  <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                    <span className="text-slate-200 break-words">{msg}</span>
+                    {fieldEntries.length > 0 && (
+                      <span className="inline-flex flex-wrap items-center gap-1">
+                        {fieldEntries.map(([k, v]) => (
+                          <span
+                            key={k}
+                            title={`${k}=${v}`}
+                            className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700/70 text-[11px] leading-tight text-slate-300 max-w-[260px] truncate"
+                          >
+                            <span className="text-slate-400">{k}=</span>
+                            <span className="text-slate-100 truncate">{v}</span>
+                          </span>
+                        ))}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            <div ref={endRef} />
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}

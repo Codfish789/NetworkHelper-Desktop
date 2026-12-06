@@ -1,0 +1,86 @@
+import { useState } from "react";
+import type {
+  CoreSnapshot,
+  JobSnapshot,
+  Rule,
+  Subscription,
+  SubscriptionPreviewResult,
+} from "../types/api";
+import type { RuleImportOptions } from "../services/client";
+import { useI18n } from "../i18n";
+import { SegmentedControl } from "../components/ui";
+import { PageShell } from "../components/layout/PageShell";
+import { RulesTab } from "./rules/RulesTab";
+import { SubscriptionsTab } from "./rules/SubscriptionsTab";
+
+type RulesSection = "rules" | "subscriptions";
+
+interface RulesPageProps {
+  snapshot: CoreSnapshot;
+  activeJob: JobSnapshot | null;
+  onProbe: () => Promise<void>;
+  onCancelJob: (jobId: string) => Promise<void>;
+  onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
+  onToggleRule: (id: string, enabled: boolean) => Promise<void>;
+  onDeleteRule: (id: string) => Promise<void>;
+  onToggleGroup: (group: string, enabled: boolean) => Promise<void>;
+  onToggleAllRules: (enabled: boolean) => Promise<void>;
+  onImportRules: (opts: RuleImportOptions) => Promise<void>;
+  onExportRules: () => Promise<void>;
+  onUpsertSub: (sub: Subscription) => Promise<void>;
+  onToggleSub: (id: string, enabled: boolean) => Promise<void>;
+  onDeleteSub: (id: string) => Promise<void>;
+  onPreviewSub: (id: string) => Promise<SubscriptionPreviewResult | undefined>;
+  onSyncSub: (id: string, apply: boolean) => Promise<void>;
+  onSyncAll: () => Promise<void>;
+}
+
+export function RulesPage(props: RulesPageProps) {
+  const { t } = useI18n();
+  const [tab, setTab] = useState<RulesSection>("rules");
+
+  return (
+    <PageShell
+      title={t("rules.title")}
+      action={
+        <SegmentedControl<RulesSection>
+          ariaLabel={t("rules.title")}
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: "rules", label: t("rules.tabRules") },
+            { value: "subscriptions", label: t("rules.tabSubscriptions") },
+          ]}
+        />
+      }
+    >
+      <div key={tab} className="nh-tab-panel">
+        {tab === "rules" ? (
+          <RulesTab
+            snapshot={props.snapshot}
+            activeJob={props.activeJob}
+            onProbe={props.onProbe}
+            onCancelJob={props.onCancelJob}
+            onSaveRule={props.onSaveRule}
+            onToggleRule={props.onToggleRule}
+            onDeleteRule={props.onDeleteRule}
+            onToggleGroup={props.onToggleGroup}
+            onToggleAllRules={props.onToggleAllRules}
+            onImportRules={props.onImportRules}
+            onExportRules={props.onExportRules}
+          />
+        ) : (
+          <SubscriptionsTab
+            snapshot={props.snapshot}
+            onUpsertSub={props.onUpsertSub}
+            onToggleSub={props.onToggleSub}
+            onDeleteSub={props.onDeleteSub}
+            onPreviewSub={props.onPreviewSub}
+            onSyncSub={props.onSyncSub}
+            onSyncAll={props.onSyncAll}
+          />
+        )}
+      </div>
+    </PageShell>
+  );
+}

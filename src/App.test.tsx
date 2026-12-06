@@ -1,0 +1,692 @@
+import { describe, expect, it, vi } from "vitest";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { App } from "./App";
+import { ConfirmDialog, CopyButton } from "./components/ui";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { LogsTab } from "./pages/activity/LogsTab";
+import { I18nContext, translate } from "./i18n";
+import type { LogEntry } from "./types/api";
+
+describe("NetworkHelper Desktop UI", () => {
+  it("renders minimal 5-item navigation with zero service/core install controls", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    const navButtons = within(nav).getAllByRole("button");
+    expect(navButtons.map((b) => b.textContent)).toEqual([
+      "Home",
+      "Rules",
+      "Proxy",
+      "Activity",
+      "Settings",
+    ]);
+
+    // Home shows Start and hides removed Restore/Probe buttons
+    expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Probe" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
+
+    // Check every page for absence of service/core installation UI
+    for (const label of ["Home", "Rules", "Proxy", "Activity", "Settings"]) {
+      await user.click(within(nav).getByRole("button", { name: label }));
+      expect(document.body.textContent).not.toMatch(
+        /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+      );
+    }
+  });
+
+  it("requires confirmation before restoring a hosts backup", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("tab", { name: /Backups/i }));
+    const restoreButtons = screen.getAllByRole("button", { name: "Restore" });
+    await user.click(restoreButtons[restoreButtons.length - 1]);
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("Restore hosts backup?")).toBeInTheDocument();
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("validates whitespace-only fields in Rule Editor and supports Advanced options", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByPlaceholderText("my-service"), "   ");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(
+      within(dialog).getByText("ID, name, and at least one domain are required."),
+    ).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Advanced options" }));
+    expect(within(dialog).getByPlaceholderText("443")).toBeInTheDocument();
+  });
+
+  it("keeps Scheduler, Scheduled Speed Test, and Edge IP Auto-Update dirty states independent in Settings", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    expect(saveButtons).toHaveLength(3);
+    expect(saveButtons[0]).toBeDisabled();
+    expect(saveButtons[1]).toBeDisabled();
+    expect(saveButtons[2]).toBeDisabled();
+
+    // Modify only Scheduler switch
+    await user.click(screen.getByRole("switch", { name: "Auto-Optimize Schedule" }));
+    expect(saveButtons[0]).toBeEnabled();
+    expect(saveButtons[1]).toBeDisabled();
+    expect(saveButtons[2]).toBeDisabled();
+
+    // Modify Scheduled Speed Test independently
+    await user.click(screen.getByRole("switch", { name: "Apply fastest automatically" }));
+    expect(saveButtons[1]).toBeEnabled();
+    expect(saveButtons[2]).toBeDisabled();
+
+    // Live speed test status metrics strip renders formatted throughput
+    expect(screen.getByText(/Avg 14\.47 MB\/s · Peak 23\.94 MB\/s/)).toBeInTheDocument();
+
+    // Theme Auto / Light / Dark switches data-theme cleanly
+    await user.click(screen.getByRole("tab", { name: "Dark" }));
+    expect(document.documentElement.getAttribute("data-theme")).toBe("dark");
+    await user.click(screen.getByRole("tab", { name: "Light" }));
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+  });
+
+  it("organizes rules into collapsible group drawers with tri-state group checkboxes", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+
+    // First group (Developer: 1/2 enabled -> mixed checkbox) is expanded by default
+    const devGroupCheckbox = screen.getByRole("checkbox", { name: "Developer" });
+    expect(devGroupCheckbox).toHaveAttribute("aria-checked", "mixed");
+    expect(screen.getByText("GitHub Core & API")).toBeInTheDocument();
+
+    // Second group (Gaming) starts collapsed until clicked
+    expect(screen.queryByText("Steam Store & Community")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Gaming/i }));
+    expect(screen.getByText("Steam Store & Community")).toBeInTheDocument();
+
+    // Toggling the Gaming group checkbox disables its child rule
+    const gamingCheckbox = screen.getByRole("checkbox", { name: "Gaming" });
+    expect(gamingCheckbox).toHaveAttribute("aria-checked", "true");
+    await user.click(gamingCheckbox);
+    expect(gamingCheckbox).toHaveAttribute("aria-checked", "false");
+
+    // Probe and Enable All / Disable All controls live under Rules
+    expect(screen.getByRole("button", { name: "Probe" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Enable All" }));
+    expect(screen.getByRole("button", { name: "Disable All" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Developer" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    await user.click(screen.getByRole("button", { name: "Disable All" }));
+    expect(screen.getByRole("button", { name: "Enable All" })).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Developer" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
+  it("displays all 6 CDN providers including Bunny CDN with public source metadata in Proxy", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    expect(screen.getByText("CDN Edge IPs")).toBeInTheDocument();
+    expect(screen.getByText("Cloudflare Edge IP")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh Public Lists" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh Cloudflare" })).toBeInTheDocument();
+    expect(screen.getByText("Remote")).toBeInTheDocument();
+    expect(screen.getByText("https://www.cloudflare.com/ips-v4")).toBeInTheDocument();
+
+    const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
+    for (const provider of [
+      "Cloudflare",
+      "Fastly",
+      "AWS CloudFront",
+      "Akamai",
+      "Gcore",
+      "Bunny CDN",
+    ]) {
+      expect(within(providerTabs).getByRole("tab", { name: new RegExp(provider) })).toBeInTheDocument();
+    }
+
+    // Bunny CDN shows public source URL, Remote origin, and per-provider refresh button
+    await user.click(within(providerTabs).getByRole("tab", { name: /Bunny CDN/i }));
+    expect(screen.getByText("Bunny CDN Edge IP")).toBeInTheDocument();
+    expect(screen.getByText("https://api.bunny.net/system/edgeserverlist")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh Bunny CDN" })).toBeInTheDocument();
+
+    // Akamai (built-in only, no public source URL) shows Built-in badge and omits per-provider refresh
+    await user.click(within(providerTabs).getByRole("tab", { name: /Akamai/i }));
+    expect(screen.getByText("Akamai Edge IP")).toBeInTheDocument();
+    expect(screen.getByText("Built-in")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Refresh Akamai" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh Public Lists" })).toBeInTheDocument();
+
+    await user.click(within(providerTabs).getByRole("tab", { name: /Fastly/i }));
+    expect(screen.getByText("Fastly Edge IP")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh Fastly" })).toBeInTheDocument();
+
+    // Reject invalid / private / CIDR edge IPs inline while preserving user input
+    const ipInput = screen.getByPlaceholderText("e.g. 151.101.1.69");
+    await user.type(ipInput, "192.168.1.1");
+    await user.click(screen.getByRole("button", { name: "Add IP" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid public IPv4 or IPv6/i);
+    expect(ipInput).toHaveValue("192.168.1.1");
+
+    await user.clear(ipInput);
+    await user.type(ipInput, "104.16.0.0/16");
+    await user.click(screen.getByRole("button", { name: "Add IP" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid public IPv4 or IPv6/i);
+    expect(ipInput).toHaveValue("104.16.0.0/16");
+  });
+
+  it("supports Manual Hosts Editor quick-add and saving on Home, and renders Speed column in Activity Diagnostics", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Open Edit Hosts tab on Home
+    await user.click(screen.getByRole("tab", { name: "Edit Hosts" }));
+    const editor = await screen.findByRole("textbox", { name: "Edit Hosts" });
+    expect((editor as HTMLTextAreaElement).value).toContain("127.0.0.1 localhost");
+    const saveBtn = screen.getByRole("button", { name: "Save" });
+    expect(saveBtn).toBeDisabled();
+
+    // Quick-Add validates bad IP first
+    const ipInput = screen.getByLabelText(/IP \(e\.g\./i);
+    const domainInput = screen.getByLabelText(/Domain \(e\.g\./i);
+    await user.type(ipInput, "not-an-ip");
+    await user.type(domainInput, "custom.example.com");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid IPv4 or IPv6/i);
+    expect(saveBtn).toBeDisabled();
+
+    // Valid quick-add appends entry and enables Save
+    await user.clear(ipInput);
+    await user.type(ipInput, "140.82.121.4");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect((editor as HTMLTextAreaElement).value).toContain("140.82.121.4 custom.example.com");
+    expect(saveBtn).toBeEnabled();
+
+    await user.click(saveBtn);
+    expect(await screen.findByText("Hosts saved")).toBeInTheDocument();
+    expect(saveBtn).toBeDisabled();
+
+    // Activity -> Diagnostics displays Speed column with MB/s and KB/s values
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    expect(screen.getByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
+    expect(screen.getByText("12.16 MB/s")).toBeInTheDocument();
+    expect(screen.getByText("743 KB/s")).toBeInTheDocument();
+    expect(screen.getByText("23.94 MB/s")).toBeInTheDocument();
+  });
+
+  it("transitions Home between Not Enabled / Start and Activated / Update + Stop", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(screen.getByText("Not Enabled")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Start" }));
+
+    expect(screen.getByText("Activated")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(screen.getByText("Not Enabled")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+  });
+
+  it("blocks CARemove and Real SNI while SNI Guard is enabled, and validates duplicate rule IDs and numeric drafts", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // In default combined mode (sniGuard=true), Real SNI and Remove CA must be disabled
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    expect(screen.getByRole("tab", { name: "Real" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Remove" })).toBeDisabled();
+
+    // Duplicate rule ID rejected in Rule Editor when creating a new rule
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const editor = screen.getByRole("dialog");
+    await user.type(within(editor).getByPlaceholderText("my-service"), "github-core");
+    await user.type(within(editor).getByPlaceholderText("My Service"), "Dup GitHub");
+    await user.type(within(editor).getByPlaceholderText(/example\.com/i), "dup.example.com");
+    await user.click(within(editor).getByRole("button", { name: "Save" }));
+    expect(within(editor).getByText("A rule with this ID already exists.")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Filtering a group keeps unfiltered group checkbox counts (Developer has 1/2 enabled)
+    await user.type(screen.getByPlaceholderText("Filter rules or domains…"), "github.com");
+    expect(screen.getByRole("checkbox", { name: "Developer" })).toHaveAttribute(
+      "aria-checked",
+      "mixed",
+    );
+
+    // Numeric interval inputs in Settings hold string drafts without snapping mid-edit
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const refreshInput = screen.getByLabelText("Refresh interval (sec)");
+    await user.clear(refreshInput);
+    expect(refreshInput).toHaveValue(null);
+    await user.type(refreshInput, "900");
+    expect(refreshInput).toHaveValue(900);
+  });
+
+  it("prompts to install the HTTPS certificate before enabling SNI Proxy", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Switch to Hosts Optimize so SNI Proxy can be stopped, then remove cert trust
+    await user.click(screen.getByRole("tab", { name: "Hosts Optimize" }));
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
+    expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+    const removeDialog = screen.getByRole("dialog");
+    await user.click(within(removeDialog).getByRole("button", { name: "Remove" }));
+    expect(screen.getByText("Not Trusted")).toBeInTheDocument();
+
+    // Turning SNI Proxy on without trusted cert opens the certificate prompt
+    await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
+    const certDialog = screen.getByRole("dialog");
+    expect(within(certDialog).getByText("Install HTTPS Certificate")).toBeInTheDocument();
+
+    // Canceling keeps SNI Proxy off
+    await user.click(within(certDialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+
+    // Confirming installs certificate trust and turns SNI Proxy on
+    await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
+    const confirmCertDialog = screen.getByRole("dialog");
+    await user.click(within(confirmCertDialog).getByRole("button", { name: "Install & Enable" }));
+    expect(screen.getByText("Trusted")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+  });
+
+  it("supports Detailed Logging filters (Debug, component, structured fields search) and Core/Desktop source switcher", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    // Logging controls & metadata render cleanly
+    expect(screen.getByRole("tablist", { name: "Log Source" })).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: "Verbosity" })).toBeInTheDocument();
+    expect(screen.getByText(/core\.log/)).toBeInTheDocument();
+    expect(screen.getByText("48.0 KB")).toBeInTheDocument();
+    expect(screen.getByText("Buffer 6/2000")).toBeInTheDocument();
+    expect(screen.getByText("412 total")).toBeInTheDocument();
+
+    // Structured fields render inline as key=value badges
+    expect(screen.getAllByTitle("ruleId=github-core")).toHaveLength(2);
+    expect(screen.getAllByTitle("latencyMs=31.4")).toHaveLength(2);
+    expect(screen.getByTitle("durationMs=412")).toBeInTheDocument();
+
+    // Debug level filter pill narrows to debug entries only
+    await user.click(screen.getByRole("button", { name: /^Debug/ }));
+    expect(screen.getByText("Evaluated candidate TCP/TLS handshake timings")).toBeInTheDocument();
+    expect(screen.getByText("Updated SNI upstream pool for loopback routing")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Starting scheduled probe across 3 enabled rules"),
+    ).not.toBeInTheDocument();
+
+    // Dynamic component filter narrows to proxy entries only
+    const compSelect = screen.getByRole("combobox", { name: "Filter by component" });
+    await user.selectOptions(compSelect, "proxy");
+    expect(screen.getByText("Updated SNI upstream pool for loopback routing")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Evaluated candidate TCP/TLS handshake timings"),
+    ).not.toBeInTheDocument();
+
+    // Reset filters and verify search matches structured fields (ip value)
+    await user.selectOptions(compSelect, "");
+    await user.click(screen.getByRole("button", { name: /^All/ }));
+    const searchInput = screen.getByRole("textbox", { name: "Search…" });
+    await user.type(searchInput, "140.82.121.4");
+    expect(screen.getByText("Evaluated candidate TCP/TLS handshake timings")).toBeInTheDocument();
+    expect(screen.getByText("Rule candidate selected")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Starting scheduled probe across 3 enabled rules"),
+    ).not.toBeInTheDocument();
+    await user.clear(searchInput);
+
+    // Toggling Persist to Disk updates demo state to Disk logging disabled
+    await user.click(screen.getByRole("switch", { name: "Persist to Disk" }));
+    expect(screen.getByText("Disk logging disabled")).toBeInTheDocument();
+
+    // Switch Log Source to Desktop -> displays desktop diagnostics and hides Core verbosity/Clear
+    const sourceTabs = screen.getByRole("tablist", { name: "Log Source" });
+    await user.click(within(sourceTabs).getByRole("tab", { name: "Desktop" }));
+    expect(screen.getByText("Connected to local engine event stream")).toBeInTheDocument();
+    expect(screen.getByText(/desktop\.log/)).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Verbosity" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Clear" })).not.toBeInTheDocument();
+  });
+
+  it("traps Shift+Tab and loading-state Tab inside ConfirmDialog and preserves focus across stacked dialog handoff", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onConfirm = vi.fn();
+
+    const { rerender } = render(
+      <div>
+        <button type="button">Outside Background Button</button>
+        <ConfirmDialog
+          open
+          title="Confirm Action"
+          description="Proceed with operation?"
+          confirmLabel="Proceed"
+          cancelLabel="Cancel"
+          closeLabel="Close"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+      </div>,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    // Immediately after open, container is focused (no focusable body inputs); Shift+Tab must stay inside dialog!
+    expect(document.activeElement).toBe(dialog);
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Proceed" }));
+
+    // When loading=true disables all buttons inside dialog, Tab & Shift+Tab stay trapped on container
+    rerender(
+      <div>
+        <button type="button">Outside Background Button</button>
+        <ConfirmDialog
+          open
+          loading
+          title="Confirm Action"
+          description="Proceed with operation?"
+          confirmLabel="Proceed"
+          cancelLabel="Cancel"
+          closeLabel="Close"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+      </div>,
+    );
+    await user.keyboard("{Tab}");
+    expect(document.activeElement).toBe(dialog);
+    await user.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(document.activeElement).toBe(dialog);
+
+    // Stacked dialog handoff: closing Dialog A while Dialog B is open does NOT steal focus from Dialog B
+    const bgBtn = screen.getByRole("button", { name: "Outside Background Button" });
+    rerender(
+      <div>
+        <button type="button">Outside Background Button</button>
+        <ConfirmDialog
+          open
+          title="Dialog A"
+          description="First"
+          confirmLabel="OK A"
+          cancelLabel="Cancel A"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+        <ConfirmDialog
+          open
+          title="Dialog B"
+          description="Second"
+          confirmLabel="OK B"
+          cancelLabel="Cancel B"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+      </div>,
+    );
+    const dialogs = screen.getAllByRole("dialog");
+    expect(dialogs).toHaveLength(2);
+    const dialogB = dialogs[1];
+    expect(dialogB.contains(document.activeElement)).toBe(true);
+
+    rerender(
+      <div>
+        <button type="button">Outside Background Button</button>
+        <ConfirmDialog
+          open={false}
+          title="Dialog A"
+          description="First"
+          confirmLabel="OK A"
+          cancelLabel="Cancel A"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+        <ConfirmDialog
+          open
+          title="Dialog B"
+          description="Second"
+          confirmLabel="OK B"
+          cancelLabel="Cancel B"
+          onClose={onClose}
+          onConfirm={onConfirm}
+        />
+      </div>,
+    );
+    expect(document.activeElement).not.toBe(bgBtn);
+    expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
+  });
+
+  it("auto-scrolls LogsTab at ring cap on last seq advance and honors prefers-reduced-motion", () => {
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      const makeLogs = (startSeq: number, count: number): LogEntry[] =>
+        Array.from({ length: count }, (_, i) => ({
+          seq: startSeq + i,
+          timestamp: "2026-12-06T10:00:00Z",
+          level: "info",
+          component: "core",
+          message: `Log line #${startSeq + i}`,
+        }));
+
+      const ctxVal = {
+        locale: "en-US" as const,
+        setLocale: () => {},
+        t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+          translate("en-US", key, vars),
+      };
+
+      const { rerender } = render(
+        <I18nContext.Provider value={ctxVal}>
+          <LogsTab
+            logs={makeLogs(1, 500)}
+            desktopLogs={null}
+            logging={undefined}
+            isDesktop={false}
+            onRefreshCore={async () => {}}
+            onRefreshDesktop={async () => {}}
+            onClearCore={async () => {}}
+            onUpdateLogging={async () => {}}
+            onOpenLogsFolder={async () => {}}
+            onExportReport={async () => {}}
+          />
+        </I18nContext.Provider>,
+      );
+
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto" });
+      scrollIntoViewMock.mockClear();
+
+      // Ring cap reached: length stays 500, but last entry seq advances from 500 -> 501
+      rerender(
+        <I18nContext.Provider value={ctxVal}>
+          <LogsTab
+            logs={makeLogs(2, 500)}
+            desktopLogs={null}
+            logging={undefined}
+            isDesktop={false}
+            onRefreshCore={async () => {}}
+            onRefreshDesktop={async () => {}}
+            onClearCore={async () => {}}
+            onUpdateLogging={async () => {}}
+            onOpenLogsFolder={async () => {}}
+            onExportReport={async () => {}}
+          />
+        </I18nContext.Provider>,
+      );
+
+      expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto" });
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
+  it("validates strict RuleEditorModal ports, guards CopyButton empty/failure states, and localizes ErrorBoundary", async () => {
+    const user = userEvent.setup();
+
+    // 1. Strict port validation in RuleEditorModal rejects "443xyz", "abc", and "70000"
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByPlaceholderText("my-service"), "strict-port-test");
+    await user.type(within(dialog).getByPlaceholderText("My Service"), "Strict Port");
+    await user.type(within(dialog).getByPlaceholderText(/example\.com/i), "port.example.com");
+    await user.click(within(dialog).getByRole("button", { name: "Advanced options" }));
+
+    const portInput = within(dialog).getByPlaceholderText("443");
+    for (const badPort of ["443xyz", "abc", "0", "70000"]) {
+      await user.clear(portInput);
+      await user.type(portInput, badPort);
+      await user.click(within(dialog).getByRole("button", { name: "Save" }));
+      expect(within(dialog).getByRole("alert")).toHaveTextContent(
+        /Port must be an integer between 1 and 65535/i,
+      );
+    }
+    await user.clear(portInput);
+    await user.type(portInput, "8443");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // 2. CopyButton disabled when empty and does NOT claim "Copied" on clipboard write failure
+    const failingClipboard = {
+      writeText: vi.fn().mockRejectedValue(new Error("clipboard denied")),
+    };
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", { value: failingClipboard, configurable: true });
+    try {
+      render(
+        <div>
+          <CopyButton text="" label="Empty Copy" copiedLabel="Copied" />
+          <CopyButton text="secret-text" label="Fail Copy" copiedLabel="Copied" />
+        </div>,
+      );
+      expect(screen.getByRole("button", { name: "Empty Copy" })).toBeDisabled();
+      const failBtn = screen.getByRole("button", { name: "Fail Copy" });
+      await user.click(failBtn);
+      expect(failingClipboard.writeText).toHaveBeenCalledWith("secret-text");
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "clipboard", { value: origClipboard, configurable: true });
+    }
+
+    // 3. ErrorBoundary renders localized Chinese UI when nh.locale is zh-CN
+    localStorage.setItem("nh.locale", "zh-CN");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const Crash = () => {
+      throw new Error("");
+    };
+    try {
+      render(
+        <ErrorBoundary>
+          <Crash />
+        </ErrorBoundary>,
+      );
+      expect(screen.getByText("界面渲染错误")).toBeInTheDocument();
+      expect(screen.getByText("发生意外渲染错误")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "重新加载界面" })).toBeInTheDocument();
+    } finally {
+      errSpy.mockRestore();
+      localStorage.clear();
+    }
+  });
+
+  it("renders bottom-left Update icon right next to v1.5.7 in Sidebar, opens UpdateModal, and persists auto-update preferences", async () => {
+    localStorage.clear();
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Verify Sidebar bottom-left places the Update icon button immediately to the right of v1.5.7
+    const versionEl = screen.getByText("v1.5.7");
+    const updateBtn = screen.getByRole("button", { name: "Check for Updates" });
+    expect(versionEl.parentElement).toContainElement(updateBtn);
+    expect(versionEl.nextElementSibling).toBe(updateBtn);
+
+    // Clicking the bottom-left Update icon opens UpdateModal and runs demo check
+    await user.click(updateBtn);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Software Updates")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Up to date")).toBeInTheDocument();
+
+    // Auto-check defaults to true, auto-install defaults to false; toggling persists to localStorage
+    const autoCheckSwitch = within(dialog).getByRole("switch", {
+      name: "Check automatically on startup",
+    });
+    const autoInstallSwitch = within(dialog).getByRole("switch", {
+      name: "Automatically download & install updates",
+    });
+    expect(autoCheckSwitch).toHaveAttribute("aria-checked", "true");
+    expect(autoInstallSwitch).toHaveAttribute("aria-checked", "false");
+
+    await user.click(autoCheckSwitch);
+    await user.click(autoInstallSwitch);
+    expect(localStorage.getItem("nh.autoCheckUpdates")).toBe("false");
+    expect(localStorage.getItem("nh.autoInstallUpdates")).toBe("true");
+
+    const closeButtons = within(dialog).getAllByRole("button", { name: "Close" });
+    await user.click(closeButtons[closeButtons.length - 1]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Settings -> Software Updates switches reflect the same persisted state
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      screen.getByRole("switch", { name: "Check automatically on startup" }),
+    ).toHaveAttribute("aria-checked", "false");
+    expect(
+      screen.getByRole("switch", { name: "Automatically download & install updates" }),
+    ).toHaveAttribute("aria-checked", "true");
+
+    localStorage.clear();
+  });
+});
