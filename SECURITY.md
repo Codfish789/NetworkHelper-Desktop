@@ -1,5 +1,7 @@
 # Security Policy
 
+**English** | [简体中文](docs/i18n/zh-CN/SECURITY.md) | [繁體中文](docs/i18n/zh-TW/SECURITY.md) | [日本語](docs/i18n/ja-JP/SECURITY.md)
+
 ## Security Architecture & Boundaries
 
 - **Least-Privilege Execution (`asInvoker`) & Elevated Confinement**: Desktop runs unprivileged (`asInvoker` on Windows; non-root user on Linux/macOS) and delegates privileged operations (system hosts updates, Root CA trust management, and local SNI Proxy binding) to the bundled `LocalSystem`/`root` `NetworkHelperService` over OS-authenticated local IPC. The WebView enforces a strict least-privilege capability manifest (`src-tauri/capabilities/default.json`, permitting event listening only) and hardened Content Security Policy (`object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`). If Desktop is explicitly launched elevated ("Run as administrator") on Windows, it isolates WebView2 browser profile data to `C:\ProgramData\NetworkHelper-WebView` (owned by `SY`/`BA`, `SE_DACL_PROTECTED`, Modify/RWXD without `WRITE_DAC`/`WRITE_OWNER` for AppContainer and current user SIDs, non-reparse, non-hardlink) while keeping `C:\ProgramData\NetworkHelper` (`core` and `service`) strictly `SY`/`BA`-only, and confines any elevated fallback sidecar strictly to `--mode service --data-dir <ProgramData\NetworkHelper\core>`.

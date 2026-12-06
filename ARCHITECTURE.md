@@ -1,5 +1,7 @@
 # NetworkHelper-Desktop Architecture
 
+**English** | [简体中文](docs/i18n/zh-CN/ARCHITECTURE.md) | [繁體中文](docs/i18n/zh-TW/ARCHITECTURE.md) | [日本語](docs/i18n/ja-JP/ARCHITECTURE.md)
+
 ```
 ┌──────────────────────────────────────────────────────────┐
 │ Minimal 5-Page React 19 + TypeScript UI (src/)           │

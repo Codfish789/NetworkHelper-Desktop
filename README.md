@@ -1,5 +1,7 @@
 # NetworkHelper-Desktop
 
+**English** | [简体中文](docs/i18n/zh-CN/README.md) | [繁體中文](docs/i18n/zh-TW/README.md) | [日本語](docs/i18n/ja-JP/README.md)
+
 ## Overview
 
 `NetworkHelper-Desktop` is the cross-platform desktop application for [`NetworkHelper-Core`](https://github.com/Codfish789/NetworkHelper-Core), built with **Tauri 2**, **Rust**, and **React 19**. Each platform installer is self-contained and bundles both `networkhelper-core` and the privileged `networkhelper-service` daemon as Tauri sidecars (`src-tauri/tauri.release.conf.json`)—no separate core or service downloads are required.

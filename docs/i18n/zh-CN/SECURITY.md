@@ -1,0 +1,33 @@
+# 安全策略
+
+[English](../../../SECURITY.md) | **简体中文** | [繁體中文](../zh-TW/SECURITY.md) | [日本語](../ja-JP/SECURITY.md)
+
+## 安全架构与边界
+
+- **最小权限执行（`asInvoker`）与提权隔离**：桌面端默认以非特权身份运行（Windows 为 `asInvoker`，Linux/macOS 为非 root 用户），并通过经操作系统认证的本地 IPC 将特权操作（系统 Hosts 更新、根证书信任管理以及本地 SNI 代理绑定）委派给内置的 `LocalSystem`/`root` 级 `NetworkHelperService`。WebView 强制执行最小权限能力清单（`src-tauri/capabilities/default.json`，仅允许事件监听）及加固的内容安全策略（`object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）。如果用户在 Windows 上显式以管理员身份（"Run as administrator"）启动桌面端，应用会将 WebView2 浏览器配置数据隔离到 `C:\ProgramData\NetworkHelper-WebView`（由 `SY`/`BA` 所有，启用 `SE_DACL_PROTECTED`，对 AppContainer 与当前用户 SID 仅授予不含 `WRITE_DAC`/`WRITE_OWNER` 的 Modify/RWXD 权限，且禁止重解析点与硬链接），同时保持 `C:\ProgramData\NetworkHelper`（`core` 与 `service`）严格仅允许 `SY`/`BA` 访问，并将任何提权回退侧车严格限制为 `--mode service --data-dir <ProgramData\NetworkHelper\core>`。
+- **经校验的软件更新**：更新检查与自动安装程序下载严格硬编码为官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）并强制使用 HTTPS，配合明确的 GitHub 主机白名单（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）、受限重定向跳数、200 MiB 体积上限、非重解析点/非硬链接的本地暂存目录，以及在启动任何安装程序之前依据官方发布的 `SHA256SUMS*.txt` 文件执行的失败即中止（fail-closed）常量时间 SHA-256 校验。
+- **每台计算机安装程序与整洁生命周期**：
+  - Windows 安装程序以 `perMachine` 模式安装至 `%ProgramFiles%`，防止非特权中等完整性进程在提权前篡改内置侧车二进制。
+  - 原生操作系统安装程序（Windows NSIS `NSIS_HOOK_POSTINSTALL` / `NSIS_HOOK_PREUNINSTALL`、Linux `.deb`/`.rpm` `postinst` / `prerm`）在安装或升级时自动部署内置的 `networkhelper-service` 与 `networkhelper-core`，并在卸载软件包时彻底清理 `networkhelper-service`，不遗留孤立的 `SYSTEM`/`root` 守护进程。
+  - 桌面端发布物仅将 `networkhelper-core` 与 `networkhelper-service` 封装在各平台安装包内部，不单独发布独立服务二进制。
+- **加固的 SYSTEM 服务（`networkhelper-service`）**：
+  - **零 TCP 端口暴露**：仅通过经操作系统认证的本地 IPC 通信（Windows 为 `\\.\pipe\networkhelper-service`，Linux 为 `/run/networkhelper-service/service.sock`，macOS 为 `/var/run/networkhelper-service/service.sock`）。
+  - 强制执行操作系统级对端身份认证：Windows 采用带中等强制完整性标签（`S:(ML;;NWNR;;;ME)`）的受保护 SDDL DACL，严格校验本地/域用户（`S-1-5-21-...`）或 Entra ID（`S-1-12-1-...`）用户 SID（校验失败则收紧为仅限 `SY`/`BA`），并在管道客户端启用 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`；Unix 采用 `0750`/`0660` 目录与套接字权限并结合内核 `SO_PEERCRED` / `LOCAL_PEERPID` UID 校验。
+  - 在 `NetworkHelper` 目录树的每一个自有层级（`C:\ProgramData\NetworkHelper` 及其子目录、`C:\Program Files\NetworkHelper` 及其子目录）回收所有权并应用受保护的仅 `SY`/`BA` DACL，在路径规范化前校验完整祖先目录链并确认不存在重解析点/符号链接，通过禁止重解析点的只读句柄与 ACL 检查验证 `core-endpoint.json`，并在派生 `networkhelper-core --mode service` 前于同一打开句柄上执行常量时间 SHA-256 完整性校验。
+  - 仅暴露严格受限的生命周期控制操作（`healthz`、`status`、`start`、`stop`、`restart`、`endpoint`），拒绝携带 `Origin` 请求头，返回 `no-store`/`nosniff`/`DENY` 安全响应头，且不接受任何来自客户端的二进制路径或命令参数。
+- **管理员私密的核心日志**：核心的 SYSTEM/root 日志目录（`C:\ProgramData\NetworkHelper\core\logs`、`/var/lib/networkhelper-core/logs`）始终保持仅管理员可访问。当非特权桌面端在服务模式下请求打开核心日志目录时，会通过经认证的 Control API 将近期日志导出至用户私有的 `<desktop_logs_dir>/core-exports/`，而不是直接在文件管理器中打开管理员私有目录。
+- **原生操作系统提权与 AppImage 防护**：在需要显式提权时采用原生 Win32 `ShellExecuteExW`（`runas`）、Linux `pkexec` 与 macOS `osascript`（并执行严格的控制字符校验）；同时可准确检测 Linux `APPIMAGE` FUSE 挂载并平滑回退至用户侧车模式，避免在 `pkexec` 下执行失败。
+- **WebView 零密钥与零特权生命周期暴露**：核心 Bearer 令牌严格保留在 Rust 后端，未使用的特权服务/侧车/端点管理命令不会暴露至 WebView IPC 表面；明文 `http://` 端点仅限回环源（远程主机必须使用 `https://`，并禁用 HTTP 重定向与环境代理、限制响应体不超过 16 MiB，同时通过仅限本地的 IPC 路径校验阻断远程 UNC 管道）。
+
+## 服务 IPC 威胁边界
+
+- **本机同用户边界**：由于 `networkhelper-service` 会向交互式桌面用户授权（Windows 为 `allowedClientSid`，Unix 为 `allowedClientUid`），以使非特权桌面界面无需反复触发 UAC/sudo 即可管理核心，因此以**同一操作系统用户**身份运行的其他中等完整性进程同样可以连接本地服务 IPC，并调用 `GET /service/v1/core/endpoint` 获取核心的本地 Bearer 令牌（从而在不再次触发提权提示的情况下执行 Hosts 更新或 CA 管理等核心控制面操作）。
+- **缓解措施**：Windows 强制完整性标签 `S:(ML;;NWNR;;;ME)` 会阻断低完整性及 AppContainer/浏览器沙箱进程；`reject_remote_clients(true)` 与仅限本地的 IPC 校验会阻断远程客户端；严格的 `Origin` 拒绝策略可防浏览器 CSRF；按用户 SID/UID 隔离的 ACL 可阻断本机其他操作系统用户。此外，`networkhelper-service` 会检查已连接对端的 PID 与可执行文件路径（Windows 使用 `GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW`；Linux 读取 `/proc/<pid>/exe`；macOS 使用 `proc_pidpath`）。需要严格二进制路径校验的部署可在服务环境中设置 `NETWORKHELPER_SERVICE_STRICT_PEER_EXE=1`，以拒绝位于已安装 NetworkHelper 目录之外的对端进程（针对同用户攻击者的操作系统级进程注入防护仍属于宿主操作系统与终端防护软件的职责范围）。
+
+## 已知传递依赖安全公告
+
+- **`glib 0.18.5`（`GHSA-wrw7-89jp-8q8g` / `RUSTSEC-2024-0429`，仅限 Linux）**：由最新稳定版 Tauri 2（`tauri 2.12.7`）经其 Linux GTK3 技术栈（`gtk 0.18.2`、`webkit2gtk 2.0.2`、`tao`、`wry`、`tray-icon`）传递引入。该不安全性仅涉及 `glib::VariantStrIter`，而 `NetworkHelper-Desktop` 与 Tauri 均未调用该接口，且 CI 中的 `cargo audit` 检查可顺利通过。待稳定版 Tauri 3.x 迁离 `gtk 0.18` 后，该问题将自动消除。
+
+## 报告安全漏洞
+
+请通过本仓库的 GitHub Security Advisories 私密提交安全问题，并附上复现步骤、操作系统/架构及受影响版本。在修复完成前，请勿公开披露漏洞细节。
