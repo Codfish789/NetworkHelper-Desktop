@@ -1931,6 +1931,24 @@ pub fn format_core_logs_export(logs_payload: &Value, exported_at: &str) -> Strin
     out
 }
 
+/// Parses a `core-logs-<stamp>[-<seq>].log` filename into a chronological `(stamp, seq)` sort key
+/// so `core-logs-<stamp>.log` (`seq = 0`) sorts older than `core-logs-<stamp>-1.log` (`seq = 1`)
+/// and multi-digit sequences (`-10` > `-2`) sort numerically.
+fn core_export_sort_key(name: &str) -> (&str, u32) {
+    let body = name
+        .strip_prefix("core-logs-")
+        .and_then(|s| s.strip_suffix(".log"))
+        .unwrap_or(name);
+    if let Some((stamp, seq_str)) = body.rsplit_once('-') {
+        if stamp.ends_with('Z') {
+            if let Ok(seq) = seq_str.parse::<u32>() {
+                return (stamp, seq);
+            }
+        }
+    }
+    (body, 0)
+}
+
 /// Safely writes a Core log snapshot into `dir/core-logs-<utc>.log` using private non-reparse,
 /// non-hardlink file creation and retains only the latest `max_keep` snapshot files.
 pub fn export_core_logs_snapshot_to(
@@ -1952,13 +1970,29 @@ pub fn export_core_logs_snapshot_to(
     let stamp = format_utc_compact_stamp(now);
     let content = format_core_logs_export(logs_payload, &exported_at);
 
+    // Pick a monotonically increasing sequence within the same UTC second so a newly written
+    // snapshot never reuses an already-pruned lower slot and never gets pruned itself.
+    let mut start_seq: u32 = 0;
+    if let Ok(read_dir) = std::fs::read_dir(dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("core-logs-") && name.ends_with(".log") {
+                let (existing_stamp, existing_seq) = core_export_sort_key(&name);
+                if existing_stamp == stamp {
+                    start_seq = start_seq.max(existing_seq.saturating_add(1));
+                }
+            }
+        }
+    }
+
     let mut created_path: Option<PathBuf> = None;
     let mut created_file: Option<File> = None;
-    for attempt in 0..16u32 {
-        let name = if attempt == 0 {
+    for offset in 0..16u32 {
+        let seq = start_seq.saturating_add(offset);
+        let name = if seq == 0 {
             format!("core-logs-{}.log", stamp)
         } else {
-            format!("core-logs-{}-{}.log", stamp, attempt)
+            format!("core-logs-{}-{}.log", stamp, seq)
         };
         let candidate = dir.join(name);
         match fs_sec::create_new_private_file(&candidate) {
@@ -1967,7 +2001,7 @@ pub fn export_core_logs_snapshot_to(
                 created_file = Some(f);
                 break;
             }
-            Err(_) if attempt + 1 < 16 && candidate.exists() => continue,
+            Err(_) if offset + 1 < 16 && candidate.exists() => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1992,9 +2026,12 @@ pub fn export_core_logs_snapshot_to(
                 exports.push((name, entry.path()));
             }
         }
-        // Compact ISO UTC names sort chronologically; newest first.
-        exports.sort_by(|a, b| b.0.cmp(&a.0));
+        // Sort newest first by `(UTC stamp, numeric suffix)`.
+        exports.sort_by(|a, b| core_export_sort_key(&b.0).cmp(&core_export_sort_key(&a.0)));
         for (_name, old_path) in exports.into_iter().skip(keep) {
+            if old_path == file_path {
+                continue;
+            }
             if RotatingLogFile::verify_safe_backup_slot(&old_path).unwrap_or(false) {
                 let _ = std::fs::remove_file(&old_path);
             }
