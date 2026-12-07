@@ -206,6 +206,21 @@ pub struct CoreClient {
     locale: Arc<RwLock<String>>,
 }
 
+/// Computes the next SSE reconnect backoff. Resets to 1s only when the stream proved healthy
+/// (either received at least one parsed event frame or stayed open >= 5s); otherwise backs off
+/// exponentially up to 15s so an immediate server close after HTTP 200 never causes a 1s tight loop.
+fn next_sse_backoff_secs(
+    current_backoff: u64,
+    connected_for: Duration,
+    received_event: bool,
+) -> u64 {
+    if received_event || connected_for >= Duration::from_secs(5) {
+        1
+    } else {
+        (current_backoff.max(1) * 2).min(15)
+    }
+}
+
 impl CoreClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
@@ -781,7 +796,8 @@ impl CoreClient {
                             if let Some(Ok(Ok(stream))) = connect_res {
                                 let app_for_conn = app.clone();
                                 let app_for_ev = app.clone();
-                                let mut connected_now = false;
+                                let mut connected_at: Option<std::time::Instant> = None;
+                                let mut received_event = false;
                                 match stream_sse_over_http1(
                                     stream,
                                     &mut cursor,
@@ -789,7 +805,7 @@ impl CoreClient {
                                     &mut ep_watch,
                                     &mut last_instance_id,
                                     || {
-                                        connected_now = true;
+                                        connected_at = Some(std::time::Instant::now());
                                         info!("Connected to NetworkHelper-Core SSE event stream via local IPC");
                                         let _ = app_for_conn.emit(
                                             "core-connection",
@@ -797,6 +813,7 @@ impl CoreClient {
                                         );
                                     },
                                     |val| {
+                                        received_event = true;
                                         let _ = app_for_ev.emit("core-event", val);
                                     },
                                 )
@@ -810,14 +827,30 @@ impl CoreClient {
                                         backoff_secs = 1;
                                     }
                                     Ok(SseStreamExit::Closed) => {
-                                        if connected_now {
-                                            backoff_secs = 1;
+                                        if let Some(started) = connected_at {
+                                            let elapsed = started.elapsed();
+                                            if received_event || elapsed >= Duration::from_secs(5) {
+                                                backoff_secs = 1;
+                                            } else {
+                                                warn!(
+                                                    backoff_secs = next_sse_backoff_secs(
+                                                        backoff_secs,
+                                                        elapsed,
+                                                        false
+                                                    ),
+                                                    "Core IPC SSE stream closed immediately after connect; backing off"
+                                                );
+                                            }
                                         }
                                         debug!("Core IPC SSE stream closed by server");
                                     }
                                     Err(err) => {
-                                        if connected_now {
-                                            backoff_secs = 1;
+                                        if let Some(started) = connected_at {
+                                            if received_event
+                                                || started.elapsed() >= Duration::from_secs(5)
+                                            {
+                                                backoff_secs = 1;
+                                            }
                                         }
                                         debug!("Core IPC SSE stream ended: {}", err);
                                     }
@@ -877,8 +910,9 @@ impl CoreClient {
                 if let Some(timeout_res) = send_res {
                     match timeout_res {
                         Ok(Ok(resp)) if resp.status().is_success() => {
+                            let connected_at = std::time::Instant::now();
+                            let mut received_event = false;
                             info!("Connected to NetworkHelper-Core SSE event stream");
-                            backoff_secs = 1;
                             let _ = app
                                 .emit("core-connection", serde_json::json!({ "connected": true }));
                             let mut stream = resp.bytes_stream();
@@ -912,6 +946,7 @@ impl CoreClient {
                                             &mut cursor,
                                             &mut last_instance_id,
                                             |val| {
+                                                received_event = true;
                                                 let _ = app.emit("core-event", val);
                                             },
                                         );
@@ -921,13 +956,27 @@ impl CoreClient {
                                         break;
                                     }
                                     Ok(None) => {
-                                        debug!("Core SSE stream closed by server");
+                                        let elapsed = connected_at.elapsed();
+                                        if !received_event && elapsed < Duration::from_secs(5) {
+                                            warn!(
+                                                backoff_secs = next_sse_backoff_secs(backoff_secs, elapsed, false),
+                                                "Core SSE stream closed immediately after connect; backing off"
+                                            );
+                                        } else {
+                                            debug!("Core SSE stream closed by server");
+                                        }
                                         break;
                                     }
                                     Err(_) => {
                                         warn!("Core SSE stream timed out without heartbeat; reconnecting");
                                         break;
                                     }
+                                }
+                            }
+                            if !endpoint_changed {
+                                let elapsed = connected_at.elapsed();
+                                if received_event || elapsed >= Duration::from_secs(5) {
+                                    backoff_secs = 1;
                                 }
                             }
                         }
@@ -1686,5 +1735,23 @@ mod tests {
         assert!(client.check_endpoint_reachable(&auth_ep).await);
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn sse_backoff_grows_on_immediate_empty_close_and_resets_after_healthy_stream() {
+        assert_eq!(
+            next_sse_backoff_secs(1, Duration::from_millis(20), false),
+            2
+        );
+        assert_eq!(
+            next_sse_backoff_secs(2, Duration::from_millis(20), false),
+            4
+        );
+        assert_eq!(
+            next_sse_backoff_secs(8, Duration::from_millis(20), false),
+            15
+        );
+        assert_eq!(next_sse_backoff_secs(8, Duration::from_millis(20), true), 1);
+        assert_eq!(next_sse_backoff_secs(8, Duration::from_secs(6), false), 1);
     }
 }
