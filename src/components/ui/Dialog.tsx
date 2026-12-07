@@ -8,6 +8,7 @@ interface DialogProps {
   description?: string;
   closeLabel?: string;
   disableClose?: boolean;
+  initialFocus?: "body" | "container";
   children: ReactNode;
   footer?: ReactNode;
   maxWidthClass?: string;
@@ -25,6 +26,7 @@ export function Dialog({
   description,
   closeLabel = "Close",
   disableClose = false,
+  initialFocus = "body",
   children,
   footer,
   maxWidthClass = "max-w-[520px]",
@@ -46,12 +48,16 @@ export function Dialog({
     previousFocusRef.current = document.activeElement as HTMLElement | null;
 
     const container = dialogRef.current;
-    // Prefer focusing the first interactive control in the dialog body rather than the header Close button.
-    const bodyFocusables = bodyRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-    if (bodyFocusables && bodyFocusables.length > 0) {
-      bodyFocusables[0].focus();
-    } else {
+    if (initialFocus === "container") {
       container?.focus();
+    } else {
+      // Prefer focusing the first interactive control in the dialog body rather than the header Close button.
+      const bodyFocusables = bodyRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      if (bodyFocusables && bodyFocusables.length > 0) {
+        bodyFocusables[0].focus();
+      } else {
+        container?.focus();
+      }
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -102,7 +108,7 @@ export function Dialog({
         previousFocusRef.current?.focus();
       }
     };
-  }, [open]);
+  }, [initialFocus, open]);
 
   if (!open) return null;
 

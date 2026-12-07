@@ -493,8 +493,10 @@ export function useAppController() {
       setUpdateInstalling(true);
       setUpdateError(null);
       setUpdateProgress({ stage: "downloading", downloadedBytes: 0 });
+      let exiting = false;
       try {
         const res = await desktopClient.downloadAndInstallUpdate(targetVersion, false);
+        exiting = Boolean(res.shouldExit);
         pushToast(
           "success",
           res.shouldExit
@@ -509,9 +511,11 @@ export function useAppController() {
           translate(localeRef.current, "toast.actionFailed", { error: msg }),
         );
       } finally {
-        updateInstallingRef.current = false;
-        setUpdateInstalling(false);
-        setUpdateProgress(null);
+        if (!exiting) {
+          updateInstallingRef.current = false;
+          setUpdateInstalling(false);
+          setUpdateProgress(null);
+        }
       }
     },
     [isDesktop, pushToast],
@@ -923,10 +927,14 @@ export function useAppController() {
         }
         return res;
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isDesktop && msg.includes("VERSION_CONFLICT")) {
+          void refreshSnapshot();
+        }
         pushToast(
           "error",
           translate(localeRef.current, "toast.actionFailed", {
-            error: e instanceof Error ? e.message : String(e),
+            error: msg,
           }),
         );
         throw e;
@@ -959,10 +967,14 @@ export function useAppController() {
         }
         pushToast("success", translate(normalized, "toast.langUpdated"));
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg.includes("VERSION_CONFLICT")) {
+          void refreshSnapshot();
+        }
         pushToast(
           "error",
           translate(normalized, "toast.actionFailed", {
-            error: e instanceof Error ? e.message : String(e),
+            error: msg,
           }),
         );
       }

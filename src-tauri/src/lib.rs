@@ -9,8 +9,7 @@ mod updater;
 use commands::AppState;
 use core_client::CoreClient;
 use service_bridge::ServiceBridge;
-use tauri::{Emitter, Manager, WindowEvent};
-use tracing::{info, warn};
+use tauri::{Manager, WindowEvent};
 
 #[cfg(target_os = "windows")]
 fn show_fatal_startup_error(msg: &str) {
@@ -42,9 +41,11 @@ pub fn run() {
                 error = %err,
                 "Refusing to launch elevated WebView2 without hardened admin-private profile directory"
             );
+            let log_file = logging::desktop_logs_dir().join(logging::DESKTOP_LOG_FILE_NAME);
             let msg = format!(
-                "Failed to initialize admin-private WebView2 profile directory:\n\n{}\n\nCheck %LOCALAPPDATA%\\NetworkHelper Desktop\\logs\\desktop.log for details.",
-                err
+                "Failed to initialize admin-private WebView2 profile directory:\n\n{}\n\nCheck {} for details.",
+                err,
+                log_file.display()
             );
             show_fatal_startup_error(&msg);
             panic!("{}", msg);
@@ -59,8 +60,6 @@ pub fn run() {
     let tray_core = core_client.clone();
     let tray_svc = service_bridge.clone();
     let sse_core = core_client.clone();
-    let boot_core = core_client.clone();
-    let boot_svc = service_bridge.clone();
     let exit_core = core_client.clone();
     let exit_svc = service_bridge.clone();
 
@@ -90,30 +89,6 @@ pub fn run() {
 
             tray::setup_tray(app.handle(), tray_core.clone(), tray_svc.clone())?;
             sse_core.clone().spawn_sse_forwarder(app.handle().clone());
-
-            // Transparently connect to the built-in SYSTEM service (starting Core if stopped)
-            // or cleanly fall back to launching the bundled user sidecar in the background.
-            let boot_app = app.handle().clone();
-            let boot_c = boot_core.clone();
-            let boot_s = boot_svc.clone();
-            tauri::async_runtime::spawn(async move {
-                let res = boot_s.ensure_engine_ready(&boot_c).await;
-                if res.ready {
-                    info!(
-                        mode = %res.mode,
-                        action = %res.action_taken,
-                        upgrade_needed = res.service_upgrade_needed,
-                        "Built-in NetworkHelper engine ready"
-                    );
-                } else {
-                    warn!(
-                        action = %res.action_taken,
-                        detail = %res.detail,
-                        "Built-in NetworkHelper engine auto-bootstrap did not connect"
-                    );
-                }
-                let _ = boot_app.emit("engine-ready", &res);
-            });
             Ok(())
         })
         .on_window_event(|window, event| {

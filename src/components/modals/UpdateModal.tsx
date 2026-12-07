@@ -74,6 +74,7 @@ export function UpdateModal({
       title={t("update.title")}
       closeLabel={t("common.close")}
       disableClose={installing}
+      initialFocus="container"
       maxWidthClass="max-w-[520px]"
       footer={
         <>

@@ -29,7 +29,7 @@ export function SettingRow({
 }) {
   return (
     <div
-      className={`flex items-center justify-between gap-4 py-3.5 px-5 border-b border-[var(--divider)] last:border-b-0 ${className}`}
+      className={`flex flex-wrap items-center justify-between gap-x-4 gap-y-2.5 py-3.5 px-5 border-b border-[var(--divider)] last:border-b-0 ${className}`}
     >
       <div className="min-w-0">
         <div className="text-[13px] font-medium text-[var(--text)]">{title}</div>
@@ -37,7 +37,7 @@ export function SettingRow({
           <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">{description}</div>
         )}
       </div>
-      <div className="shrink-0 flex items-center gap-2">{children}</div>
+      <div className="flex flex-wrap items-center justify-end gap-2 max-w-full">{children}</div>
     </div>
   );
 }

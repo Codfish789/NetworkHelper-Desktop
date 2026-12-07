@@ -37,16 +37,27 @@ export function DiagnosticsTab({
   const [freshProbe, setFreshProbe] = useState(false);
   const [speedTest, setSpeedTest] = useState(false);
   const [dnsDomain, setDnsDomain] = useState("");
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+
+  const isBusy = (key: string) => busyKeys.has(key);
 
   const run = async (key: string, fn: () => Promise<void>) => {
-    setBusy(key);
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
     try {
       await fn();
     } catch {
       // error toast already surfaced by caller
     } finally {
-      setBusy(null);
+      setBusyKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
@@ -81,7 +92,7 @@ export function DiagnosticsTab({
             size="sm"
             icon={<Play className="w-3.5 h-3.5" />}
             disabled={jobRunning}
-            loading={busy === "probe"}
+            loading={isBusy("probe")}
             onClick={() => void run("probe", () => onRunProbe(freshProbe, speedTest))}
           >
             {t("common.probe")}
@@ -91,7 +102,7 @@ export function DiagnosticsTab({
             size="sm"
             icon={<HeartPulse className="w-3.5 h-3.5" />}
             disabled={jobRunning}
-            loading={busy === "health"}
+            loading={isBusy("health")}
             onClick={() => void run("health", onRunHealth)}
           >
             {t("activity.healthCheck")}
@@ -100,7 +111,7 @@ export function DiagnosticsTab({
             variant="secondary"
             size="sm"
             icon={<Stethoscope className="w-3.5 h-3.5" />}
-            loading={busy === "doctor"}
+            loading={isBusy("doctor")}
             onClick={() => void run("doctor", onRunCheckup)}
           >
             {t("activity.runCheckup")}
@@ -257,7 +268,7 @@ export function DiagnosticsTab({
                 size="sm"
                 icon={<Globe className="w-3.5 h-3.5" />}
                 disabled={jobRunning}
-                loading={busy === "dns"}
+                loading={isBusy("dns")}
                 onClick={() =>
                   void run("dns", () => onTestDns(dnsDomain.trim() || undefined))
                 }

@@ -49,31 +49,30 @@ pub(crate) fn extract_apply_outcome_issue(outcome: &serde_json::Value) -> Option
     if !failed && !partial {
         return None;
     }
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(err) = outcome
-        .get("error")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(err.to_string());
-    }
-    if let Some(warnings) = outcome.get("warnings").and_then(|v| v.as_array()) {
-        for w in warnings {
-            if let Some(s) = w.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                parts.push(s.to_string());
-            }
-        }
-    }
-    if parts.is_empty() {
-        if let Some(msg) = outcome
-            .get("message")
+    fn push_unique(parts: &mut Vec<String>, val: Option<&serde_json::Value>) {
+        if let Some(s) = val
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            parts.push(msg.to_string());
+            if !parts.iter().any(|existing| existing == s) {
+                parts.push(s.to_string());
+            }
         }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    push_unique(&mut parts, outcome.get("hostsError"));
+    push_unique(&mut parts, outcome.get("flushError"));
+    push_unique(&mut parts, outcome.pointer("/flush/error"));
+    push_unique(&mut parts, outcome.get("stateError"));
+    push_unique(&mut parts, outcome.get("error"));
+    if let Some(warnings) = outcome.get("warnings").and_then(|v| v.as_array()) {
+        for w in warnings {
+            push_unique(&mut parts, Some(w));
+        }
+    }
+    if parts.is_empty() {
+        push_unique(&mut parts, outcome.get("message"));
     }
     if !parts.is_empty() {
         return Some(parts.join("; "));
@@ -286,5 +285,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(partial, "DNS flush skipped");
+
+        // Core v1 ApplyOutcome nested flush.error, stateError, hostsError, and deduplication
+        let nested_flush = extract_apply_outcome_issue(&serde_json::json!({
+            "success": true,
+            "partialSuccess": true,
+            "flush": { "error": "ipconfig /flushdns timed out" },
+            "stateError": "persist state.json failed"
+        }))
+        .unwrap();
+        assert_eq!(
+            nested_flush,
+            "ipconfig /flushdns timed out; persist state.json failed"
+        );
+
+        let deduped = extract_apply_outcome_issue(&serde_json::json!({
+            "success": false,
+            "hostsError": "hosts locked",
+            "flushError": "dns fail",
+            "flush": { "error": "dns fail" }
+        }))
+        .unwrap();
+        assert_eq!(deduped, "hosts locked; dns fail");
     }
 }

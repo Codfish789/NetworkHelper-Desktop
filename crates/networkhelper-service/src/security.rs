@@ -39,6 +39,7 @@ pub fn is_networkhelper_owned_path(path: &Path) -> bool {
 /// Computes the ordered parent-to-child list of directory segments that belong to NetworkHelper
 /// (starting at the first `NetworkHelper*` component, plus any newly created directories and the leaf)
 /// so ownership reclamation and protected DACLs/permissions harden every owned parent directory.
+#[cfg(test)]
 pub fn owned_hardening_segments(path: &Path, created_segments: &[PathBuf]) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut current = PathBuf::new();
@@ -1170,11 +1171,24 @@ pub mod win {
 
 #[cfg(unix)]
 pub mod unix_sec {
-    use super::{is_trusted_peer_executable, PeerProcessInfo};
+    use super::{apply_unix_metadata_if_drifted, is_trusted_peer_executable, PeerProcessInfo};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::io::RawFd;
     use std::path::{Path, PathBuf};
+
+    struct OwnedFd(RawFd);
+
+    impl Drop for OwnedFd {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
 
     pub fn current_euid() -> u32 {
         unsafe { libc::geteuid() }
@@ -1262,6 +1276,74 @@ pub mod unix_sec {
         None
     }
 
+    #[inline]
+    fn mode_to_u32(mode: libc::mode_t) -> u32 {
+        #[allow(clippy::unnecessary_cast)]
+        {
+            mode as u32
+        }
+    }
+
+    fn open_nofollow_verified(
+        path: &Path,
+        expect_dir: Option<bool>,
+    ) -> Result<(OwnedFd, libc::stat), String> {
+        let cstr = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| format!("invalid path with NUL: {}", path.display()))?;
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if expect_dir == Some(true) {
+            flags |= libc::O_DIRECTORY;
+        } else {
+            flags |= libc::O_NONBLOCK;
+        }
+        let fd = unsafe { libc::open(cstr.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(format!(
+                "open(O_NOFOLLOW, {}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let owned = OwnedFd(fd);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(owned.0, &mut st) } != 0 {
+            return Err(format!(
+                "fstat({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFDIR {
+            if expect_dir == Some(false) {
+                return Err(format!(
+                    "refusing directory where regular file expected: {}",
+                    path.display()
+                ));
+            }
+        } else if kind == libc::S_IFREG {
+            if expect_dir == Some(true) {
+                return Err(format!(
+                    "refusing regular file where directory expected: {}",
+                    path.display()
+                ));
+            }
+            if st.st_nlink > 1 {
+                return Err(format!(
+                    "refusing hardlinked file {} (links={})",
+                    path.display(),
+                    st.st_nlink
+                ));
+            }
+        } else {
+            return Err(format!(
+                "refusing non-regular/symlink filesystem entry {}",
+                path.display()
+            ));
+        }
+        Ok((owned, st))
+    }
+
     pub fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<(), String> {
         let cstr = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| format!("invalid path with NUL: {}", path.display()))?;
@@ -1278,12 +1360,105 @@ pub mod unix_sec {
         Ok(())
     }
 
+    /// Applies mode strictly via an `O_NOFOLLOW`-verified file descriptor (never follows symlinks
+    /// and rejects hardlinked regular files).
+    #[allow(dead_code)]
     pub fn chmod_path(path: &Path, mode: u32) -> Result<(), String> {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod({:o}, {}): {}", mode, path.display(), e))
+        let (fd, _st) = open_nofollow_verified(path, None)?;
+        fchmod_fd(fd.0, mode)
     }
 
-    pub fn fchmod_fd(fd: std::os::unix::io::RawFd, mode: u32) -> Result<(), String> {
+    /// Hardens a regular file or directory via a single `O_NOFOLLOW`-verified descriptor, running
+    /// `fchown` FIRST (when `target_owner` is specified and drifted) and `fchmod` SECOND.
+    pub fn harden_path_fd(
+        path: &Path,
+        expect_dir: Option<bool>,
+        target_mode: u32,
+        target_owner: Option<(u32, u32)>,
+    ) -> Result<(), String> {
+        let (fd, st) = open_nofollow_verified(path, expect_dir)?;
+        if let Some((uid, gid)) = target_owner {
+            if st.st_uid != uid || st.st_gid != gid {
+                fchown_fd(fd.0, uid, gid)?;
+            }
+        }
+        if (mode_to_u32(st.st_mode) & 0o777) != target_mode {
+            fchmod_fd(fd.0, target_mode)?;
+        }
+        Ok(())
+    }
+
+    /// Hardens a directory via an `O_NOFOLLOW | O_DIRECTORY` descriptor only when owner/mode
+    /// drifted (preserving read-only `ProtectSystem=strict` compliant ancestors), running
+    /// `fchown(0, 0)` strictly before `fchmod(target_mode)`.
+    pub fn harden_dir_fd_if_drifted(
+        path: &Path,
+        target_mode: u32,
+        is_root: bool,
+    ) -> Result<(), String> {
+        let (fd, st) = open_nofollow_verified(path, Some(true))?;
+        apply_unix_metadata_if_drifted(
+            mode_to_u32(st.st_mode),
+            target_mode,
+            st.st_uid,
+            st.st_gid,
+            is_root,
+            |m| fchmod_fd(fd.0, m),
+            |u, g| fchown_fd(fd.0, u, g),
+        )
+    }
+
+    /// Hardens a regular non-hardlinked file via an `O_NOFOLLOW` descriptor only when owner/mode
+    /// drifted, running `fchown(0, 0)` strictly before `fchmod(file_mode)`.
+    pub fn harden_file_fd_if_drifted(
+        path: &Path,
+        admin_private: bool,
+        is_root: bool,
+    ) -> Result<(), String> {
+        let (fd, st) = open_nofollow_verified(path, Some(false))?;
+        let current_mode = mode_to_u32(st.st_mode);
+        let file_mode = if admin_private {
+            0o600
+        } else if (current_mode & 0o100) != 0 {
+            0o755
+        } else {
+            0o644
+        };
+        apply_unix_metadata_if_drifted(
+            current_mode,
+            file_mode,
+            st.st_uid,
+            st.st_gid,
+            is_root,
+            |m| fchmod_fd(fd.0, m),
+            |u, g| fchown_fd(fd.0, u, g),
+        )
+    }
+
+    /// Hardens a bound Unix domain socket inside an already-locked parent directory (POSIX forbids
+    /// `open(2)` on `S_IFSOCK`): verifies `symlink_metadata` is a real socket, runs `lchown` FIRST,
+    /// then applies permissions.
+    pub fn harden_unix_socket_path(
+        sock_path: &Path,
+        target_owner: Option<(u32, u32)>,
+        mode: u32,
+    ) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(sock_path)
+            .map_err(|e| format!("stat socket {}: {}", sock_path.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(format!(
+                "refusing symlink or non-socket at {}",
+                sock_path.display()
+            ));
+        }
+        if let Some((uid, gid)) = target_owner {
+            chown_path(sock_path, uid, gid)?;
+        }
+        std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod({:o}, {}): {}", mode, sock_path.display(), e))
+    }
+
+    pub fn fchmod_fd(fd: RawFd, mode: u32) -> Result<(), String> {
         let rc = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
         if rc != 0 {
             return Err(format!(
@@ -1296,7 +1471,7 @@ pub mod unix_sec {
         Ok(())
     }
 
-    pub fn fchown_fd(fd: std::os::unix::io::RawFd, uid: u32, gid: u32) -> Result<(), String> {
+    pub fn fchown_fd(fd: RawFd, uid: u32, gid: u32) -> Result<(), String> {
         let rc = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
         if rc != 0 {
             return Err(format!(
@@ -1421,31 +1596,47 @@ where
 {
     let (needs_chmod, needs_chown) =
         unix_harden_needed(current_mode, target_mode, current_uid, current_gid, is_root);
-    if needs_chmod {
-        chmod_fn(target_mode)?;
-    }
+    // Reclaim ownership FIRST so a non-root previous owner cannot mutate permissions before chmod.
     if needs_chown {
         chown_fn(0, 0)?;
+    }
+    if needs_chmod {
+        chmod_fn(target_mode)?;
     }
     Ok(())
 }
 
 /// Rejects symlinks/reparse points across the ancestor chain, creates missing segments safely,
 /// and enforces hardened ownership + protected ACLs/permissions on EVERY owned segment in the
-/// `NetworkHelper` directory tree (e.g., `C:\ProgramData\NetworkHelper` AND `\core`,
-/// `C:\Program Files\NetworkHelper` AND `\bin`) as well as any newly created directories.
+/// `NetworkHelper` directory tree IMMEDIATELY parent-before-child inside the component walk loop
+/// (e.g., `C:\ProgramData\NetworkHelper` BEFORE creating or traversing `\core`,
+/// `C:\Program Files\NetworkHelper` BEFORE creating or traversing `\bin`).
 pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     win::verify_no_reparse_ancestors(path)?;
 
-    // Create missing directories component-by-component so we never traverse through an existing symlink.
+    #[cfg(target_os = "windows")]
+    let win_elevated = win::is_process_elevated();
+    #[cfg(unix)]
+    let unix_mode = if admin_private { 0o700 } else { 0o755 };
+    #[cfg(unix)]
+    let unix_is_root = unix_sec::current_euid() == 0;
+
+    // Create/verify component-by-component and lock down each owned/created parent IMMEDIATELY
+    // before creating or entering any child segment (closing parent-before-child TOCTOU).
     let mut current = PathBuf::new();
-    let mut created_segments: Vec<PathBuf> = Vec::new();
+    let mut inside_owned_tree = false;
     for comp in path.components() {
         current.push(comp);
         if current.parent().is_none() {
             continue;
         }
+        if let Component::Normal(name) = comp {
+            if is_networkhelper_owned_component(name) {
+                inside_owned_tree = true;
+            }
+        }
+        let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -1480,49 +1671,27 @@ pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String>
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current)
                     .map_err(|ce| format!("create dir {}: {}", current.display(), ce))?;
-                created_segments.push(current.clone());
+                created_now = true;
             }
             Err(e) => {
                 return Err(format!("stat dir {}: {}", current.display(), e));
             }
         }
-    }
 
-    let segments_to_harden = owned_hardening_segments(path, &created_segments);
-
-    #[cfg(target_os = "windows")]
-    {
-        if win::is_process_elevated() {
-            for seg in &segments_to_harden {
+        let is_leaf = current == path;
+        if inside_owned_tree || created_now || is_leaf {
+            #[cfg(target_os = "windows")]
+            if win_elevated {
                 if admin_private {
-                    win::apply_admin_private_acl(seg)?;
+                    win::apply_admin_private_acl(&current)?;
                 } else {
-                    win::apply_install_readonly_acl(seg)?;
+                    win::apply_install_readonly_acl(&current)?;
                 }
             }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let mode = if admin_private { 0o700 } else { 0o755 };
-        let is_root = unix_sec::current_euid() == 0;
-        for seg in &segments_to_harden {
-            // Inspect existing metadata first so read-only compliant ancestors under systemd
-            // `ProtectSystem=strict` (e.g. `/var/lib/networkhelper-service` already `0700 root:root`)
-            // never fail with `EROFS`, while drifted mode/owner still fails closed.
-            let meta = std::fs::symlink_metadata(seg)
-                .map_err(|e| format!("stat dir {}: {}", seg.display(), e))?;
-            apply_unix_metadata_if_drifted(
-                meta.mode(),
-                mode,
-                meta.uid(),
-                meta.gid(),
-                is_root,
-                |m| unix_sec::chmod_path(seg, m),
-                |u, g| unix_sec::chown_path(seg, u, g),
-            )?;
+            #[cfg(unix)]
+            {
+                unix_sec::harden_dir_fd_if_drifted(&current, unix_mode, unix_is_root)?;
+            }
         }
     }
 
@@ -1580,43 +1749,12 @@ fn harden_owned_subtree_recursive(root: &Path, admin_private: bool) -> Result<()
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::MetadataExt;
                 if meta.is_dir() {
                     let dir_mode = if admin_private { 0o700 } else { 0o755 };
-                    apply_unix_metadata_if_drifted(
-                        meta.mode(),
-                        dir_mode,
-                        meta.uid(),
-                        meta.gid(),
-                        unix_is_root,
-                        |m| unix_sec::chmod_path(&child, m),
-                        |u, g| unix_sec::chown_path(&child, u, g),
-                    )?;
+                    unix_sec::harden_dir_fd_if_drifted(&child, dir_mode, unix_is_root)?;
                     stack.push((child, depth + 1));
                 } else if meta.is_file() {
-                    if meta.nlink() > 1 {
-                        return Err(format!(
-                            "refusing hardlinked file inside secured directory {} (links={})",
-                            child.display(),
-                            meta.nlink()
-                        ));
-                    }
-                    let file_mode = if admin_private {
-                        0o600
-                    } else if (meta.mode() & 0o100) != 0 {
-                        0o755
-                    } else {
-                        0o644
-                    };
-                    apply_unix_metadata_if_drifted(
-                        meta.mode(),
-                        file_mode,
-                        meta.uid(),
-                        meta.gid(),
-                        unix_is_root,
-                        |m| unix_sec::chmod_path(&child, m),
-                        |u, g| unix_sec::chown_path(&child, u, g),
-                    )?;
+                    unix_sec::harden_file_fd_if_drifted(&child, admin_private, unix_is_root)?;
                 } else {
                     return Err(format!(
                         "refusing non-regular file inside secured directory {}",
@@ -1900,5 +2038,29 @@ mod tests {
             |_, _| Err("EROFS".into()),
         );
         assert!(non_root_ok.is_ok());
+    }
+
+    #[test]
+    fn unix_harden_runs_chown_strictly_before_chmod_when_both_drifted() {
+        let order = std::cell::RefCell::new(Vec::<&'static str>::new());
+        let res = apply_unix_metadata_if_drifted(
+            0o40777,
+            0o700,
+            1000,
+            1000,
+            true,
+            |mode| {
+                assert_eq!(mode, 0o700);
+                order.borrow_mut().push("chmod");
+                Ok(())
+            },
+            |uid, gid| {
+                assert_eq!((uid, gid), (0, 0));
+                order.borrow_mut().push("chown");
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(*order.borrow(), vec!["chown", "chmod"]);
     }
 }

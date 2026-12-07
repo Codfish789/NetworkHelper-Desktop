@@ -43,5 +43,5 @@
 - **严格职责分离**：`NetworkHelper-Desktop` 内部不包含任何网络请求、DNS 探测、TLS/SNI 代理或 Hosts 文件解析逻辑；所有核心引擎任务均通过 Control API v1 委派给 `NetworkHelper-Core` 执行。
 - **WebView 零密钥暴露**：核心 Bearer 令牌仅保留在 Rust 后端内存中，特权服务/侧车安装及端点覆写命令绝不暴露至 WebView IPC 表面。
 - **极简 5 页面工作流**：界面严格限定为**首页**（`Home`）、**规则**（`Rules`）、**代理**（`Proxy`）、**活动**（`Activity`）与**设置**（`Settings`）；平台安装程序与 `ServiceBridge` 透明地管理内置 `networkhelper-service` 与侧车进程的完整生命周期。
-- **服务优先与提权侧车收束**：`ServiceBridge::ensure_engine_ready` 优先连接经操作系统认证的 SYSTEM/root 服务，再考虑通过文件发现的用户模式端点。如果桌面端在 Windows 上以管理员权限启动并回退至侧车模式，会将核心进程严格收束为 `--mode service --data-dir <ProgramData\NetworkHelper\core>`（绝不针对 `%APPDATA%` 使用 `--mode user`），并将 WebView2 浏览器数据隔离至 `C:\ProgramData\NetworkHelper-WebView`。
+- **服务优先与提权侧车收束**：`ServiceBridge::ensure_engine_ready` 优先连接经操作系统认证的 SYSTEM/root 服务，再考虑通过文件发现的用户模式端点。如果桌面端在 Windows 上以管理员权限启动，会将 WebView2 浏览器配置按用户隔离至 `C:\ProgramData\NetworkHelper-WebView\<user_sid>`，将桌面端日志与更新暂存路由至仅管理员可访问的 `C:\ProgramData\NetworkHelper\desktop-logs` 与 `C:\ProgramData\NetworkHelper\updates`，并将任何回退侧车严格收束为 `--mode service --data-dir <ProgramData\NetworkHelper\core>`（绝不针对 `%APPDATA%` 使用 `--mode user`）。
 - **整洁的托盘与守护进程生命周期**：关闭桌面 GUI 窗口时仅隐藏至系统托盘，不会终止由系统服务托管的 `NetworkHelper-Core` 实例；而在用户侧车模式下，应用退出时子进程会干净终止。

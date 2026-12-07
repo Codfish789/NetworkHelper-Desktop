@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowDownToLine, Play, RefreshCw, Zap } from "lucide-react";
+import { AlertTriangle, ArrowDownToLine, Loader2, Play, RefreshCw, Zap } from "lucide-react";
 import type {
   AccentPreset,
   CoreSnapshot,
@@ -596,8 +596,13 @@ export function SettingsPage({
                 variant="danger"
                 size="sm"
                 className="!bg-[var(--danger)] !text-white hover:brightness-110"
-                icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
-                loading={updateInstalling}
+                icon={
+                  updateInstalling ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  ) : (
+                    <ArrowDownToLine className="w-3.5 h-3.5" />
+                  )
+                }
                 disabled={updateChecking}
                 onClick={onOpenUpdateDownload}
               >
@@ -621,7 +626,7 @@ export function SettingsPage({
         <h2 className="px-1 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--muted)]">
           {t("settings.sectionAbout")}
         </h2>
-        <Card className="p-5 flex items-center justify-between gap-4">
+        <Card className="p-5 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shrink-0 transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] hover:scale-105 hover:rotate-3">
               <Zap className="w-5 h-5" strokeWidth={2.2} />

@@ -511,10 +511,13 @@ fn finalize_temp_file(tmp: &Path, dst: &Path, admin_private: bool) -> Result<(),
     #[cfg(unix)]
     {
         let mode = if admin_private { 0o600 } else { 0o755 };
-        crate::security::unix_sec::chmod_path(tmp, mode).map_err(ManifestError::Integrity)?;
-        if crate::security::unix_sec::current_euid() == 0 {
-            crate::security::unix_sec::chown_path(tmp, 0, 0).map_err(ManifestError::Integrity)?;
-        }
+        let owner = if crate::security::unix_sec::current_euid() == 0 {
+            Some((0, 0))
+        } else {
+            None
+        };
+        crate::security::unix_sec::harden_path_fd(tmp, Some(false), mode, owner)
+            .map_err(ManifestError::Integrity)?;
     }
     #[cfg(target_os = "windows")]
     {
@@ -580,10 +583,12 @@ fn apply_installed_binary_acl(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        crate::security::unix_sec::chmod_path(path, 0o755)?;
-        if crate::security::unix_sec::current_euid() == 0 {
-            crate::security::unix_sec::chown_path(path, 0, 0)?;
-        }
+        let owner = if crate::security::unix_sec::current_euid() == 0 {
+            Some((0, 0))
+        } else {
+            None
+        };
+        crate::security::unix_sec::harden_path_fd(path, Some(false), 0o755, owner)?;
     }
     Ok(())
 }

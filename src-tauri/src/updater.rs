@@ -34,7 +34,7 @@ const DOWNLOAD_CHUNK_TIMEOUT_SECS: u64 = 45;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-struct UpdateBusyGuard;
+pub(crate) struct UpdateBusyGuard;
 
 impl UpdateBusyGuard {
     fn acquire() -> Result<Self, String> {
@@ -707,17 +707,33 @@ pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
     })
 }
 
-fn updates_dir() -> PathBuf {
+fn updates_dir_for(elevated_windows: bool) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if elevated_windows {
+        return networkhelper_service_protocol::default_elevated_updates_dir();
+    }
+    let _ = elevated_windows;
     desktop_app_local_data_dir().join("updates")
+}
+
+fn updates_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let elevated = crate::service_bridge::is_process_elevated();
+    #[cfg(not(target_os = "windows"))]
+    let elevated = false;
+    updates_dir_for(elevated)
 }
 
 #[cfg(target_os = "windows")]
 mod update_fs {
+    use super::{ct_eq_bytes, MAX_INSTALLER_BYTES};
+    use sha2::{Digest, Sha256};
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
+    use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::ptr::null;
     use windows_sys::Win32::Foundation::{
@@ -727,8 +743,8 @@ mod update_fs {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
     };
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -816,7 +832,7 @@ mod update_fs {
         }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-            || info.nNumberOfLinks > 1
+            || info.nNumberOfLinks != 1
         {
             return Err(format!(
                 "refusing reparse or hardlinked update file {}",
@@ -832,9 +848,12 @@ mod update_fs {
             std::fs::remove_file(path)
                 .map_err(|e| format!("remove stale partial download {}: {}", path.display(), e))?;
         }
+        // Exclusive share_mode(0) prevents any concurrent process from reading, writing, or
+        // deleting the `.part` file while the installer is streaming to disk.
         let file = OpenOptions::new()
             .create_new(true)
             .write(true)
+            .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .map_err(|e| format!("create update file {}: {}", path.display(), e))?;
@@ -848,11 +867,88 @@ mod update_fs {
         }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
             || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-            || info.nNumberOfLinks > 1
+            || info.nNumberOfLinks != 1
         {
             return Err(format!("refusing unsafe update file {}", path.display()));
         }
         Ok(file)
+    }
+
+    /// Opens `final_path` with `FILE_SHARE_READ` ONLY (blocking concurrent writes and deletes) +
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`, verifies via `GetFileInformationByHandle` that it is a
+    /// non-reparse regular file with `nNumberOfLinks == 1`, computes and verifies SHA-256 directly
+    /// from that open file handle in constant time, and returns the open read-locked `File` handle
+    /// so the caller can hold it across `ShellExecuteW` until launch returns.
+    pub fn open_and_verify_final_installer(
+        path: &Path,
+        expected_sha256: &str,
+    ) -> Result<(File, String), String> {
+        verify_no_reparse_ancestors(path)?;
+        let wide = to_wide_null(path.as_os_str());
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        };
+        if raw == 0 || raw == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "open verified installer {} failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut file = unsafe { File::from_raw_handle(raw as *mut std::ffi::c_void) };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+            return Err(format!(
+                "GetFileInformationByHandle({}) failed: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || info.nNumberOfLinks != 1
+        {
+            return Err(format!(
+                "refusing reparse, directory, or hardlinked installer {} (links={})",
+                path.display(),
+                info.nNumberOfLinks
+            ));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_read: u64 = 0;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read verified installer {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > MAX_INSTALLER_BYTES {
+                return Err("verified installer exceeded 200 MiB safety limit".into());
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if !ct_eq_bytes(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+            return Err(format!(
+                "post-rename SHA-256 verification failed for '{}' (expected {}, got {})",
+                path.display(),
+                expected_sha256,
+                actual_sha256
+            ));
+        }
+        Ok((file, actual_sha256))
     }
 
     pub fn set_private_dir_perms(dir: &Path) {
@@ -862,8 +958,13 @@ mod update_fs {
 
 #[cfg(unix)]
 mod update_fs {
+    use super::{ct_eq_bytes, MAX_INSTALLER_BYTES};
+    use sha2::{Digest, Sha256};
+    use std::ffi::CString;
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
 
@@ -906,7 +1007,7 @@ mod update_fs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(format!("stat {}: {}", path.display(), e)),
         };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
             return Err(format!(
                 "refusing symlink or hardlinked update file {}",
                 path.display()
@@ -925,13 +1026,13 @@ mod update_fs {
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)
             .map_err(|e| format!("create update file {}: {}", path.display(), e))?;
         let meta = file
             .metadata()
             .map_err(|e| format!("fstat {}: {}", path.display(), e))?;
-        if !meta.is_file() || meta.nlink() > 1 {
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(format!("refusing unsafe update file {}", path.display()));
         }
         unsafe {
@@ -940,8 +1041,78 @@ mod update_fs {
         Ok(file)
     }
 
+    pub fn open_and_verify_final_installer(
+        path: &Path,
+        expected_sha256: &str,
+    ) -> Result<(File, String), String> {
+        verify_no_reparse_ancestors(path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| format!("open verified installer {}: {}", path.display(), e))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("fstat verified installer {}: {}", path.display(), e))?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(format!(
+                "refusing non-regular or hardlinked installer {} (links={})",
+                path.display(),
+                meta.nlink()
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_read: u64 = 0;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("read verified installer {}: {}", path.display(), e))?;
+            if n == 0 {
+                break;
+            }
+            total_read = total_read.saturating_add(n as u64);
+            if total_read > MAX_INSTALLER_BYTES {
+                return Err("verified installer exceeded 200 MiB safety limit".into());
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual_sha256 = hex::encode(hasher.finalize());
+        if !ct_eq_bytes(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+            return Err(format!(
+                "post-rename SHA-256 verification failed for '{}' (expected {}, got {})",
+                path.display(),
+                expected_sha256,
+                actual_sha256
+            ));
+        }
+        Ok((file, actual_sha256))
+    }
+
+    /// Applies `0700` permissions strictly via an `O_NOFOLLOW | O_DIRECTORY` descriptor (never follows symlinks).
     pub fn set_private_dir_perms(dir: &Path) {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let Ok(cstr) = CString::new(dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        let fd = unsafe {
+            libc::open(
+                cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        {
+            unsafe {
+                let _ = libc::fchmod(fd, 0o700);
+            }
+        }
+        unsafe {
+            libc::close(fd);
+        }
     }
 }
 
@@ -953,6 +1124,12 @@ fn ensure_private_updates_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+
+    #[cfg(target_os = "windows")]
+    if crate::service_bridge::is_process_elevated() {
+        return networkhelper_service_protocol::win_hardening::ensure_admin_private_dir(dir, true);
+    }
+
     update_fs::verify_no_reparse_ancestors(dir)?;
 
     let mut cur = PathBuf::new();
@@ -961,6 +1138,7 @@ fn ensure_private_updates_dir(dir: &Path) -> Result<(), String> {
         if cur.parent().is_none() {
             continue;
         }
+        let mut created_now = false;
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || update_fs::is_reparse_point_if_exists(&cur)? {
@@ -986,11 +1164,14 @@ fn ensure_private_updates_dir(dir: &Path) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&cur)
                     .map_err(|ce| format!("create dir {}: {}", cur.display(), ce))?;
+                created_now = true;
             }
             Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
         }
+        if created_now || cur == dir {
+            update_fs::set_private_dir_perms(&cur);
+        }
     }
-    update_fs::set_private_dir_perms(dir);
     Ok(())
 }
 
@@ -1010,9 +1191,80 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded_bytes: u64, total_byte
 }
 
 #[cfg(target_os = "windows")]
+fn resolve_windows_system32_dir_from(
+    sys_dir: Option<&std::ffi::OsStr>,
+    system_root: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let parse_safe_win_dir = |raw: &std::ffi::OsStr| -> Option<PathBuf> {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        let is_win_abs = p.is_absolute()
+            || (trimmed.len() >= 3
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':'
+                && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
+        let has_parent = p.components().any(|c| matches!(c, Component::ParentDir))
+            || trimmed.split(['\\', '/']).any(|seg| seg == "..");
+        let safe_prefix = !trimmed.starts_with(r"\\") && !trimmed.starts_with("//");
+        if !is_win_abs || has_parent || !safe_prefix {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        if reject_unsafe_path_prefix(&p).is_err() {
+            return None;
+        }
+        Some(p)
+    };
+
+    if let Some(sys) = sys_dir.and_then(parse_safe_win_dir) {
+        return Some(sys);
+    }
+    if let Some(root) = system_root.and_then(parse_safe_win_dir) {
+        let trimmed = root.to_string_lossy();
+        return Some(PathBuf::from(format!(
+            r"{}\System32",
+            trimmed.trim_end_matches(['\\', '/'])
+        )));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_system32_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let api_dir = if len > 0 && len < buf.len() {
+        Some(OsString::from_wide(&buf[..len]))
+    } else {
+        None
+    };
+    let env_root = std::env::var_os("SystemRoot");
+    let cand = resolve_windows_system32_dir_from(api_dir.as_deref(), env_root.as_deref())?;
+    if update_fs::is_reparse_point_if_exists(&cand).unwrap_or(true) {
+        return None;
+    }
+    if std::fs::symlink_metadata(&cand)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+    {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn launch_verified_installer(
     verified_path: &Path,
-    updates_parent: &Path,
+    _updates_parent: &Path,
     silent: bool,
 ) -> Result<(bool, bool), String> {
     use std::ffi::OsStr;
@@ -1027,7 +1279,9 @@ fn launch_verified_installer(
 
     let verb = wide_null(OsStr::new("open"));
     let file = wide_null(verified_path.as_os_str());
-    let dir = wide_null(updates_parent.as_os_str());
+    // Pass System32 (never the writable updates directory) as lpDirectory to eliminate CWD DLL planting.
+    let safe_cwd_wide = resolve_windows_system32_dir().map(|d| wide_null(d.as_os_str()));
+    let dir_ptr = safe_cwd_wide.as_ref().map_or(null(), |v| v.as_ptr());
     let silent_arg = wide_null(OsStr::new("/S"));
     let params_ptr = if silent { silent_arg.as_ptr() } else { null() };
 
@@ -1037,7 +1291,7 @@ fn launch_verified_installer(
             verb.as_ptr(),
             file.as_ptr(),
             params_ptr,
-            dir.as_ptr(),
+            dir_ptr,
             SW_SHOWNORMAL,
         )
     };
@@ -1075,6 +1329,17 @@ fn launch_verified_installer(
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn resolve_linux_xdg_open_bin() -> &'static str {
+    if Path::new("/usr/bin/xdg-open").is_file() {
+        "/usr/bin/xdg-open"
+    } else if Path::new("/bin/xdg-open").is_file() {
+        "/bin/xdg-open"
+    } else {
+        "xdg-open"
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn launch_verified_installer(
     _verified_path: &Path,
     updates_parent: &Path,
@@ -1083,7 +1348,7 @@ fn launch_verified_installer(
     use std::process::{Command, Stdio};
     // On Linux, safely reveal the verified installer in the user's file manager rather than
     // blindly executing downloaded package files.
-    Command::new("xdg-open")
+    Command::new(resolve_linux_xdg_open_bin())
         .arg(updates_parent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1101,14 +1366,17 @@ fn launch_verified_installer(
 
 /// Re-fetches official GitHub release metadata, enforces fail-closed SHA-256 verification
 /// from `SHA256SUMS*.txt`, streams the installer into a private non-reparse directory while
-/// emitting live `update-progress` events, verifies the SHA-256 digest in constant time,
-/// and launches the verified installer safely.
-pub async fn download_and_install_update(
+/// emitting live `update-progress` events, verifies the SHA-256 digest in constant time on an
+/// open read-locked file handle (held open across installer launch), and launches safely.
+///
+/// Returns `Some(UpdateBusyGuard)` alongside the result when `should_exit` is true so the caller
+/// keeps `UPDATE_IN_PROGRESS` asserted through the delayed shutdown window.
+pub(crate) async fn download_and_install_update(
     app: &AppHandle,
     expected_version: Option<&str>,
     silent: bool,
-) -> Result<UpdateInstallResult, String> {
-    let _busy = UpdateBusyGuard::acquire()?;
+) -> Result<(UpdateInstallResult, Option<UpdateBusyGuard>), String> {
+    let busy = UpdateBusyGuard::acquire()?;
     let current = current_app_version();
     let client = build_github_client()?;
 
@@ -1186,7 +1454,7 @@ pub async fn download_and_install_update(
     };
     emit_progress(app, "downloading", 0, expected_total);
 
-    let download_res: Result<String, String> = async {
+    let download_res: Result<(std::fs::File, String, u64), String> = async {
         let resp = tokio::time::timeout(
             Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
             client.get(download_url).send(),
@@ -1255,11 +1523,11 @@ pub async fn download_and_install_update(
             downloaded,
             total_bytes.or(Some(downloaded)),
         );
-        let actual_sha256 = hex::encode(hasher.finalize());
-        if !ct_eq_bytes(actual_sha256.as_bytes(), expected_sha256.as_bytes()) {
+        let stream_sha256 = hex::encode(hasher.finalize());
+        if !ct_eq_bytes(stream_sha256.as_bytes(), expected_sha256.as_bytes()) {
             return Err(format!(
                 "SHA-256 verification failed for '{}' (expected {}, got {})",
-                sanitized_name, expected_sha256, actual_sha256
+                sanitized_name, expected_sha256, stream_sha256
             ));
         }
 
@@ -1276,13 +1544,17 @@ pub async fn download_and_install_update(
                 e
             )
         })?;
-        let _ = update_fs::verify_existing_safe_regular_file(&final_path)?;
-        Ok(actual_sha256)
+        // Re-open `final_path` strictly read-locked (`FILE_SHARE_READ` only on Windows,
+        // `O_NOFOLLOW` on Unix), verify handle metadata (`nNumberOfLinks == 1`, non-reparse),
+        // and re-hash directly from that open handle to eliminate post-rename TOCTOU.
+        let (verified_handle, verified_sha256) =
+            update_fs::open_and_verify_final_installer(&final_path, &expected_sha256)?;
+        Ok((verified_handle, verified_sha256, downloaded))
     }
     .await;
 
-    let actual_sha256 = match download_res {
-        Ok(digest) => digest,
+    let (verified_handle, actual_sha256, downloaded_bytes) = match download_res {
+        Ok(ok) => ok,
         Err(err) => {
             let _ = std::fs::remove_file(&part_path);
             warn!(error = %err, "Update download/verification failed; removed partial file");
@@ -1290,8 +1562,12 @@ pub async fn download_and_install_update(
         }
     };
 
-    emit_progress(app, "installing", asset.size, Some(asset.size));
-    let (launched, should_exit) = launch_verified_installer(&final_path, &dir, silent)?;
+    emit_progress(app, "installing", downloaded_bytes, Some(downloaded_bytes));
+    // Keep `verified_handle` open (blocking writes & deletes on Windows) across installer launch!
+    let launch_res = launch_verified_installer(&final_path, &dir, silent);
+    drop(verified_handle);
+    let (launched, should_exit) = launch_res?;
+
     info!(
         repo = OFFICIAL_GITHUB_REPO,
         version = %latest,
@@ -1301,14 +1577,18 @@ pub async fn download_and_install_update(
         "Verified update installer launched"
     );
 
-    Ok(UpdateInstallResult {
-        version: latest,
-        asset_name: sanitized_name,
-        sha256: actual_sha256,
-        installer_path: final_path.to_string_lossy().to_string(),
-        launched,
-        should_exit,
-    })
+    let exit_guard = if should_exit { Some(busy) } else { None };
+    Ok((
+        UpdateInstallResult {
+            version: latest,
+            asset_name: sanitized_name,
+            sha256: actual_sha256,
+            installer_path: final_path.to_string_lossy().to_string(),
+            launched,
+            should_exit,
+        },
+        exit_guard,
+    ))
 }
 
 #[cfg(test)]
@@ -1495,5 +1775,129 @@ mod tests {
         assert!(sanitize_download_filename("payload.sh").is_err());
         assert!(sanitize_download_filename("evil\n.exe").is_err());
         assert!(sanitize_download_filename("").is_err());
+    }
+
+    #[test]
+    fn update_busy_guard_prevents_concurrent_updates_until_dropped() {
+        let guard = UpdateBusyGuard::acquire().expect("first acquire");
+        assert!(
+            UpdateBusyGuard::acquire().is_err(),
+            "second concurrent acquire must fail while exit/install guard is held"
+        );
+        drop(guard);
+        let guard2 = UpdateBusyGuard::acquire().expect("re-acquire after drop");
+        drop(guard2);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_updater_hardening_stages_elevated_locks_part_and_verifies_read_locked_handle() {
+        use sha2::{Digest, Sha256};
+
+        // 1. Elevated Windows stages in ProgramData\NetworkHelper\updates; standard uses LOCALAPPDATA.
+        let elev_dir = updates_dir_for(true);
+        assert_eq!(
+            elev_dir,
+            networkhelper_service_protocol::default_elevated_updates_dir()
+        );
+        let user_dir = updates_dir_for(false);
+        assert_eq!(user_dir, desktop_app_local_data_dir().join("updates"));
+        assert_ne!(elev_dir, user_dir);
+
+        // 2. System32 resolution prefers OS GetSystemDirectoryW, rejects UNC/traversal, falls back cleanly.
+        assert_eq!(
+            resolve_windows_system32_dir_from(
+                Some(std::ffi::OsStr::new(r"C:\Windows\system32")),
+                Some(std::ffi::OsStr::new(r"D:\FakeRoot"))
+            ),
+            Some(PathBuf::from(r"C:\Windows\system32"))
+        );
+        assert_eq!(
+            resolve_windows_system32_dir_from(
+                Some(std::ffi::OsStr::new(r"\\attacker\share\sys32")),
+                Some(std::ffi::OsStr::new(r"C:\Windows"))
+            ),
+            Some(PathBuf::from(r"C:\Windows\System32"))
+        );
+        assert_eq!(
+            resolve_windows_system32_dir_from(
+                Some(std::ffi::OsStr::new(r"C:\Windows\..\Evil")),
+                Some(std::ffi::OsStr::new(r"\\attacker\root"))
+            ),
+            None
+        );
+        assert!(
+            resolve_windows_system32_dir().is_some(),
+            "live Windows System32 dir must resolve cleanly"
+        );
+
+        let root = std::env::temp_dir().join(format!("nh-updater-h1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 3. `.part` file opened with share_mode(0) blocks concurrent read/write/delete.
+        let part = root.join("setup.exe.part");
+        let mut part_file = update_fs::create_new_part_file(&part).expect("create part");
+        let payload = b"verified-installer-payload-bytes";
+        part_file.write_all(payload).unwrap();
+        assert!(
+            std::fs::OpenOptions::new().read(true).open(&part).is_err(),
+            "share_mode(0) must block concurrent reads on .part"
+        );
+        assert!(
+            std::fs::OpenOptions::new().write(true).open(&part).is_err(),
+            "share_mode(0) must block concurrent writes on .part"
+        );
+        assert!(
+            std::fs::remove_file(&part).is_err(),
+            "share_mode(0) must block concurrent deletion of .part"
+        );
+        part_file.flush().unwrap();
+        drop(part_file);
+
+        // 4. Final verified handle uses FILE_SHARE_READ only: hashes directly from handle,
+        // allows concurrent reads, and blocks concurrent writes & deletes while held.
+        let final_path = root.join("setup.exe");
+        std::fs::rename(&part, &final_path).unwrap();
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let wrong_sha = "0".repeat(64);
+        assert!(update_fs::open_and_verify_final_installer(&final_path, &wrong_sha).is_err());
+
+        let (locked_handle, verified_sha) =
+            update_fs::open_and_verify_final_installer(&final_path, &expected_sha)
+                .expect("verify final installer on handle");
+        assert_eq!(verified_sha, expected_sha);
+        // Concurrent read is allowed (so ShellExecuteW / Windows loader can execute it).
+        assert!(std::fs::OpenOptions::new()
+            .read(true)
+            .open(&final_path)
+            .is_ok());
+        // Concurrent write and delete MUST be blocked while handle is open across ShellExecuteW!
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&final_path)
+                .is_err(),
+            "FILE_SHARE_READ-only handle must block concurrent writes"
+        );
+        assert!(
+            std::fs::remove_file(&final_path).is_err(),
+            "FILE_SHARE_READ-only handle must block concurrent deletion"
+        );
+        drop(locked_handle);
+
+        // 5. Hardlinked final installer (nNumberOfLinks > 1) MUST be rejected!
+        let linked = root.join("hardlinked-setup.exe");
+        if std::fs::hard_link(&final_path, &linked).is_ok() {
+            let err =
+                update_fs::open_and_verify_final_installer(&linked, &expected_sha).unwrap_err();
+            assert!(
+                err.contains("hardlinked"),
+                "expected hardlink rejection, got: {}",
+                err
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

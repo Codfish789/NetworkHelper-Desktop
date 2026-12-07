@@ -193,13 +193,81 @@ pub fn default_service_data_dir() -> PathBuf {
     default_system_data_dir()
 }
 
-/// Dedicated WebView2 user data directory used when Desktop is explicitly launched elevated
-/// on Windows (`C:\ProgramData\NetworkHelper-WebView`), kept outside `SY`/`BA`-only
+/// Dedicated parent directory for elevated Windows WebView2 user-data profiles
+/// (`C:\ProgramData\NetworkHelper-WebView`), kept outside `SY`/`BA`-only
 /// `C:\ProgramData\NetworkHelper` so WebView2's sandboxed AppContainer child processes can
-/// traverse and access `EBWebView` without relaxing ACLs on `core` or `service`.
+/// traverse into per-user `<user_sid>` profile subdirectories without relaxing ACLs on
+/// `core`, `service`, `updates`, or `desktop-logs`.
 #[cfg(target_os = "windows")]
 pub fn default_elevated_webview_data_dir() -> PathBuf {
     windows_program_data_dir().join("NetworkHelper-WebView")
+}
+
+/// Validates a Windows SID string for safe use as a single per-user directory segment
+/// (blocking traversal, path separators, control characters, and malformed SIDs).
+#[cfg(any(target_os = "windows", test))]
+pub fn sanitize_sid_dir_segment(sid: &str) -> Result<String, String> {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return Err("user SID segment must be 1..96 characters".into());
+    }
+    if !trimmed.starts_with("S-1-") {
+        return Err(format!("invalid Windows SID prefix '{}'", trimmed));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() < 4
+        || parts[0] != "S"
+        || parts[1..]
+            .iter()
+            .any(|p| p.is_empty() || p.parse::<u32>().is_err())
+    {
+        return Err(format!("malformed Windows SID '{}'", trimmed));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Computes the per-user elevated WebView2 profile path (`<base>\<user_sid>`) so distinct
+/// Administrator accounts never collide on a shared WebView2 profile directory.
+#[cfg(any(target_os = "windows", test))]
+pub fn elevated_webview_profile_dir_for_sid(
+    base_dir: &Path,
+    user_sid: Option<&str>,
+) -> Result<PathBuf, String> {
+    let raw_sid = user_sid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "unable to resolve current Windows user SID for elevated WebView2 profile".to_string()
+        })?;
+    let safe_sid = sanitize_sid_dir_segment(raw_sid)?;
+    Ok(base_dir.join(safe_sid))
+}
+
+/// Returns the isolated per-user elevated WebView2 profile directory
+/// (`C:\ProgramData\NetworkHelper-WebView\<user_sid>`).
+#[cfg(target_os = "windows")]
+pub fn default_elevated_webview_profile_dir() -> Result<PathBuf, String> {
+    let base = default_elevated_webview_data_dir();
+    let sid = win_hardening::current_user_sid_string();
+    elevated_webview_profile_dir_for_sid(&base, sid.as_deref())
+}
+
+/// Admin-private update staging directory used when Desktop runs elevated on Windows
+/// (`C:\ProgramData\NetworkHelper\updates`).
+#[cfg(target_os = "windows")]
+pub fn default_elevated_updates_dir() -> PathBuf {
+    windows_program_data_dir()
+        .join("NetworkHelper")
+        .join("updates")
+}
+
+/// Admin-private Desktop logs directory used when Desktop runs elevated on Windows
+/// (`C:\ProgramData\NetworkHelper\desktop-logs`).
+#[cfg(target_os = "windows")]
+pub fn default_elevated_desktop_logs_dir() -> PathBuf {
+    windows_program_data_dir()
+        .join("NetworkHelper")
+        .join("desktop-logs")
 }
 
 /// Root/Administrator-owned service state directory containing service-manifest.json.
@@ -347,5 +415,34 @@ mod tests {
                 PathBuf::from(r"D:\Program Files")
             );
         }
+    }
+
+    #[test]
+    fn elevated_webview_profile_dir_isolates_per_user_sid_and_rejects_malformed_sids() {
+        let base = Path::new(r"C:\ProgramData\NetworkHelper-WebView");
+        let admin_a = elevated_webview_profile_dir_for_sid(
+            base,
+            Some("S-1-5-21-3623811015-3361044348-30300820-1001"),
+        )
+        .unwrap();
+        let admin_b = elevated_webview_profile_dir_for_sid(
+            base,
+            Some("S-1-5-21-3623811015-3361044348-30300820-1002"),
+        )
+        .unwrap();
+        assert_ne!(admin_a, admin_b);
+        assert_eq!(
+            admin_a,
+            base.join("S-1-5-21-3623811015-3361044348-30300820-1001")
+        );
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("S-1-5-18")).is_ok());
+
+        // Reject missing, traversal, separator, and malformed SIDs
+        assert!(elevated_webview_profile_dir_for_sid(base, None).is_err());
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("")).is_err());
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("..\\evil")).is_err());
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("S-1-5-21/evil")).is_err());
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("S-1-5-21-abc")).is_err());
+        assert!(elevated_webview_profile_dir_for_sid(base, Some("not-a-sid")).is_err());
     }
 }

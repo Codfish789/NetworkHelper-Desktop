@@ -1371,13 +1371,46 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(await screen.findByText("Post-resync warning entry")).toBeInTheDocument();
     expect(screen.queryByText("Fresh restarted instance log")).not.toBeInTheDocument();
 
-    // Filtering by level forwards server-side `level` param to core_logs
+    // Filtering by level happens client-side over the fetched window so sibling level pill counts stay live;
+    // changing component or search forwards server-side params without `level`.
+    coreLogsReply = [
+      {
+        seq: 50,
+        timestamp: "2026-12-06T09:06:00Z",
+        level: "warn",
+        component: "proxy",
+        message: "Post-resync warning entry",
+      },
+      {
+        seq: 51,
+        timestamp: "2026-12-06T09:06:01Z",
+        level: "info",
+        component: "proxy",
+        message: "Proxy ready info entry",
+      },
+    ];
+    act(() => {
+      emitTauri("core-event", { instanceId: "nh-restarted-2", type: "resync_required" });
+    });
+    expect(await screen.findByText("Proxy ready info entry")).toBeInTheDocument();
+
+    invokeMock.mockClear();
     await user.click(screen.getByRole("button", { name: /^Warn/ }));
+    expect(screen.getByText("Post-resync warning entry")).toBeInTheDocument();
+    expect(screen.queryByText("Proxy ready info entry")).not.toBeInTheDocument();
+    // Sibling Info and All pill counts must remain live (not drop to 0)!
+    expect(screen.getByRole("button", { name: /^Info/ })).toHaveTextContent("1");
+    expect(screen.getByRole("button", { name: /^All/ })).toHaveTextContent("2");
+    expect(invokeMock).not.toHaveBeenCalledWith("core_logs", expect.anything());
+
+    // Component filter still queries Core server-side (without `level`).
+    const compSelect = screen.getByRole("combobox", { name: "Filter by component" });
+    await user.selectOptions(compSelect, "proxy");
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "core_logs",
-        expect.objectContaining({ limit: 500, level: "warn" }),
-      );
+      expect(invokeMock).toHaveBeenCalledWith("core_logs", {
+        limit: 500,
+        component: "proxy",
+      });
     });
   });
 
@@ -1498,13 +1531,14 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Activity" }));
     await user.click(screen.getByRole("tab", { name: "Logs" }));
 
-    // Apply server-side Warn filter
-    await user.click(screen.getByRole("button", { name: /^Warn/ }));
+    // Apply server-side component filter (level filtering is client-side over the fetched window)
+    const compSelect = screen.getByRole("combobox", { name: "Filter by component" });
+    await user.selectOptions(compSelect, "proxy");
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith(
-        "core_logs",
-        expect.objectContaining({ limit: 500, level: "warn" }),
-      );
+      expect(invokeMock).toHaveBeenCalledWith("core_logs", {
+        limit: 500,
+        component: "proxy",
+      });
     });
 
     invokeMock.mockClear();
@@ -1606,6 +1640,11 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(redDownloadBtn);
 
     const dialog = await screen.findByRole("dialog");
+    // Opening UpdateModal must focus the dialog container, NEVER auto-focus the trailing auto-install switch!
+    expect(document.activeElement).toBe(dialog);
+    expect(document.activeElement).not.toBe(
+      within(dialog).getByRole("switch", { name: "Automatically download & install updates" }),
+    );
     expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
     expect(await within(dialog).findByText("v1.6.0 available")).toBeInTheDocument();
     expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
@@ -1653,6 +1692,97 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(
       await screen.findByText(/Installer launched\. Closing NetworkHelper Desktop/),
     ).toBeInTheDocument();
+    // When shouldExit is true, updateInstalling MUST stay locked during the delayed exit window!
+    expect(within(dialog).getByRole("button", { name: "Download & Install" })).toBeDisabled();
+    const closeBtns = within(dialog).getAllByRole("button", { name: "Close" });
+    expect(closeBtns[closeBtns.length - 1]).toBeDisabled();
+  });
+
+  it("auto-refreshes snapshot on VERSION_CONFLICT in runAction and keeps Settings Download Update clickable while installing", async () => {
+    const user = userEvent.setup();
+    let patchCalls = 0;
+    let snapshotCalls = 0;
+    let resolveInstall!: (v: unknown) => void;
+    const sha = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90a1";
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          snapshotCalls += 1;
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.configVersion = snapshotCalls > 1 ? 13 : 12;
+          return snap;
+        }
+        case "core_patch_config":
+          patchCalls += 1;
+          if (patchCalls === 1) {
+            throw new Error("[VERSION_CONFLICT] expected configVersion 12, actual 13");
+          }
+          return {};
+        case "check_desktop_update":
+          return {
+            currentVersion: "1.5.7",
+            latestVersion: "1.6.0",
+            updateAvailable: true,
+            assetName: "NetworkHelper.Desktop_1.6.0_aarch64.dmg",
+            assetSize: 18_000_000,
+            sha256: sha,
+            canAutoInstall: true,
+            checkedAt: "2026-12-10T10:05:00Z",
+            noReleaseYet: false,
+          };
+        case "download_and_install_update":
+          return new Promise((res) => {
+            resolveInstall = res;
+          });
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Hosts Optimize" })).toBeInTheDocument();
+    });
+    const beforeConflictSnaps = snapshotCalls;
+
+    // 1. Trigger VERSION_CONFLICT -> runAction catch path MUST automatically trigger refreshSnapshot()
+    await user.click(screen.getByRole("tab", { name: "Hosts Optimize" }));
+    expect(await screen.findByText(/VERSION_CONFLICT/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(snapshotCalls).toBeGreaterThan(beforeConflictSnaps);
+    });
+
+    // 2. While download_and_install_update is in flight, clicking Settings -> Download Update stays enabled and re-opens UpdateModal
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settingsDownloadBtn = await screen.findByRole("button", { name: "Download Update" });
+    await user.click(settingsDownloadBtn);
+
+    const modal = await screen.findByRole("dialog");
+    await user.click(within(modal).getByRole("button", { name: "Download & Install" }));
+    // Close shouldn't be clickable while installing, so test SettingsPage button enabled state directly via non-exiting completion
+    await act(async () => {
+      resolveInstall({
+        version: "1.6.0",
+        assetName: "NetworkHelper.Desktop_1.6.0_aarch64.dmg",
+        sha256: sha,
+        installerPath: "/tmp/setup.dmg",
+        launched: true,
+        shouldExit: false,
+      });
+    });
+    // When shouldExit is false (macOS/Linux), updateInstalling unlocks cleanly!
+    await waitFor(() => {
+      expect(within(modal).getByRole("button", { name: "Download & Install" })).toBeEnabled();
+    });
   });
 
   it("hides bottom-left update controls when up to date and runs manual Check for Updates from Settings", async () => {

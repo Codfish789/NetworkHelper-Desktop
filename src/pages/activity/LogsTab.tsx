@@ -141,13 +141,10 @@ export function LogsTab({
 
   const activeComponent = availableComponents.includes(component) ? component : "";
 
-  const buildCoreQueryOpts = (
-    lv: LevelFilter,
-    comp: string,
-    q: string,
-  ): LogQueryOptions => {
+  // Keep component & search server-side across Core's full ring buffer while applying level
+  // filtering strictly client-side over the fetched window so sibling level pill counters stay live.
+  const buildCoreQueryOpts = (comp: string, q: string): LogQueryOptions => {
     const opts: LogQueryOptions = { limit: 500 };
-    if (lv !== "all") opts.level = lv;
     if (comp.trim()) opts.component = comp.trim();
     if (q.trim()) opts.query = q.trim();
     return opts;
@@ -155,38 +152,17 @@ export function LogsTab({
 
   useEffect(() => {
     if (!isDesktop || source !== "core" || !filterChangedRef.current) return;
-    const opts = buildCoreQueryOpts(level, activeComponent, query);
+    const opts = buildCoreQueryOpts(activeComponent, query);
     const delay = query.trim() ? 220 : 0;
     const timer = window.setTimeout(() => {
       void onRefreshCoreRef.current(opts);
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [activeComponent, isDesktop, level, query, source]);
+  }, [activeComponent, isDesktop, query, source]);
 
-  const levelCounts = useMemo(() => {
-    const counts: Record<LevelFilter, number> = {
-      all: 0,
-      debug: 0,
-      info: 0,
-      warn: 0,
-      error: 0,
-    };
-    for (const entry of activeLogs) {
-      if (activeComponent && String(entry?.component ?? "").trim() !== activeComponent) {
-        continue;
-      }
-      const lv = normalizeLevel(entry?.level);
-      counts.all += 1;
-      counts[lv] += 1;
-    }
-    return counts;
-  }, [activeComponent, activeLogs]);
-
-  const filtered = useMemo(() => {
+  const matchedBaseLogs = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeLogs.filter((entry) => {
-      const lv = normalizeLevel(entry?.level);
-      if (level !== "all" && lv !== level) return false;
       const comp = String(entry?.component ?? "").trim();
       if (activeComponent && comp !== activeComponent) return false;
       if (!q) return true;
@@ -204,7 +180,28 @@ export function LogsTab({
           `${k}=${v}`.toLowerCase().includes(q),
       );
     });
-  }, [activeComponent, activeLogs, level, query]);
+  }, [activeComponent, activeLogs, query]);
+
+  const levelCounts = useMemo(() => {
+    const counts: Record<LevelFilter, number> = {
+      all: 0,
+      debug: 0,
+      info: 0,
+      warn: 0,
+      error: 0,
+    };
+    for (const entry of matchedBaseLogs) {
+      const lv = normalizeLevel(entry?.level);
+      counts.all += 1;
+      counts[lv] += 1;
+    }
+    return counts;
+  }, [matchedBaseLogs]);
+
+  const filtered = useMemo(() => {
+    if (level === "all") return matchedBaseLogs;
+    return matchedBaseLogs.filter((entry) => normalizeLevel(entry?.level) === level);
+  }, [level, matchedBaseLogs]);
 
   const lastFilteredSeq =
     filtered.length > 0 ? (filtered[filtered.length - 1]?.seq ?? 0) : 0;
@@ -391,10 +388,7 @@ export function LogsTab({
                   key={opt.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => {
-                    filterChangedRef.current = true;
-                    setLevel(opt.id);
-                  }}
+                  onClick={() => setLevel(opt.id)}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-[var(--primary-soft)] text-[var(--primary-text)]"
@@ -471,7 +465,7 @@ export function LogsTab({
               setRefreshing(true);
               try {
                 if (source === "core") {
-                  await onRefreshCore(buildCoreQueryOpts(level, activeComponent, query));
+                  await onRefreshCore(buildCoreQueryOpts(activeComponent, query));
                 } else {
                   await onRefreshDesktop();
                 }

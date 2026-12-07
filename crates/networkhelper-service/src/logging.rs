@@ -138,9 +138,22 @@ const SENSITIVE_VALUE_KEYS: &[&[u8]] = &[
     b"cookie",
     b"apikey",
     b"api_key",
+    b"accesstoken",
     b"access_token",
+    b"refreshtoken",
     b"refresh_token",
+    b"bearertoken",
+    b"bearer_token",
+    b"controlsecret",
+    b"control_secret",
+    b"privatekey",
     b"private_key",
+    b"clientsecret",
+    b"client_secret",
+    b"authtoken",
+    b"auth_token",
+    b"sessiontoken",
+    b"session_token",
 ];
 
 fn scrub_json_secret_values(input: &str, debug_escaped: bool) -> String {
@@ -522,10 +535,10 @@ pub(crate) fn open_secure_log_file(path: &Path) -> Result<(File, u64), String> {
         ));
     }
     let fd = file.as_raw_fd();
-    let _ = unix_sec::fchmod_fd(fd, 0o600);
     if unix_sec::current_euid() == 0 {
         let _ = unix_sec::fchown_fd(fd, 0, 0);
     }
+    let _ = unix_sec::fchmod_fd(fd, 0o600);
     Ok((file, meta.len()))
 }
 
@@ -909,6 +922,19 @@ mod tests {
         assert_eq!(
             scrub_secrets("Authorization: Basic dXNlcjpwYXNz ok"),
             "Authorization: Basic [REDACTED] ok"
+        );
+        // CamelCase sensitive keys across JSON, debug-escaped JSON, Debug structs, and k=v
+        assert_eq!(
+            scrub_secrets(
+                r#"{"accessToken":"at1","apiKey":"ak1","refreshToken":"rt1","bearerToken":"bt1","controlSecret":"cs1","privateKey":"pk1","clientSecret":"cls1","authToken":"aut1","sessionToken":"st1"}"#
+            ),
+            r#"{"accessToken":"[REDACTED]","apiKey":"[REDACTED]","refreshToken":"[REDACTED]","bearerToken":"[REDACTED]","controlSecret":"[REDACTED]","privateKey":"[REDACTED]","clientSecret":"[REDACTED]","authToken":"[REDACTED]","sessionToken":"[REDACTED]"}"#
+        );
+        assert_eq!(
+            scrub_secrets(
+                "accessToken=a1 refreshToken=r1 bearerToken=b1 controlSecret=c1 privateKey=p1 clientSecret=cs1 authToken=au1 sessionToken=s1"
+            ),
+            "accessToken=[REDACTED] refreshToken=[REDACTED] bearerToken=[REDACTED] controlSecret=[REDACTED] privateKey=[REDACTED] clientSecret=[REDACTED] authToken=[REDACTED] sessionToken=[REDACTED]"
         );
         let formatted = format_service_log_line(
             "2026-12-06T00:00:00.000Z",

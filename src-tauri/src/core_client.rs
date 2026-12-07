@@ -221,6 +221,25 @@ fn next_sse_backoff_secs(
     }
 }
 
+/// Resolves `(sleep_secs, next_backoff_secs, warn_immediate_close)` so the logged `backoff_secs`
+/// ALWAYS equals the exact duration passed to `tokio::time::sleep`.
+fn resolve_sse_backoff(
+    current_backoff: u64,
+    stream_outcome: Option<(Duration, bool)>,
+) -> (u64, u64, bool) {
+    let cur = current_backoff.max(1);
+    match stream_outcome {
+        Some((elapsed, received_event)) => {
+            if received_event || elapsed >= Duration::from_secs(5) {
+                (1, 2, false)
+            } else {
+                (cur, next_sse_backoff_secs(cur, elapsed, false), true)
+            }
+        }
+        None => (cur, (cur * 2).min(15), false),
+    }
+}
+
 impl CoreClient {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
@@ -777,6 +796,7 @@ impl CoreClient {
                 let _ = ep_watch.borrow_and_update();
                 if ep.http_url.trim().is_empty() {
                     let mut endpoint_changed = false;
+                    let mut stream_outcome: Option<(Duration, bool)> = None;
                     #[cfg(any(target_os = "windows", unix))]
                     if let Some(ref ipc) = ep.ipc_path {
                         if validate_ipc_path(ipc).is_ok() {
@@ -828,19 +848,8 @@ impl CoreClient {
                                     }
                                     Ok(SseStreamExit::Closed) => {
                                         if let Some(started) = connected_at {
-                                            let elapsed = started.elapsed();
-                                            if received_event || elapsed >= Duration::from_secs(5) {
-                                                backoff_secs = 1;
-                                            } else {
-                                                warn!(
-                                                    backoff_secs = next_sse_backoff_secs(
-                                                        backoff_secs,
-                                                        elapsed,
-                                                        false
-                                                    ),
-                                                    "Core IPC SSE stream closed immediately after connect; backing off"
-                                                );
-                                            }
+                                            stream_outcome =
+                                                Some((started.elapsed(), received_event));
                                         }
                                         debug!("Core IPC SSE stream closed by server");
                                     }
@@ -867,9 +876,17 @@ impl CoreClient {
                     if endpoint_changed {
                         continue;
                     }
+                    let (sleep_secs, next_backoff, warn_immediate) =
+                        resolve_sse_backoff(backoff_secs, stream_outcome);
+                    if warn_immediate {
+                        warn!(
+                            backoff_secs = sleep_secs,
+                            "Core IPC SSE stream closed immediately after connect; backing off"
+                        );
+                    }
                     tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
-                            backoff_secs = (backoff_secs * 2).min(15);
+                        _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
+                            backoff_secs = next_backoff;
                         }
                         _ = ep_watch.changed() => {
                             cursor = 0;
@@ -893,6 +910,7 @@ impl CoreClient {
                 }
 
                 let mut endpoint_changed = false;
+                let mut stream_outcome: Option<(Duration, bool)> = None;
                 let send_res = tokio::select! {
                     res = tokio::time::timeout(
                         Duration::from_secs(SSE_HEADER_TIMEOUT_SECS),
@@ -912,6 +930,7 @@ impl CoreClient {
                         Ok(Ok(resp)) if resp.status().is_success() => {
                             let connected_at = std::time::Instant::now();
                             let mut received_event = false;
+                            let mut closed_by_server = false;
                             info!("Connected to NetworkHelper-Core SSE event stream");
                             let _ = app
                                 .emit("core-connection", serde_json::json!({ "connected": true }));
@@ -956,15 +975,8 @@ impl CoreClient {
                                         break;
                                     }
                                     Ok(None) => {
-                                        let elapsed = connected_at.elapsed();
-                                        if !received_event && elapsed < Duration::from_secs(5) {
-                                            warn!(
-                                                backoff_secs = next_sse_backoff_secs(backoff_secs, elapsed, false),
-                                                "Core SSE stream closed immediately after connect; backing off"
-                                            );
-                                        } else {
-                                            debug!("Core SSE stream closed by server");
-                                        }
+                                        closed_by_server = true;
+                                        debug!("Core SSE stream closed by server");
                                         break;
                                     }
                                     Err(_) => {
@@ -975,7 +987,9 @@ impl CoreClient {
                             }
                             if !endpoint_changed {
                                 let elapsed = connected_at.elapsed();
-                                if received_event || elapsed >= Duration::from_secs(5) {
+                                if closed_by_server {
+                                    stream_outcome = Some((elapsed, received_event));
+                                } else if received_event || elapsed >= Duration::from_secs(5) {
                                     backoff_secs = 1;
                                 }
                             }
@@ -999,9 +1013,17 @@ impl CoreClient {
                 if endpoint_changed {
                     continue;
                 }
+                let (sleep_secs, next_backoff, warn_immediate) =
+                    resolve_sse_backoff(backoff_secs, stream_outcome);
+                if warn_immediate {
+                    warn!(
+                        backoff_secs = sleep_secs,
+                        "Core SSE stream closed immediately after connect; backing off"
+                    );
+                }
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {
-                        backoff_secs = (backoff_secs * 2).min(15);
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {
+                        backoff_secs = next_backoff;
                     }
                     _ = ep_watch.changed() => {
                         cursor = 0;
@@ -1047,10 +1069,21 @@ fn check_endpoint_reachable_sync(ep: &EndpointConfig, timeout: Duration) -> bool
         return false;
     }
     if let Some(ref ipc) = ep.ipc_path {
+        if validate_ipc_path(ipc).is_err() {
+            return false;
+        }
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::fs::OpenOptionsExt;
             const ERROR_PIPE_BUSY: i32 = 231;
-            match std::fs::OpenOptions::new().read(true).write(true).open(ipc) {
+            const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+            const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+                .open(ipc)
+            {
                 Ok(_) => return true,
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => return true,
                 Err(_) => return false,
@@ -1462,6 +1495,18 @@ mod tests {
             assert!(validate_ipc_path(r"\\attacker.local\pipe\networkhelper-core").is_err());
             assert!(validate_ipc_path(r"\\.\pipe\..\evil").is_err());
             assert!(validate_ipc_path(r"\\.\pipe\").is_err());
+
+            // check_endpoint_reachable_sync must fail closed on remote UNC pipe paths before OS open.
+            let remote_pipe_ep = EndpointConfig {
+                http_url: String::new(),
+                ipc_path: Some(r"\\attacker.local\pipe\networkhelper-core".into()),
+                secret: None,
+                mode: "service".into(),
+            };
+            assert!(!check_endpoint_reachable_sync(
+                &remote_pipe_ep,
+                Duration::from_millis(50)
+            ));
         }
         #[cfg(unix)]
         {
@@ -1527,7 +1572,7 @@ mod tests {
             let req_text = String::from_utf8_lossy(&req_buf);
             assert!(req_text.starts_with("GET /api/v1/events?cursor=3 HTTP/1.1\r\n"));
             assert!(req_text.contains("Accept: text/event-stream\r\n"));
-            assert!(req_text.contains("Authorization: Bearer tok-ipc-123\r\n"));
+            assert!(req_text.contains("Authorization: Bearer tok-ipc-test-secret-0123456789ab\r\n"));
 
             let ev1 = "event: log.entry\ndata: {\"instanceId\":\"inst-1\",\"seq\":4,\"type\":\"log.entry\"}\n\n";
             let ev2 = "event: proxy.started\ndata: {\"instanceId\":\"inst-1\",\"seq\":5,\"type\":\"proxy.started\"}\n\n";
@@ -1551,7 +1596,7 @@ mod tests {
         let exit = stream_sse_over_http1(
             client,
             &mut cursor,
-            Some("tok-ipc-123"),
+            Some("tok-ipc-test-secret-0123456789ab"),
             &mut rx,
             &mut last_inst,
             || connected = true,
@@ -1604,13 +1649,13 @@ mod tests {
         let stale_sys = EndpointConfig {
             http_url: "http://127.0.0.1:35566".into(),
             ipc_path: None,
-            secret: Some("stale".into()),
+            secret: Some("stale-endpoint-secret-0123456789".into()),
             mode: "service".into(),
         };
         let live_user = EndpointConfig {
             http_url: "http://127.0.0.1:45566".into(),
             ipc_path: None,
-            secret: Some("live".into()),
+            secret: Some("live-endpoint-secret-01234567890".into()),
             mode: "user".into(),
         };
 
@@ -1656,7 +1701,7 @@ mod tests {
         let remote_ep = dir.join("remote-endpoint.json");
         std::fs::write(
             &remote_ep,
-            r#"{"httpUrl":"https://attacker.example.com:35566","secret":"tok","mode":"external"}"#,
+            r#"{"httpUrl":"https://attacker.example.com:35566","secret":"test-endpoint-secret-0123456789a","mode":"external"}"#,
         )
         .unwrap();
         assert!(CoreClient::parse_endpoint_file(&remote_ep).is_none());
@@ -1664,7 +1709,7 @@ mod tests {
         let local_ep = dir.join("local-endpoint.json");
         std::fs::write(
             &local_ep,
-            r#"{"httpUrl":"http://127.0.0.1:35566","secret":"tok","mode":"service"}"#,
+            r#"{"httpUrl":"http://127.0.0.1:35566","secret":"test-endpoint-secret-0123456789a","mode":"service"}"#,
         )
         .unwrap();
         let parsed = CoreClient::parse_endpoint_file(&local_ep).expect("loopback endpoint");
@@ -1706,7 +1751,7 @@ mod tests {
                 );
                 let resp = if req
                     .to_ascii_lowercase()
-                    .contains("authorization: bearer valid-tok")
+                    .contains("authorization: bearer valid-control-secret-01234567890")
                 {
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
                 } else {
@@ -1721,7 +1766,7 @@ mod tests {
         let unauth_ep = EndpointConfig {
             http_url: format!("http://{}", addr),
             ipc_path: None,
-            secret: Some("wrong-tok".into()),
+            secret: Some("wrong-control-secret-01234567890".into()),
             mode: "service".into(),
         };
         assert!(!client.check_endpoint_reachable(&unauth_ep).await);
@@ -1729,7 +1774,7 @@ mod tests {
         let auth_ep = EndpointConfig {
             http_url: format!("http://{}", addr),
             ipc_path: None,
-            secret: Some("valid-tok".into()),
+            secret: Some("valid-control-secret-01234567890".into()),
             mode: "service".into(),
         };
         assert!(client.check_endpoint_reachable(&auth_ep).await);
@@ -1753,5 +1798,33 @@ mod tests {
         );
         assert_eq!(next_sse_backoff_secs(8, Duration::from_millis(20), true), 1);
         assert_eq!(next_sse_backoff_secs(8, Duration::from_secs(6), false), 1);
+
+        // Logged backoff_secs (first element) must always match exact sleep duration, advancing
+        // exponentially across repeated immediate empty closes (1 -> 2 -> 4 -> 8 -> 15).
+        let (sleep1, next1, warn1) =
+            resolve_sse_backoff(1, Some((Duration::from_millis(20), false)));
+        assert_eq!((sleep1, next1, warn1), (1, 2, true));
+        let (sleep2, next2, warn2) =
+            resolve_sse_backoff(next1, Some((Duration::from_millis(20), false)));
+        assert_eq!((sleep2, next2, warn2), (2, 4, true));
+        let (sleep3, next3, warn3) =
+            resolve_sse_backoff(next2, Some((Duration::from_millis(20), false)));
+        assert_eq!((sleep3, next3, warn3), (4, 8, true));
+        let (sleep4, next4, warn4) =
+            resolve_sse_backoff(next3, Some((Duration::from_millis(20), false)));
+        assert_eq!((sleep4, next4, warn4), (8, 15, true));
+        let (sleep5, next5, warn5) =
+            resolve_sse_backoff(next4, Some((Duration::from_millis(20), false)));
+        assert_eq!((sleep5, next5, warn5), (15, 15, true));
+
+        // Healthy stream resets sleep back to 1s without immediate-close warning.
+        assert_eq!(
+            resolve_sse_backoff(15, Some((Duration::from_millis(50), true))),
+            (1, 2, false)
+        );
+        assert_eq!(
+            resolve_sse_backoff(15, Some((Duration::from_secs(6), false))),
+            (1, 2, false)
+        );
     }
 }

@@ -59,14 +59,40 @@ export function SubscriptionsTab({
   const [signature, setSignature] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Subscription | null>(null);
   const [previewResult, setPreviewResult] = useState<SubscriptionPreviewResult | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+
+  const isBusy = (key: string) => busyKeys.has(key);
+  const hasBusyPrefix = (prefix: string) => {
+    for (const key of busyKeys) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+  const runBusy = async (key: string, fn: () => Promise<void>) => {
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    try {
+      await fn();
+    } catch {
+      // error toast already surfaced by caller
+    } finally {
+      setBusyKeys((prev) => {
+        if (!prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
 
   const handleAdd = async () => {
     const cleanName = name.trim();
     const cleanUrl = url.trim();
     if (!cleanName || !cleanUrl) return;
-    setBusyId("add");
-    try {
+    await runBusy("add", async () => {
       const existingIds = new Set(subs.map((s) => s.id));
       const slug = generateUniqueSubId(cleanName, existingIds);
       const intervalSec = parseClampedInt(intervalDraft, 300, 86400, 3600);
@@ -92,11 +118,7 @@ export function SubscriptionsTab({
       setSignature("");
       setShowVerify(false);
       setAddOpen(false);
-    } catch {
-      // preserve form inputs & keep dialog open on failure
-    } finally {
-      setBusyId(null);
-    }
+    });
   };
 
   const inputClass =
@@ -110,17 +132,8 @@ export function SubscriptionsTab({
             variant="secondary"
             size="sm"
             icon={<RefreshCw className="w-3.5 h-3.5" />}
-            loading={busyId === "all"}
-            onClick={async () => {
-              setBusyId("all");
-              try {
-                await onSyncAll();
-              } catch {
-                // error toast already surfaced by caller
-              } finally {
-                setBusyId(null);
-              }
-            }}
+            loading={isBusy("all")}
+            onClick={() => void runBusy("all", onSyncAll)}
           >
             {t("rules.syncAll")}
           </Button>
@@ -174,18 +187,13 @@ export function SubscriptionsTab({
                     variant="ghost"
                     size="sm"
                     icon={<Eye className="w-3.5 h-3.5" />}
-                    loading={busyId === `preview:${sub.id}`}
-                    onClick={async () => {
-                      setBusyId(`preview:${sub.id}`);
-                      try {
+                    loading={isBusy(`preview:${sub.id}`)}
+                    onClick={() =>
+                      void runBusy(`preview:${sub.id}`, async () => {
                         const res = await onPreviewSub(sub.id);
                         if (res) setPreviewResult(res);
-                      } catch {
-                        // error toast already surfaced by caller
-                      } finally {
-                        setBusyId(null);
-                      }
-                    }}
+                      })
+                    }
                   >
                     {t("rules.subPreview")}
                   </Button>
@@ -193,17 +201,8 @@ export function SubscriptionsTab({
                     variant="secondary"
                     size="sm"
                     icon={<RefreshCw className="w-3.5 h-3.5" />}
-                    loading={busyId === `sync:${sub.id}`}
-                    onClick={async () => {
-                      setBusyId(`sync:${sub.id}`);
-                      try {
-                        await onSyncSub(sub.id, false);
-                      } catch {
-                        // error toast already surfaced by caller
-                      } finally {
-                        setBusyId(null);
-                      }
-                    }}
+                    loading={isBusy(`sync:${sub.id}`)}
+                    onClick={() => void runBusy(`sync:${sub.id}`, () => onSyncSub(sub.id, false))}
                   >
                     {t("rules.subSync")}
                   </Button>
@@ -231,18 +230,18 @@ export function SubscriptionsTab({
       {/* Add Subscription Dialog */}
       <Dialog
         open={addOpen}
-        onClose={busyId === "add" ? () => {} : () => setAddOpen(false)}
-        disableClose={busyId === "add"}
+        onClose={isBusy("add") ? () => {} : () => setAddOpen(false)}
+        disableClose={isBusy("add")}
         closeLabel={t("common.close")}
         title={t("rules.addSub")}
         footer={
           <>
-            <Button variant="ghost" disabled={busyId === "add"} onClick={() => setAddOpen(false)}>
+            <Button variant="ghost" disabled={isBusy("add")} onClick={() => setAddOpen(false)}>
               {t("common.cancel")}
             </Button>
             <Button
               variant="primary"
-              loading={busyId === "add"}
+              loading={isBusy("add")}
               disabled={!name.trim() || !url.trim()}
               onClick={() => void handleAdd()}
             >
@@ -358,16 +357,16 @@ export function SubscriptionsTab({
       <Dialog
         open={Boolean(previewResult)}
         onClose={
-          busyId?.startsWith("syncApply:") ? () => {} : () => setPreviewResult(null)
+          hasBusyPrefix("syncApply:") ? () => {} : () => setPreviewResult(null)
         }
-        disableClose={Boolean(busyId?.startsWith("syncApply:"))}
+        disableClose={hasBusyPrefix("syncApply:")}
         closeLabel={t("common.close")}
         title={t("rules.subPreviewTitle")}
         footer={
           <>
             <Button
               variant="ghost"
-              disabled={Boolean(busyId?.startsWith("syncApply:"))}
+              disabled={hasBusyPrefix("syncApply:")}
               onClick={() => setPreviewResult(null)}
             >
               {t("common.close")}
@@ -375,18 +374,13 @@ export function SubscriptionsTab({
             {previewResult && (
               <Button
                 variant="primary"
-                loading={busyId === `syncApply:${previewResult.subscriptionId}`}
-                onClick={async () => {
+                loading={isBusy(`syncApply:${previewResult.subscriptionId}`)}
+                onClick={() => {
                   const sid = previewResult.subscriptionId;
-                  setBusyId(`syncApply:${sid}`);
-                  try {
+                  void runBusy(`syncApply:${sid}`, async () => {
                     await onSyncSub(sid, true);
                     setPreviewResult(null);
-                  } catch {
-                    // keep preview open on sync error
-                  } finally {
-                    setBusyId(null);
-                  }
+                  });
                 }}
               >
                 {t("rules.subSyncApply")}
@@ -430,19 +424,15 @@ export function SubscriptionsTab({
         cancelLabel={t("common.cancel")}
         closeLabel={t("common.close")}
         danger
-        loading={busyId === "delete"}
+        loading={isBusy("delete")}
         onClose={() => setDeleteTarget(null)}
         onConfirm={async () => {
           if (!deleteTarget) return;
-          setBusyId("delete");
-          try {
-            await onDeleteSub(deleteTarget.id);
+          const targetId = deleteTarget.id;
+          await runBusy("delete", async () => {
+            await onDeleteSub(targetId);
             setDeleteTarget(null);
-          } catch {
-            // keep confirm dialog open on error
-          } finally {
-            setBusyId(null);
-          }
+          });
         }}
       />
     </div>

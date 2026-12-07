@@ -17,6 +17,34 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Verify release tag matches manifest versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = (process.env.RELEASE_TAG || "").trim();
+            if (!/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag)) {
+              console.error(`Invalid release tag "${tag}": expected strict stable SemVer vX.Y.Z`);
+              process.exit(1);
+            }
+            const expected = tag.slice(1);
+            const pkgVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const tauriVer = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
+            const cargoToml = fs.readFileSync("Cargo.toml", "utf8");
+            const wsSection = cargoToml.match(/\[workspace\.package\][\s\S]*?(?=\n\[|$)/);
+            const cargoMatch = wsSection && wsSection[0].match(/^\s*version\s*=\s*"([^"]+)"/m);
+            const cargoVer = cargoMatch ? cargoMatch[1] : null;
+            const mismatches = [];
+            if (pkgVer !== expected) mismatches.push(`package.json=${pkgVer}`);
+            if (tauriVer !== expected) mismatches.push(`src-tauri/tauri.conf.json=${tauriVer}`);
+            if (cargoVer !== expected) mismatches.push(`Cargo.toml=${cargoVer}`);
+            if (mismatches.length > 0) {
+              console.error(`Release tag ${tag} (expected ${expected}) does not match manifests: ${mismatches.join(", ")}`);
+              process.exit(1);
+            }
+            console.log(`Verified tag ${tag} matches package.json, Cargo.toml, and src-tauri/tauri.conf.json (${expected})`);
+          '
       - run: npm ci
       - run: npm audit --audit-level=high
       - run: npm test

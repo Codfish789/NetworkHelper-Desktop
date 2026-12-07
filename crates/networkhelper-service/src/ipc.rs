@@ -236,8 +236,8 @@ mod win_pipe {
 mod unix_ipc {
     use crate::security::strict_peer_exe_enforcement_enabled;
     use crate::security::unix_sec::{
-        chmod_path, chown_path, current_euid, primary_gid_for_uid, query_peer_process_info,
-        verify_root_write_protected,
+        current_euid, harden_path_fd, harden_unix_socket_path, primary_gid_for_uid,
+        query_peer_process_info, verify_root_write_protected,
     };
     use axum::serve::Listener;
     use std::os::unix::fs::FileTypeExt;
@@ -276,20 +276,16 @@ mod unix_ipc {
                 } else {
                     std::fs::create_dir_all(parent)?;
                 }
-                // Lock down parent directory permissions BEFORE bind() so no unauthorized user can
-                // traverse into the directory during socket creation (avoids MT-unsafe process-wide umask()).
-                if server_euid == 0 {
-                    chown_path(parent, 0, target_gid).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
-                    })?;
-                    chmod_path(parent, 0o750).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
-                    })?;
+                // Lock down parent directory permissions BEFORE bind() via O_NOFOLLOW|O_DIRECTORY fd
+                // (fchown BEFORE fchmod) so no unauthorized user can traverse into the directory
+                // during socket creation (avoids MT-unsafe process-wide umask()).
+                let (parent_owner, parent_mode) = if server_euid == 0 {
+                    (Some((0, target_gid)), 0o750)
                 } else {
-                    chmod_path(parent, 0o700).map_err(|e| {
-                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)
-                    })?;
-                }
+                    (None, 0o700)
+                };
+                harden_path_fd(parent, Some(true), parent_mode, parent_owner)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
                 if let Err(e) = verify_root_write_protected(parent) {
                     return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
                 }
@@ -312,15 +308,13 @@ mod unix_ipc {
 
             let inner = UnixListener::bind(sock_path)?;
 
-            if server_euid == 0 {
-                chown_path(sock_path, 0, target_gid)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-                chmod_path(sock_path, 0o660)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+            let (sock_owner, sock_mode) = if server_euid == 0 {
+                (Some((0, target_gid)), 0o660)
             } else {
-                chmod_path(sock_path, 0o600)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-            }
+                (None, 0o600)
+            };
+            harden_unix_socket_path(sock_path, sock_owner, sock_mode)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
 
             Ok(Self {
                 inner,

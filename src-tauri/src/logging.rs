@@ -163,9 +163,22 @@ const SENSITIVE_VALUE_KEYS: &[&[u8]] = &[
     b"cookie",
     b"apikey",
     b"api_key",
+    b"accesstoken",
     b"access_token",
+    b"refreshtoken",
     b"refresh_token",
+    b"bearertoken",
+    b"bearer_token",
+    b"controlsecret",
+    b"control_secret",
+    b"privatekey",
     b"private_key",
+    b"clientsecret",
+    b"client_secret",
+    b"authtoken",
+    b"auth_token",
+    b"sessiontoken",
+    b"session_token",
 ];
 
 fn scrub_json_secret_values(input: &str, debug_escaped: bool) -> String {
@@ -534,9 +547,42 @@ pub fn format_utc_compact_stamp(now: SystemTime) -> String {
     rfc.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
-/// Returns the Desktop persistent logs directory: `<local_data_dir>/NetworkHelper Desktop/logs`.
-pub fn desktop_logs_dir() -> PathBuf {
+/// Resolves the Desktop persistent logs directory for the given elevation state:
+/// - Elevated Windows: admin-private `C:\ProgramData\NetworkHelper\desktop-logs`
+/// - Standard / Unix:  `<local_data_dir>/NetworkHelper Desktop/logs`
+pub(crate) fn desktop_logs_dir_for(elevated_windows: bool) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if elevated_windows {
+        return networkhelper_service_protocol::default_elevated_desktop_logs_dir();
+    }
+    let _ = elevated_windows;
     desktop_app_local_data_dir().join("logs")
+}
+
+/// Returns the active Desktop persistent logs directory (`C:\ProgramData\NetworkHelper\desktop-logs`
+/// when running elevated on Windows; otherwise `<local_data_dir>/NetworkHelper Desktop/logs`).
+pub fn desktop_logs_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let elevated = crate::service_bridge::is_process_elevated();
+    #[cfg(not(target_os = "windows"))]
+    let elevated = false;
+    desktop_logs_dir_for(elevated)
+}
+
+#[cfg(target_os = "windows")]
+fn is_path_under_elevated_desktop_logs(path: &Path) -> bool {
+    let root = networkhelper_service_protocol::default_elevated_desktop_logs_dir();
+    let norm = |s: &str| {
+        let trimmed = s.strip_prefix(r"\\?\").unwrap_or(s);
+        let mut out = trimmed.replace('/', "\\").to_ascii_lowercase();
+        while out.ends_with('\\') && out.len() > 3 {
+            out.pop();
+        }
+        out
+    };
+    let cand = norm(&path.to_string_lossy());
+    let base = norm(&root.to_string_lossy());
+    cand == base || cand.starts_with(&format!("{}\\", base))
 }
 
 /// Returns the user-private directory where exported Core log snapshots are written when
@@ -660,7 +706,7 @@ mod fs_sec {
         FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
-        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -891,13 +937,24 @@ mod fs_sec {
             ));
         }
 
-        // Request READ_CONTROL | WRITE_DAC on the same handle so SetSecurityInfo(DACL|PROTECTED)
-        // succeeds directly on the verified handle with zero TOCTOU.
+        let admin_private = crate::service_bridge::is_process_elevated()
+            && super::is_path_under_elevated_desktop_logs(path);
+        let sec_access = if admin_private {
+            FILE_APPEND_DATA
+                | READ_CONTROL
+                | WRITE_DAC
+                | WRITE_OWNER
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+        } else {
+            FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+        };
+
+        // Request READ_CONTROL | WRITE_DAC (| WRITE_OWNER when admin-private) on the same handle
+        // so SetSecurityInfo succeeds directly on the verified handle with zero TOCTOU.
         let (file, has_write_dac) = match OpenOptions::new()
             .create(true)
-            .access_mode(
-                FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            )
+            .access_mode(sec_access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {
@@ -938,7 +995,23 @@ mod fs_sec {
             ));
         }
         let size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
-        if has_write_dac {
+        if admin_private {
+            if has_write_dac {
+                if networkhelper_service_protocol::win_hardening::apply_admin_private_acl_on_handle(
+                    file.as_raw_handle() as HANDLE,
+                    false,
+                )
+                .is_err()
+                {
+                    let _ = networkhelper_service_protocol::win_hardening::apply_admin_private_acl(
+                        path,
+                    );
+                }
+            } else {
+                let _ =
+                    networkhelper_service_protocol::win_hardening::apply_admin_private_acl(path);
+            }
+        } else if has_write_dac {
             harden_owner_only_acl_on_handle(file.as_raw_handle() as HANDLE, false);
         }
         Ok((file, size))
@@ -952,15 +1025,25 @@ mod fs_sec {
                 path.display()
             ));
         }
+        let admin_private = crate::service_bridge::is_process_elevated()
+            && super::is_path_under_elevated_desktop_logs(path);
+        let sec_access = if admin_private {
+            windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA
+                | READ_CONTROL
+                | WRITE_DAC
+                | WRITE_OWNER
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+        } else {
+            windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA
+                | READ_CONTROL
+                | WRITE_DAC
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+        };
         let (file, has_write_dac) = match OpenOptions::new()
             .create_new(true)
-            .access_mode(
-                windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA
-                    | READ_CONTROL
-                    | WRITE_DAC
-                    | FILE_READ_ATTRIBUTES
-                    | SYNCHRONIZE,
-            )
+            .access_mode(sec_access)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {
@@ -995,7 +1078,23 @@ mod fs_sec {
                 path.display()
             ));
         }
-        if has_write_dac {
+        if admin_private {
+            if has_write_dac {
+                if networkhelper_service_protocol::win_hardening::apply_admin_private_acl_on_handle(
+                    file.as_raw_handle() as HANDLE,
+                    false,
+                )
+                .is_err()
+                {
+                    let _ = networkhelper_service_protocol::win_hardening::apply_admin_private_acl(
+                        path,
+                    );
+                }
+            } else {
+                let _ =
+                    networkhelper_service_protocol::win_hardening::apply_admin_private_acl(path);
+            }
+        } else if has_write_dac {
             harden_owner_only_acl_on_handle(file.as_raw_handle() as HANDLE, false);
         }
         Ok(file)
@@ -1015,8 +1114,10 @@ mod fs_sec {
 
 #[cfg(unix)]
 mod fs_sec {
+    use std::ffi::CString;
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
 
@@ -1079,9 +1180,40 @@ mod fs_sec {
         Ok(())
     }
 
+    /// Applies `0700` / `0600` strictly via an `O_NOFOLLOW`-verified file descriptor (never follows
+    /// symlinks and rejects hardlinked regular files).
     pub fn harden_owner_only_acl(path: &Path, is_dir: bool) {
-        let mode = if is_dir { 0o700 } else { 0o600 };
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        if is_dir {
+            flags |= libc::O_DIRECTORY;
+        } else {
+            flags |= libc::O_NONBLOCK;
+        }
+        let fd = unsafe { libc::open(cstr.as_ptr(), flags) };
+        if fd < 0 {
+            return;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            let kind = st.st_mode & libc::S_IFMT;
+            let safe = if is_dir {
+                kind == libc::S_IFDIR
+            } else {
+                kind == libc::S_IFREG && st.st_nlink <= 1
+            };
+            if safe {
+                let mode: libc::mode_t = if is_dir { 0o700 } else { 0o600 };
+                unsafe {
+                    let _ = libc::fchmod(fd, mode);
+                }
+            }
+        }
+        unsafe {
+            libc::close(fd);
+        }
     }
 
     pub fn open_log_file_append(path: &Path) -> Result<(File, u64), String> {
@@ -1155,15 +1287,21 @@ fn ensure_private_log_dir(dir: &Path) -> Result<(), String> {
             dir.display()
         ));
     }
+
+    #[cfg(target_os = "windows")]
+    if crate::service_bridge::is_process_elevated() && is_path_under_elevated_desktop_logs(dir) {
+        return networkhelper_service_protocol::win_hardening::ensure_admin_private_dir(dir, true);
+    }
+
     fs_sec::verify_no_reparse_ancestors(dir)?;
 
     let mut cur = PathBuf::new();
-    let mut created: Vec<PathBuf> = Vec::new();
     for comp in dir.components() {
         cur.push(comp);
         if cur.parent().is_none() {
             continue;
         }
+        let mut created_now = false;
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || fs_sec::is_reparse_point_if_exists(&cur)? {
@@ -1184,16 +1322,14 @@ fn ensure_private_log_dir(dir: &Path) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&cur)
                     .map_err(|ce| format!("create dir {}: {}", cur.display(), ce))?;
-                created.push(cur.clone());
+                created_now = true;
             }
             Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
         }
+        if created_now || cur == dir {
+            fs_sec::harden_owner_only_acl(&cur, true);
+        }
     }
-
-    for seg in created {
-        fs_sec::harden_owner_only_acl(&seg, true);
-    }
-    fs_sec::harden_owner_only_acl(dir, true);
     Ok(())
 }
 
@@ -1841,7 +1977,7 @@ pub fn open_known_logs_dir(target: &str, core_log_path: Option<&str>) -> Result<
     let dir = match target.trim().to_ascii_lowercase().as_str() {
         "desktop" => {
             let dir = desktop_logs_dir();
-            let _ = ensure_private_log_dir(&dir);
+            ensure_private_log_dir(&dir)?;
             let known_roots = vec![dir.clone()];
             validate_known_logs_dir(&dir, &known_roots, true)?
         }
@@ -2119,6 +2255,17 @@ fn resolve_windows_explorer_path() -> PathBuf {
     }
 }
 
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn resolve_linux_xdg_open_bin() -> &'static str {
+    if Path::new("/usr/bin/xdg-open").is_file() {
+        "/usr/bin/xdg-open"
+    } else if Path::new("/bin/xdg-open").is_file() {
+        "/bin/xdg-open"
+    } else {
+        "xdg-open"
+    }
+}
+
 fn spawn_file_manager(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut cmd = {
@@ -2129,14 +2276,14 @@ fn spawn_file_manager(dir: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let mut c = Command::new("open");
+        let mut c = Command::new("/usr/bin/open");
         c.arg(dir);
         c
     };
 
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let mut cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = Command::new(resolve_linux_xdg_open_bin());
         c.arg(dir);
         c
     };
@@ -2203,6 +2350,40 @@ mod tests {
             scrub_secrets("Bearerless status=ok secretConfigured=false"),
             "Bearerless status=ok secretConfigured=false"
         );
+        // CamelCase sensitive keys across JSON and key=value forms
+        assert_eq!(
+            scrub_secrets(
+                r#"{"accessToken":"at1","apiKey":"ak1","refreshToken":"rt1","bearerToken":"bt1","controlSecret":"cs1","privateKey":"pk1","clientSecret":"cls1","authToken":"aut1","sessionToken":"st1"}"#
+            ),
+            r#"{"accessToken":"[REDACTED]","apiKey":"[REDACTED]","refreshToken":"[REDACTED]","bearerToken":"[REDACTED]","controlSecret":"[REDACTED]","privateKey":"[REDACTED]","clientSecret":"[REDACTED]","authToken":"[REDACTED]","sessionToken":"[REDACTED]"}"#
+        );
+        assert_eq!(
+            scrub_secrets(
+                "accessToken=a1 apiKey=k1 refreshToken=r1 bearerToken=b1 controlSecret=c1 privateKey=p1 clientSecret=cs1 authToken=au1 sessionToken=s1"
+            ),
+            "accessToken=[REDACTED] apiKey=[REDACTED] refreshToken=[REDACTED] bearerToken=[REDACTED] controlSecret=[REDACTED] privateKey=[REDACTED] clientSecret=[REDACTED] authToken=[REDACTED] sessionToken=[REDACTED]"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn elevated_windows_routes_desktop_logs_to_admin_private_programdata() {
+        let elev = desktop_logs_dir_for(true);
+        let std_dir = desktop_logs_dir_for(false);
+        assert_eq!(
+            elev,
+            networkhelper_service_protocol::default_elevated_desktop_logs_dir()
+        );
+        assert_eq!(std_dir, desktop_app_local_data_dir().join("logs"));
+        assert_ne!(elev, std_dir);
+        assert!(is_path_under_elevated_desktop_logs(&elev));
+        assert!(is_path_under_elevated_desktop_logs(
+            &elev.join(DESKTOP_LOG_FILE_NAME)
+        ));
+        assert!(is_path_under_elevated_desktop_logs(
+            &elev.join("core-exports").join("core-logs-2026.log")
+        ));
+        assert!(!is_path_under_elevated_desktop_logs(&std_dir));
     }
 
     #[test]

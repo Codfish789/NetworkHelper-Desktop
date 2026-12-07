@@ -1,7 +1,5 @@
 use crate::core_client::{CoreClient, EndpointConfig};
-use networkhelper_service_protocol::{
-    default_install_bin_dir, default_service_data_dir, default_service_ipc_endpoint,
-};
+use networkhelper_service_protocol::{default_service_data_dir, default_service_ipc_endpoint};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,24 +11,6 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ServiceBridgeStatus {
-    pub service_reachable: bool,
-    pub service_mode_active: bool,
-    pub sidecar_running: bool,
-    pub core_binary_path: Option<String>,
-    pub service_binary_path: Option<String>,
-    pub bundled_core_sha256: Option<String>,
-    pub bundled_version: String,
-    pub service_upgrade_needed: bool,
-    pub is_appimage: bool,
-    pub service_info: Option<Value>,
-    pub os: String,
-    pub arch: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -380,55 +360,6 @@ impl ServiceBridge {
             .map_err(ServiceIpcError::into_string)
     }
 
-    #[allow(dead_code)]
-    pub async fn status(&self) -> ServiceBridgeStatus {
-        let svc_info = self
-            .service_request("GET", "/service/v1/status", None, 4)
-            .await
-            .ok();
-        let service_reachable = svc_info.is_some();
-        let service_mode_active = svc_info
-            .as_ref()
-            .and_then(|v| v.get("coreRunning"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let core_bin = Self::locate_binary("networkhelper-core");
-        let svc_bin = Self::locate_binary("networkhelper-service");
-        let bundled_version = Self::bundled_version();
-        let bundled_core_sha256 = match core_bin.as_deref() {
-            Some(p) => self.compute_cached_core_sha256(p).await,
-            None => None,
-        };
-        let service_upgrade_needed = detect_service_upgrade_needed(
-            svc_info.as_ref(),
-            &bundled_version,
-            bundled_core_sha256.as_deref(),
-        );
-
-        let mut sc = self.sidecar_child.lock().await;
-        let sidecar_running = if let Some(ref mut managed) = *sc {
-            matches!(managed.child.try_wait(), Ok(None))
-        } else {
-            false
-        };
-
-        ServiceBridgeStatus {
-            service_reachable,
-            service_mode_active,
-            sidecar_running,
-            core_binary_path: core_bin.map(|p| p.to_string_lossy().to_string()),
-            service_binary_path: svc_bin.map(|p| p.to_string_lossy().to_string()),
-            bundled_core_sha256,
-            bundled_version,
-            service_upgrade_needed,
-            is_appimage: Self::is_running_in_appimage(),
-            service_info: svc_info,
-            os: std::env::consts::OS.to_string(),
-            arch: std::env::consts::ARCH.to_string(),
-        }
-    }
-
     /// Seamlessly ensures a working NetworkHelper-Core engine is connected and healthy:
     /// 1. If a manual endpoint override is active and healthy, keep using it.
     /// 2. Otherwise, prefer the built-in SYSTEM service over OS-authenticated local IPC FIRST
@@ -576,80 +507,6 @@ impl ServiceBridge {
         }
     }
 
-    /// Requests OS privilege elevation (in a blocking worker thread so the async runtime never stalls)
-    /// to install pinned binaries into root/Administrator-owned storage and start `networkhelper-service`.
-    #[allow(dead_code)]
-    pub async fn install_system_service(&self, core_client: &CoreClient) -> Result<String, String> {
-        if Self::is_running_in_appimage() {
-            return Err(
-                "System Service installation is unavailable inside a Linux AppImage (pkexec/root cannot access user FUSE mounts). Install the native .deb or .rpm package for System Service Mode, or continue using built-in User Sidecar Mode."
-                    .to_string(),
-            );
-        }
-        let svc_bin = Self::locate_binary("networkhelper-service").ok_or_else(|| {
-            "networkhelper-service binary not found beside desktop app".to_string()
-        })?;
-        let core_bin = Self::locate_binary("networkhelper-core")
-            .ok_or_else(|| "networkhelper-core binary not found beside desktop app".to_string())?;
-        let svc_clone = svc_bin.clone();
-        let core_clone = core_bin.clone();
-        tokio::task::spawn_blocking(move || {
-            run_elevated_service_action(&svc_clone, "install", Some(&core_clone))
-        })
-        .await
-        .map_err(|e| format!("elevation task join failed: {}", e))??;
-
-        // Poll for service & Core endpoint readiness instead of a blind fixed sleep.
-        for _ in 0..24 {
-            if let Some(ep) = Self::query_service_core_endpoint().await {
-                if core_client.set_endpoint(ep, false).await.is_ok()
-                    && is_core_healthy(core_client, Duration::from_millis(800)).await
-                {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Ok(format!(
-            "Installed and started pinned SYSTEM service using {}",
-            svc_bin.display()
-        ))
-    }
-
-    /// Requests OS privilege elevation to stop and remove `networkhelper-service`.
-    /// Prefers the root/Administrator-installed pinned service binary when present.
-    #[allow(dead_code)]
-    pub async fn uninstall_system_service(&self) -> Result<String, String> {
-        let svc_name = if cfg!(target_os = "windows") {
-            "networkhelper-service.exe"
-        } else {
-            "networkhelper-service"
-        };
-        let pinned = default_install_bin_dir().join(svc_name);
-        let svc_bin = if std::fs::symlink_metadata(&pinned)
-            .map(|m| !m.file_type().is_symlink() && m.is_file())
-            .unwrap_or(false)
-        {
-            pinned
-        } else if Self::is_running_in_appimage() {
-            return Err(
-                "No pinned System Service installation was found, and pkexec cannot execute binaries inside an AppImage FUSE mount."
-                    .to_string(),
-            );
-        } else {
-            Self::locate_binary("networkhelper-service").ok_or_else(|| {
-                "networkhelper-service binary not found beside desktop app".to_string()
-            })?
-        };
-        let svc_clone = svc_bin.clone();
-        tokio::task::spawn_blocking(move || {
-            run_elevated_service_action(&svc_clone, "uninstall", None)
-        })
-        .await
-        .map_err(|e| format!("elevation task join failed: {}", e))??;
-        Ok("Uninstalled SYSTEM service".to_string())
-    }
-
     async fn poll_and_bind_service_core_endpoint(&self, core_client: &CoreClient) {
         for _ in 0..12 {
             if let Some(ep) = Self::query_service_core_endpoint().await {
@@ -669,34 +526,6 @@ impl ServiceBridge {
                 "/service/v1/core/start",
                 Some(serde_json::json!({})),
                 10,
-            )
-            .await?;
-        self.poll_and_bind_service_core_endpoint(core_client).await;
-        Ok(info)
-    }
-
-    #[allow(dead_code)]
-    pub async fn stop_core_via_service(&self) -> Result<Value, String> {
-        self.service_request(
-            "POST",
-            "/service/v1/core/stop",
-            Some(serde_json::json!({})),
-            15,
-        )
-        .await
-    }
-
-    #[allow(dead_code)]
-    pub async fn restart_core_via_service(
-        &self,
-        core_client: &CoreClient,
-    ) -> Result<Value, String> {
-        let info = self
-            .service_request(
-                "POST",
-                "/service/v1/core/restart",
-                Some(serde_json::json!({})),
-                15,
             )
             .await?;
         self.poll_and_bind_service_core_endpoint(core_client).await;
@@ -1227,29 +1056,30 @@ pub fn is_process_elevated() -> bool {
     networkhelper_service_protocol::win_hardening::is_process_elevated()
 }
 
-/// Prepares a dedicated WebView2 user-data directory (`C:\ProgramData\NetworkHelper-WebView`)
-/// with non-reparse/non-hardlink verification and AppContainer-compatible ACLs when Desktop
-/// is explicitly run elevated on Windows.
+/// Prepares a dedicated per-user WebView2 user-data directory
+/// (`C:\ProgramData\NetworkHelper-WebView\<user_sid>`) with non-reparse/non-hardlink
+/// verification and AppContainer-compatible ACLs when Desktop is explicitly run elevated on Windows.
 #[cfg(target_os = "windows")]
 pub fn ensure_elevated_webview_dir(dir: &Path) -> Result<PathBuf, String> {
     networkhelper_service_protocol::win_hardening::ensure_elevated_webview_dir(dir)?;
     Ok(dir.to_path_buf())
 }
 
-/// When Desktop is explicitly launched elevated on Windows, creates and hardens
-/// `C:\ProgramData\NetworkHelper-WebView` BEFORE creating the WebView2 window and
-/// exports `WEBVIEW2_USER_DATA_FOLDER` so elevated WebView2 NEVER loads Medium-IL `%LOCALAPPDATA%`.
+/// When Desktop is explicitly launched elevated on Windows, creates and hardens a per-user
+/// profile under `C:\ProgramData\NetworkHelper-WebView\<user_sid>` BEFORE creating the WebView2
+/// window and exports `WEBVIEW2_USER_DATA_FOLDER` so elevated WebView2 NEVER loads Medium-IL
+/// `%LOCALAPPDATA%` and distinct Admin accounts never collide on a shared profile directory.
 #[cfg(target_os = "windows")]
 pub fn prepare_elevated_webview_profile() -> Result<Option<PathBuf>, String> {
     if !is_process_elevated() {
         return Ok(None);
     }
-    let dir = networkhelper_service_protocol::default_elevated_webview_data_dir();
+    let dir = networkhelper_service_protocol::default_elevated_webview_profile_dir()?;
     let hardened = ensure_elevated_webview_dir(&dir)?;
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &hardened);
     info!(
         webview_data_dir = %hardened.display(),
-        "Isolated elevated Windows WebView2 profile to admin-private ProgramData directory"
+        "Isolated elevated Windows WebView2 profile to per-user admin-private ProgramData directory"
     );
     Ok(Some(hardened))
 }
@@ -1554,288 +1384,9 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Quotes a single argument according to Windows `CommandLineToArgvW` rules.
-#[allow(dead_code)]
-pub fn quote_windows_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            backslashes = 0;
-            out.push(ch);
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
-
-#[allow(dead_code)]
-pub fn escape_posix_single_quoted(s: &str) -> Result<String, String> {
-    if s.chars().any(|c| c.is_control()) {
-        return Err("refusing control character in elevated shell argument".into());
-    }
-    Ok(format!("'{}'", s.replace('\'', "'\\''")))
-}
-
-#[allow(dead_code)]
-pub fn escape_applescript_string(s: &str) -> Result<String, String> {
-    if s.chars()
-        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
-    {
-        return Err("refusing control or line-separator character in AppleScript argument".into());
-    }
-    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
-#[cfg(target_os = "windows")]
-#[allow(dead_code)]
-fn current_windows_user_sid() -> Option<String> {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    unsafe {
-        let mut token: HANDLE = INVALID_HANDLE_VALUE;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let mut len = 0u32;
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        if len == 0 {
-            CloseHandle(token);
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, len, &mut len);
-        CloseHandle(token);
-        if ok == 0 {
-            return None;
-        }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut wide_ptr: *mut u16 = null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
-            return None;
-        }
-        let mut slen = 0usize;
-        while *wide_ptr.add(slen) != 0 {
-            slen += 1;
-        }
-        let out = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, slen));
-        LocalFree(wide_ptr as HLOCAL);
-        if out.starts_with("S-1-5-21-") || out.starts_with("S-1-12-1-") {
-            Some(out)
-        } else {
-            None
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn run_elevated_service_action(
-    service_bin: &Path,
-    action: &str,
-    core_src: Option<&Path>,
-) -> Result<(), String> {
-    if action != "install" && action != "uninstall" {
-        return Err(format!("unsupported elevated action: {}", action));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use std::ptr::null;
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-        use windows_sys::Win32::UI::Shell::{
-            ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-        fn wide_null(s: &OsStr) -> Vec<u16> {
-            s.encode_wide().chain(std::iter::once(0)).collect()
-        }
-
-        let mut args = vec![action.to_string()];
-        if let Some(c) = core_src {
-            args.push("--core-src".to_string());
-            args.push(c.to_string_lossy().to_string());
-        }
-        if action == "install" {
-            if let Some(sid) = current_windows_user_sid() {
-                args.push("--allowed-sid".to_string());
-                args.push(sid);
-            }
-        }
-        let params_str = args
-            .iter()
-            .map(|a| quote_windows_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let verb_w = wide_null(OsStr::new("runas"));
-        let file_w = wide_null(service_bin.as_os_str());
-        let params_w = wide_null(OsStr::new(&params_str));
-
-        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-        sei.lpVerb = verb_w.as_ptr();
-        sei.lpFile = file_w.as_ptr();
-        sei.lpParameters = params_w.as_ptr();
-        sei.lpDirectory = null();
-        sei.nShow = SW_HIDE;
-
-        let ok = unsafe { ShellExecuteExW(&mut sei) };
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(format!("UAC elevation was canceled or failed: {}", err));
-        }
-        if sei.hProcess == 0 {
-            return Err("UAC elevation did not return a child process handle".into());
-        }
-        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
-        if wait_rc == WAIT_TIMEOUT {
-            unsafe {
-                CloseHandle(sei.hProcess);
-            }
-            return Err(format!(
-                "elevated networkhelper-service {} timed out after 180s",
-                action
-            ));
-        }
-        let mut exit_code: u32 = 1;
-        let got_code = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
-        unsafe {
-            CloseHandle(sei.hProcess);
-        }
-        if got_code == 0 || exit_code != 0 {
-            return Err(format!(
-                "elevated networkhelper-service {} failed with exit code {}",
-                action, exit_code
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let pkexec = if Path::new("/usr/bin/pkexec").exists() {
-            "/usr/bin/pkexec"
-        } else {
-            "/bin/pkexec"
-        };
-        let mut cmd = Command::new(pkexec);
-        cmd.arg(service_bin).arg(action);
-        if let Some(c) = core_src {
-            cmd.arg("--core-src").arg(c);
-        }
-        if action == "install" {
-            let uid = unsafe { libc::geteuid() };
-            cmd.arg("--allowed-uid").arg(uid.to_string());
-        }
-        let out = cmd
-            .output()
-            .map_err(|e| format!("pkexec elevation failed: {}", e))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                "pkexec authentication failed or canceled".into()
-            } else {
-                format!("pkexec failed: {}", stderr)
-            });
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut shell_cmd = format!(
-            "{} {}",
-            escape_posix_single_quoted(&service_bin.to_string_lossy())?,
-            action
-        );
-        if let Some(c) = core_src {
-            shell_cmd.push_str(&format!(
-                " --core-src {}",
-                escape_posix_single_quoted(&c.to_string_lossy())?
-            ));
-        }
-        if action == "install" {
-            let uid = unsafe { libc::geteuid() };
-            shell_cmd.push_str(&format!(" --allowed-uid {}", uid));
-        }
-        let script = format!(
-            "do shell script \"{}\" with administrator privileges",
-            escape_applescript_string(&shell_cmd)?
-        );
-        let out = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .output()
-            .map_err(|e| format!("osascript elevation failed: {}", e))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if stderr.is_empty() {
-                "macOS administrator authorization canceled or failed".into()
-            } else {
-                format!("macOS elevation failed: {}", stderr)
-            });
-        }
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (service_bin, action, core_src);
-        Err("elevated service action unsupported on this OS".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn escapes_applescript_shell_and_windows_args_safely() {
-        let tricky = r#"/Users/O'Reilly/App "Test"\bin/svc"#;
-        let sh = escape_posix_single_quoted(tricky).unwrap();
-        assert!(sh.contains(r"'\''"));
-        let as_str = escape_applescript_string(&sh).unwrap();
-        assert!(as_str.contains(r#"\""#));
-        assert!(as_str.contains(r"\\"));
-        assert!(escape_applescript_string("bad\nline").is_err());
-        assert!(escape_applescript_string("bad\tcontrol").is_err());
-        assert!(escape_applescript_string("bad\x07bell").is_err());
-        assert!(escape_applescript_string("bad\x7fdel").is_err());
-        assert!(escape_applescript_string("bad\u{0085}nel").is_err());
-        assert!(escape_applescript_string("bad\u{2028}ls").is_err());
-        assert!(escape_applescript_string("bad\u{2029}ps").is_err());
-        assert!(escape_posix_single_quoted("bad\x07bell").is_err());
-
-        assert_eq!(quote_windows_arg("install"), "install");
-        assert_eq!(
-            quote_windows_arg(r#"C:\Program Files\My "App"\"#),
-            r#""C:\Program Files\My \"App\"\\""#
-        );
-    }
 
     #[test]
     fn parses_http1_and_rejects_truncated_chunked_ipc_responses() {
@@ -2074,7 +1625,7 @@ mod tests {
                 );
                 let resp = if req
                     .to_ascii_lowercase()
-                    .contains("authorization: bearer good-secret")
+                    .contains("authorization: bearer good-control-secret-0123456789ab")
                 {
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 19\r\n\r\n{\"version\":\"1.4.3\"}"
                 } else {
@@ -2108,7 +1659,7 @@ mod tests {
                 EndpointConfig {
                     http_url: format!("http://{}", addr),
                     ipc_path: None,
-                    secret: Some("good-secret".into()),
+                    secret: Some("good-control-secret-0123456789ab".into()),
                     mode: "service".into(),
                 },
                 true,

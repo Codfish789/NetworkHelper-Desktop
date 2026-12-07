@@ -1,10 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { ConfirmDialog, CopyButton } from "./components/ui";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { LogsTab } from "./pages/activity/LogsTab";
+import { DiagnosticsTab } from "./pages/activity/DiagnosticsTab";
+import { SubscriptionsTab } from "./pages/rules/SubscriptionsTab";
+import { SettingsPage } from "./pages/SettingsPage";
+import { DEMO_SNAPSHOT } from "./services/demoData";
 import { I18nContext, translate } from "./i18n";
 import type { LogEntry } from "./types/api";
 
@@ -688,5 +692,165 @@ describe("NetworkHelper Desktop UI", () => {
     ).toHaveAttribute("aria-checked", "true");
 
     localStorage.clear();
+  });
+
+  it("keeps Settings Download Update clickable while installing, wraps SettingRow actions, and tracks concurrent busy keys independently", async () => {
+    const user = userEvent.setup();
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+        translate("en-US", key, vars),
+    };
+
+    // 1. SettingsPage: Download Update stays enabled (clickable) with spinning icon when updateInstalling=true
+    //    and SettingRow + action container include flex-wrap for narrow 920px viewports.
+    const onOpenUpdateDownload = vi.fn();
+    const { unmount: unmountSettings } = render(
+      <I18nContext.Provider value={ctxVal}>
+        <SettingsPage
+          snapshot={DEMO_SNAPSHOT}
+          themePref="auto"
+          onChangeTheme={() => {}}
+          accent="blue"
+          onChangeAccent={() => {}}
+          locale="en-US"
+          onChangeLocale={async () => {}}
+          onSaveScheduler={async () => {}}
+          onSaveSpeedTest={async () => {}}
+          onRunSpeedTestNow={async () => {}}
+          onSaveIpUpdate={async () => {}}
+          onRunIpUpdateNow={async () => {}}
+          appVersion="1.5.7"
+          updateChecking={false}
+          updateInstalling={true}
+          updateInfo={{
+            currentVersion: "1.5.7",
+            latestVersion: "1.6.0",
+            updateAvailable: true,
+            canAutoInstall: true,
+            checkedAt: "2026-12-10T10:05:00Z",
+            noReleaseYet: false,
+          }}
+          autoInstallUpdates={false}
+          onChangeAutoInstallUpdates={() => {}}
+          onCheckUpdates={() => {}}
+          onOpenUpdateDownload={onOpenUpdateDownload}
+        />
+      </I18nContext.Provider>,
+    );
+    const dlBtn = screen.getByRole("button", { name: "Download Update" });
+    expect(dlBtn).toBeEnabled();
+    expect(dlBtn.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+    expect(dlBtn.parentElement?.className).toContain("flex-wrap");
+    expect(dlBtn.parentElement?.className).toContain("justify-end");
+    expect(dlBtn.parentElement?.parentElement?.className).toContain("flex-wrap");
+    await user.click(dlBtn);
+    expect(onOpenUpdateDownload).toHaveBeenCalledTimes(1);
+    unmountSettings();
+
+    // 2. SubscriptionsTab: concurrent per-row syncs track busy state independently in a Set
+    const resolvers: Record<string, () => void> = {};
+    const onSyncSub = vi.fn(
+      (id: string) =>
+        new Promise<void>((resolve) => {
+          resolvers[id] = resolve;
+        }),
+    );
+    const subSnap = {
+      ...DEMO_SNAPSHOT,
+      subscriptions: [
+        {
+          id: "sub-a",
+          name: "Sub A",
+          url: "https://example.com/a.yaml",
+          enabled: true,
+          updateIntervalSec: 3600,
+          autoApply: false,
+          ruleCount: 2,
+        },
+        {
+          id: "sub-b",
+          name: "Sub B",
+          url: "https://example.com/b.yaml",
+          enabled: true,
+          updateIntervalSec: 3600,
+          autoApply: false,
+          ruleCount: 3,
+        },
+      ],
+    };
+    const { unmount: unmountSubs } = render(
+      <I18nContext.Provider value={ctxVal}>
+        <SubscriptionsTab
+          snapshot={subSnap}
+          onUpsertSub={async () => {}}
+          onToggleSub={async () => {}}
+          onDeleteSub={async () => {}}
+          onPreviewSub={async () => undefined}
+          onSyncSub={onSyncSub}
+          onSyncAll={async () => {}}
+        />
+      </I18nContext.Provider>,
+    );
+    const syncButtons = screen.getAllByRole("button", { name: "Sync" });
+    expect(syncButtons).toHaveLength(2);
+    await user.click(syncButtons[0]);
+    await user.click(syncButtons[1]);
+    expect(syncButtons[0]).toBeDisabled();
+    expect(syncButtons[1]).toBeDisabled();
+    // Completing Sub A must NOT clear Sub B's loading/disabled state!
+    await act(async () => {
+      resolvers["sub-a"]();
+    });
+    await vi.waitFor(() => {
+      expect(syncButtons[0]).toBeEnabled();
+    });
+    expect(syncButtons[1]).toBeDisabled();
+    await act(async () => {
+      resolvers["sub-b"]();
+    });
+    await vi.waitFor(() => {
+      expect(syncButtons[1]).toBeEnabled();
+    });
+    unmountSubs();
+
+    // 3. DiagnosticsTab: concurrent doctor + probe track busy state independently in a Set
+    let resolveDoctor!: () => void;
+    let resolveProbe!: () => void;
+    render(
+      <I18nContext.Provider value={ctxVal}>
+        <DiagnosticsTab
+          snapshot={DEMO_SNAPSHOT}
+          doctor={null}
+          health={null}
+          resolvers={[]}
+          jobRunning={false}
+          onRunProbe={() => new Promise<void>((r) => { resolveProbe = r; })}
+          onRunHealth={async () => {}}
+          onRunCheckup={() => new Promise<void>((r) => { resolveDoctor = r; })}
+          onTestDns={async () => {}}
+        />
+      </I18nContext.Provider>,
+    );
+    const probeBtn = screen.getByRole("button", { name: "Probe" });
+    const checkupBtn = screen.getByRole("button", { name: "System Checkup" });
+    await user.click(probeBtn);
+    await user.click(checkupBtn);
+    expect(probeBtn).toBeDisabled();
+    expect(checkupBtn).toBeDisabled();
+    await act(async () => {
+      resolveProbe();
+    });
+    await vi.waitFor(() => {
+      expect(probeBtn).toBeEnabled();
+    });
+    expect(checkupBtn).toBeDisabled();
+    await act(async () => {
+      resolveDoctor();
+    });
+    await vi.waitFor(() => {
+      expect(checkupBtn).toBeEnabled();
+    });
   });
 });

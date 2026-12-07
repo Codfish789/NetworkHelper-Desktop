@@ -1,4 +1,4 @@
-use crate::{is_networkhelper_owned_path, owned_hardening_segments};
+use crate::{is_networkhelper_owned_component, is_networkhelper_owned_path};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -762,21 +762,32 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
     let elevated = is_process_elevated();
 
     // Fast path when directory already exists and is strictly admin-private verified.
+    // Still run a fast non-mutating subtree validation against symlinks/reparse points.
     if !always_harden_subtree && elevated {
         if let Ok(is_dir) = verify_non_reparse_no_hardlink(path) {
             if is_dir && verify_admin_write_protected(path, true).is_ok() {
+                validate_subtree_no_reparse_readonly(path)?;
                 return Ok(());
             }
         }
     }
 
+    // Create/verify component-by-component and reclaim ownership + apply protected ACL on every
+    // owned or newly created parent segment IMMEDIATELY before creating or traversing any child
+    // (closing parent-before-child directory creation TOCTOU windows).
     let mut current = PathBuf::new();
-    let mut created_segments: Vec<PathBuf> = Vec::new();
+    let mut inside_owned_tree = false;
     for comp in path.components() {
         current.push(comp);
         if current.parent().is_none() {
             continue;
         }
+        if let Component::Normal(name) = comp {
+            if is_networkhelper_owned_component(name) {
+                inside_owned_tree = true;
+            }
+        }
+        let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || is_reparse_point_if_exists(&current)? {
@@ -792,16 +803,13 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current)
                     .map_err(|ce| format!("create dir {}: {}", current.display(), ce))?;
-                created_segments.push(current.clone());
+                created_now = true;
             }
             Err(e) => return Err(format!("stat dir {}: {}", current.display(), e)),
         }
-    }
-
-    let segments = owned_hardening_segments(path, &created_segments);
-    if elevated {
-        for seg in &segments {
-            apply_admin_private_acl(seg)?;
+        let is_leaf = current == path;
+        if elevated && (inside_owned_tree || created_now || is_leaf) {
+            apply_admin_private_acl(&current)?;
         }
     }
 
@@ -821,20 +829,18 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
 }
 
 const WEBVIEW_MODIFY_NO_ACL_HEX: &str = "0x001301ff";
+const WEBVIEW_PARENT_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;AC)(A;;FX;;;S-1-15-2-2)";
 const WEBVIEW_FORBIDDEN_NONPRIV_MASK: u32 = 0x0004_0000 // WRITE_DAC
     | 0x0008_0000 // WRITE_OWNER
     | 0x1000_0000; // GENERIC_ALL
 
-fn is_allowed_webview_nonpriv_sid(sid: &str, allowed_user_sid: Option<&str>) -> bool {
-    if sid == "S-1-15-2-1" || sid == "S-1-15-2-2" {
-        return true;
-    }
-    if let Some(user_sid) = allowed_user_sid {
-        if !is_privileged_sid(user_sid) && sid == user_sid {
-            return true;
-        }
-    }
-    false
+fn is_allowed_webview_nonpriv_sid(sid: &str) -> bool {
+    // Strictly permit sandboxed Edge WebView2 AppContainer SIDs only (`AC` / `S-1-15-2-2`).
+    // Elevated desktop processes hold `BA` (`S-1-5-32-544`) or `SY` (`S-1-5-18`) in their token,
+    // so granting `{user_sid}` is unnecessary and would expose the elevated profile to Medium-IL
+    // same-user tampering.
+    sid == "S-1-15-2-1" || sid == "S-1-15-2-2"
 }
 
 unsafe fn verify_elevated_webview_security_descriptor(
@@ -842,7 +848,6 @@ unsafe fn verify_elevated_webview_security_descriptor(
     owner_sid: *mut std::ffi::c_void,
     dacl: *mut ACL,
     path: &Path,
-    allowed_user_sid: Option<&str>,
 ) -> Result<(), String> {
     let mut ctrl = 0u16;
     let mut rev = 0u32;
@@ -911,7 +916,7 @@ unsafe fn verify_elevated_webview_security_descriptor(
                 if is_privileged_sid(&sid_str) {
                     continue;
                 }
-                if !is_allowed_webview_nonpriv_sid(&sid_str, allowed_user_sid) {
+                if !is_allowed_webview_nonpriv_sid(&sid_str) {
                     return Err(format!(
                         "{} grants WebView2 access to unauthorized SID {}",
                         path.display(),
@@ -942,9 +947,11 @@ unsafe fn verify_elevated_webview_security_descriptor(
     Ok(())
 }
 
-/// Verifies that an elevated WebView2 directory is owned by `SY`/`BA`, has `SE_DACL_PROTECTED`,
-/// grants zero `WRITE_DAC`/`WRITE_OWNER`/`GENERIC_ALL` rights to non-privileged entries,
-/// contains zero unauthorized SIDs, and sits under non-hijackable ancestors.
+/// Verifies that an elevated WebView2 profile directory is owned by `SY`/`BA`, has
+/// `SE_DACL_PROTECTED`, grants zero `WRITE_DAC`/`WRITE_OWNER`/`GENERIC_ALL` rights to
+/// non-privileged entries, contains zero unauthorized SIDs (only `SY`/`BA` + AppContainer
+/// `AC`/`S-1-15-2-2`), and sits under strictly write-protected `NetworkHelper*` owned ancestors
+/// and non-hijackable OS ancestors.
 pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
     validate_local_disk_path(path)?;
     verify_no_reparse_ancestors(path)?;
@@ -974,10 +981,7 @@ pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
             rc
         ));
     }
-    let user_sid = current_user_sid_string();
-    let res = unsafe {
-        verify_elevated_webview_security_descriptor(sd, owner_sid, dacl, path, user_sid.as_deref())
-    };
+    let res = unsafe { verify_elevated_webview_security_descriptor(sd, owner_sid, dacl, path) };
     unsafe { LocalFree(sd as HLOCAL) };
     res?;
 
@@ -985,7 +989,51 @@ pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
         if anc.parent().is_none() {
             break;
         }
-        verify_single_path_acl(anc, false)?;
+        let strict_owned = is_networkhelper_owned_path(anc);
+        verify_single_path_acl(anc, strict_owned)?;
+    }
+    Ok(())
+}
+
+/// Fast non-mutating directory walk rejecting symlinks, NTFS reparse points / junctions, and
+/// hardlinks inside `root` without attempting to rewrite ACLs on actively locked browser files.
+pub fn validate_subtree_no_reparse_readonly(root: &Path) -> Result<(), String> {
+    const MAX_DEPTH: usize = 32;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err(format!(
+                "refusing overly deep directory hierarchy under {}",
+                root.display()
+            ));
+        }
+        let entries =
+            std::fs::read_dir(&dir).map_err(|e| format!("read dir {}: {}", dir.display(), e))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("iterate dir {}: {}", dir.display(), e))?;
+            let child = entry.path();
+            let meta = match std::fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("stat child {}: {}", child.display(), e)),
+            };
+            if meta.file_type().is_symlink() || is_reparse_point_if_exists(&child)? {
+                return Err(format!(
+                    "refusing symlink/reparse entry inside hardened directory {}",
+                    child.display()
+                ));
+            }
+            if meta.is_dir() {
+                stack.push((child, depth + 1));
+            } else if meta.is_file() {
+                if let Err(err) = verify_non_reparse_no_hardlink(&child) {
+                    if err.starts_with("refusing ") {
+                        return Err(err);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1026,34 +1074,47 @@ fn harden_webview_subtree_recursive(root: &Path, apply_acl: bool) -> Result<(), 
     Ok(())
 }
 
-/// Ensures a dedicated WebView2 data directory (`C:\ProgramData\NetworkHelper-WebView`) exists
-/// when Desktop is explicitly launched elevated on Windows, granting `FA` strictly to `SYSTEM`
-/// and `Administrators`, and Modify/RWXD WITHOUT `WRITE_DAC`/`WRITE_OWNER` (`0x001301ff`) to
-/// WebView2's sandboxed AppContainer SIDs (`AC` / `S-1-15-2-2`) and the launching user SID while
-/// keeping `C:\ProgramData\NetworkHelper` strictly `SY`/`BA` only and rejecting reparse points
-/// and hardlinks.
+/// Ensures a dedicated per-user WebView2 data directory
+/// (`C:\ProgramData\NetworkHelper-WebView\<user_sid>`) exists when Desktop is explicitly launched
+/// elevated on Windows:
+/// - Hardens parent `C:\ProgramData\NetworkHelper-WebView` parent-before-child with `SY`/`BA` full
+///   control and non-inheriting AppContainer traverse (`FX`) only (zero write/delete for non-admins).
+/// - Hardens the per-user profile dir with `FA` strictly for `SYSTEM`/`Administrators` and
+///   Modify/RWXD WITHOUT `WRITE_DAC`/`WRITE_OWNER` (`0x001301ff`) strictly for WebView2's sandboxed
+///   AppContainer SIDs (`AC` / `S-1-15-2-2`), omitting Medium-IL `{user_sid}` completely.
+/// - ALWAYS validates the profile subtree against symlinks, NTFS reparse points / junctions, and
+///   hardlinks — even on the fast path when root ACL verification already passes on relaunch!
 pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
     validate_local_disk_path(path)?;
     verify_no_reparse_ancestors(path)?;
 
     let elevated = is_process_elevated();
 
-    // Fast path when directory already exists and passes strict WebView2 ACL verification
-    // (avoiding touching active browser-locked files on single-instance relaunches).
+    // Fast path when directory already exists and passes strict WebView2 ACL verification:
+    // skip mutating ACLs on actively locked browser files, but ALWAYS run a fast non-mutating
+    // subtree walk rejecting any symlinks, junctions, reparse points, or hardlinks.
     if elevated {
         if let Ok(is_dir) = verify_non_reparse_no_hardlink(path) {
             if is_dir && verify_elevated_webview_acl(path).is_ok() {
+                validate_subtree_no_reparse_readonly(path)?;
                 return Ok(());
             }
         }
     }
 
     let mut current = PathBuf::new();
+    let mut inside_owned_tree = false;
     for comp in path.components() {
         current.push(comp);
         if current.parent().is_none() {
             continue;
         }
+        if let Component::Normal(name) = comp {
+            if is_networkhelper_owned_component(name) {
+                inside_owned_tree = true;
+            }
+        }
+        let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || is_reparse_point_if_exists(&current)? {
@@ -1069,18 +1130,23 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 std::fs::create_dir(&current)
                     .map_err(|ce| format!("create dir {}: {}", current.display(), ce))?;
+                created_now = true;
             }
             Err(e) => return Err(format!("stat dir {}: {}", current.display(), e)),
+        }
+        let is_leaf = current == path;
+        if elevated {
+            if is_leaf {
+                apply_elevated_webview_acl(&current)?;
+            } else if inside_owned_tree || created_now {
+                apply_webview_parent_acl(&current)?;
+            }
         }
     }
 
     let is_dir = verify_non_reparse_no_hardlink(path)?;
     if !is_dir {
         return Err(format!("expected directory at {}", path.display()));
-    }
-
-    if elevated {
-        apply_elevated_webview_acl(path)?;
     }
 
     // First creation or failed ACL verification (e.g. squatted directory): validate and harden
@@ -1093,32 +1159,21 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn build_elevated_webview_sddl_for(is_dir: bool, user_sid: Option<&str>) -> String {
+fn build_elevated_webview_sddl(is_dir: bool) -> String {
     let flags = if is_dir { "OICI" } else { "" };
-    let mut sddl = format!(
+    format!(
         "D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};{mask};;;AC)(A;{flags};{mask};;;S-1-15-2-2)",
         flags = flags,
         mask = WEBVIEW_MODIFY_NO_ACL_HEX
-    );
-    if let Some(sid) = user_sid {
-        if !is_privileged_sid(sid) {
-            sddl.push_str(&format!(
-                "(A;{flags};{mask};;;{sid})",
-                flags = flags,
-                mask = WEBVIEW_MODIFY_NO_ACL_HEX,
-                sid = sid
-            ));
-        }
-    }
-    sddl
+    )
 }
 
-fn build_elevated_webview_sddl(is_dir: bool) -> String {
-    let sid = current_user_sid_string();
-    build_elevated_webview_sddl_for(is_dir, sid.as_deref())
-}
-
-fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
+fn apply_custom_protected_sddl(
+    path: &Path,
+    dir_sddl: &str,
+    file_sddl: &str,
+    label: &str,
+) -> Result<(), String> {
     verify_no_reparse_ancestors(path)?;
     try_enable_privilege("SeTakeOwnershipPrivilege");
     try_enable_privilege("SeRestorePrivilege");
@@ -1146,8 +1201,8 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
         ) {
             Ok((handle, info)) => {
                 let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let sddl = build_elevated_webview_sddl(is_dir);
-                let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), &sddl)?;
+                let sddl = if is_dir { dir_sddl } else { file_sddl };
+                let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
                 let rc = unsafe {
                     SetSecurityInfo(
                         handle.0,
@@ -1175,7 +1230,7 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
 
         // Two-step fallback for squatted directories where an unprivileged user stripped
         // WRITE_DAC/READ_CONTROL from Administrators: reclaim ownership first, then verify
-        // NTFS volume + file ID on reopen before applying the protected WebView2 DACL.
+        // NTFS volume + file ID on reopen before applying the protected DACL.
         let (owner_handle, info1) =
             open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
         let rc_owner = unsafe {
@@ -1192,7 +1247,8 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
         drop(owner_handle);
         if rc_owner != ERROR_SUCCESS {
             return Err(format!(
-                "SetSecurityInfo(WebView2 OWNER, {}) failed with Win32 error {}",
+                "SetSecurityInfo({} OWNER, {}) failed with Win32 error {}",
+                label,
                 path.display(),
                 rc_owner
             ));
@@ -1209,13 +1265,14 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
             || info2.nFileIndexLow != info1.nFileIndexLow
         {
             return Err(format!(
-                "object identity changed during WebView2 ACL hardening of {} (TOCTOU detected)",
+                "object identity changed during {} ACL hardening of {} (TOCTOU detected)",
+                label,
                 path.display()
             ));
         }
         let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        let sddl = build_elevated_webview_sddl(is_dir);
-        let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), &sddl)?;
+        let sddl = if is_dir { dir_sddl } else { file_sddl };
+        let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
         let rc_dacl = unsafe {
             SetSecurityInfo(
                 dacl_handle.0,
@@ -1230,7 +1287,8 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
         unsafe { LocalFree(sd as HLOCAL) };
         if rc_dacl != ERROR_SUCCESS {
             return Err(format!(
-                "SetSecurityInfo(WebView2 DACL, {}) failed with Win32 error {}",
+                "SetSecurityInfo({} DACL, {}) failed with Win32 error {}",
+                label,
                 path.display(),
                 rc_dacl
             ));
@@ -1239,6 +1297,21 @@ fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
     })();
     unsafe { LocalFree(owner_psid as HLOCAL) };
     res
+}
+
+fn apply_webview_parent_acl(path: &Path) -> Result<(), String> {
+    apply_custom_protected_sddl(
+        path,
+        WEBVIEW_PARENT_DIR_SDDL,
+        ADMIN_PRIVATE_FILE_SDDL,
+        "WebView2 parent",
+    )
+}
+
+fn apply_elevated_webview_acl(path: &Path) -> Result<(), String> {
+    let dir_sddl = build_elevated_webview_sddl(true);
+    let file_sddl = build_elevated_webview_sddl(false);
+    apply_custom_protected_sddl(path, &dir_sddl, &file_sddl, "WebView2")
 }
 
 #[cfg(test)]
@@ -1418,7 +1491,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn verify_webview_sddl(sddl: &str, allowed_user_sid: Option<&str>) -> Result<(), String> {
+    fn verify_webview_sddl(sddl: &str) -> Result<(), String> {
         use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
         let wide = to_wide_null(OsStr::new(sddl));
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
@@ -1448,8 +1521,7 @@ mod tests {
                 sd,
                 owner_sid,
                 if present != 0 { dacl } else { null_mut() },
-                Path::new(r"C:\ProgramData\NetworkHelper-WebView"),
-                allowed_user_sid,
+                Path::new(r"C:\ProgramData\NetworkHelper-WebView\S-1-5-21-1-2-3-1001"),
             )
         };
         unsafe { LocalFree(sd as HLOCAL) };
@@ -1457,74 +1529,69 @@ mod tests {
     }
 
     #[test]
-    fn elevated_webview_sddl_denies_write_dac_and_write_owner_to_non_privileged_sids() {
+    fn elevated_webview_sddl_omits_user_sid_and_denies_write_dac_write_owner_to_non_privileged_sids(
+    ) {
         let user_sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
-        let dir_sddl = build_elevated_webview_sddl_for(true, Some(user_sid));
+        let dir_sddl = build_elevated_webview_sddl(true);
         assert!(dir_sddl.starts_with("D:P"));
         assert!(dir_sddl.contains("(A;OICI;FA;;;SY)"));
         assert!(dir_sddl.contains("(A;OICI;FA;;;BA)"));
         assert!(dir_sddl.contains("(A;OICI;0x001301ff;;;AC)"));
         assert!(dir_sddl.contains("(A;OICI;0x001301ff;;;S-1-15-2-2)"));
-        assert!(dir_sddl.contains(&format!("(A;OICI;0x001301ff;;;{})", user_sid)));
         assert!(!dir_sddl.contains("FA;;;AC"));
         assert!(!dir_sddl.contains("FA;;;S-1-15-2-2"));
-        assert!(!dir_sddl.contains(&format!("FA;;;{}", user_sid)));
+        assert!(!dir_sddl.contains("S-1-5-21-"));
 
-        let file_sddl = build_elevated_webview_sddl_for(false, Some(user_sid));
+        let file_sddl = build_elevated_webview_sddl(false);
         assert!(file_sddl.contains("(A;;FA;;;SY)"));
+        assert!(file_sddl.contains("(A;;FA;;;BA)"));
         assert!(file_sddl.contains("(A;;0x001301ff;;;AC)"));
-        assert!(file_sddl.contains(&format!("(A;;0x001301ff;;;{})", user_sid)));
+        assert!(file_sddl.contains("(A;;0x001301ff;;;S-1-15-2-2)"));
+        assert!(!file_sddl.contains("S-1-5-21-"));
 
-        // Verify both SDDLs parse cleanly via Win32 and pass verify_elevated_webview_security_descriptor.
+        // Verify leaf and parent SDDLs parse cleanly via Win32 and pass ACL verifiers.
         let (sd, dacl) = parse_sddl_dacl("<test>", &dir_sddl).expect("valid WebView2 dir SDDL");
         assert!(!dacl.is_null());
         unsafe { LocalFree(sd as HLOCAL) };
         let (fsd, fdacl) = parse_sddl_dacl("<test>", &file_sddl).expect("valid WebView2 file SDDL");
         assert!(!fdacl.is_null());
         unsafe { LocalFree(fsd as HLOCAL) };
+        let (psd, pdacl) =
+            parse_sddl_dacl("<test>", WEBVIEW_PARENT_DIR_SDDL).expect("valid WebView2 parent SDDL");
+        assert!(!pdacl.is_null());
+        unsafe { LocalFree(psd as HLOCAL) };
 
-        assert!(verify_webview_sddl(&format!("O:BA{}", dir_sddl), Some(user_sid)).is_ok());
-        assert!(verify_webview_sddl(&format!("O:SY{}", file_sddl), Some(user_sid)).is_ok());
+        assert!(verify_webview_sddl(&format!("O:BA{}", dir_sddl)).is_ok());
+        assert!(verify_webview_sddl(&format!("O:SY{}", file_sddl)).is_ok());
+        // Parent SDDL must pass strict write-protection verification (zero non-priv write/delete bits).
+        assert!(verify_sddl(&format!("O:BA{}", WEBVIEW_PARENT_DIR_SDDL), true).is_ok());
 
-        // Reject FA (includes WRITE_DAC | WRITE_OWNER) on AC, S-1-15-2-2, or user SID.
-        assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AC)",
-            Some(user_sid)
-        )
+        // Reject Medium-IL user SID even with Modify-only rights!
+        assert!(verify_webview_sddl(&format!(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)(A;OICI;0x001301ff;;;{})",
+            user_sid
+        ))
         .is_err());
-        assert!(verify_webview_sddl(
-            &format!(
-                "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
-                user_sid
-            ),
-            Some(user_sid)
-        )
-        .is_err());
+        // Reject FA (includes WRITE_DAC | WRITE_OWNER) on AC or S-1-15-2-2.
+        assert!(
+            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AC)").is_err()
+        );
         // Reject explicit WRITE_DAC (0x40000) or WRITE_OWNER (0x80000) bits on AC.
         assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001701ff;;;AC)",
-            Some(user_sid)
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001701ff;;;AC)"
         )
         .is_err());
         // Reject missing SE_DACL_PROTECTED, non-privileged owner, or unauthorized SIDs (WD/BU/other user).
         assert!(verify_webview_sddl(
-            "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)",
-            Some(user_sid)
+            "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)"
         )
         .is_err());
         assert!(verify_webview_sddl(
-            "O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)",
-            Some(user_sid)
+            "O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)"
         )
         .is_err());
         assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;WD)",
-            Some(user_sid)
-        )
-        .is_err());
-        assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;S-1-5-21-1-2-3-1002)",
-            Some(user_sid)
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;WD)"
         )
         .is_err());
     }
@@ -1532,7 +1599,9 @@ mod tests {
     #[test]
     fn ensure_elevated_webview_dir_rejects_preexisting_hardlinked_children() {
         let root = temp_dir("webview-hardlink");
-        let webview_dir = root.join("NetworkHelper-WebView");
+        let webview_dir = root
+            .join("NetworkHelper-WebView")
+            .join("S-1-5-21-1-2-3-1001");
         std::fs::create_dir_all(&webview_dir).unwrap();
         let outside = root.join("outside.dat");
         std::fs::write(&outside, "squat").unwrap();
@@ -1540,6 +1609,97 @@ mod tests {
         if std::fs::hard_link(&outside, &linked).is_ok() {
             let err = ensure_elevated_webview_dir(&webview_dir).unwrap_err();
             assert!(err.contains("hardlinked"), "unexpected err: {}", err);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_subtree_no_reparse_readonly_rejects_junctions_and_allows_locked_regular_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temp_dir("webview-readonly-walk");
+        let profile = root
+            .join("NetworkHelper-WebView")
+            .join("S-1-5-21-1-2-3-1001");
+        let cache = profile.join("EBWebView").join("Default");
+        std::fs::create_dir_all(&cache).unwrap();
+
+        // Exclusively locked browser file (share_mode = 0) must NOT cause false failures.
+        let lockfile = cache.join("Lockfile");
+        let _locked = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&lockfile)
+            .expect("open exclusive lockfile");
+        assert!(
+            validate_subtree_no_reparse_readonly(&profile).is_ok(),
+            "readonly subtree validation must tolerate actively locked browser files"
+        );
+
+        // Planting an NTFS junction inside the subtree MUST be rejected!
+        let outside = root.join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let junction = cache.join("Extensions");
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if created {
+            let err = validate_subtree_no_reparse_readonly(&profile).unwrap_err();
+            assert!(
+                err.contains("reparse") || err.contains("symlink"),
+                "expected reparse rejection, got: {}",
+                err
+            );
+            let _ = std::fs::remove_dir(&junction);
+        }
+
+        drop(_locked);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_admin_private_dir_rejects_intermediate_junction_before_creating_child() {
+        let root = temp_dir("parent-junction");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let nh_junction = root.join("NetworkHelper");
+        let created = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &nh_junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if created {
+            let child = nh_junction.join("updates");
+            let err = ensure_admin_private_dir(&child, true).unwrap_err();
+            assert!(
+                err.contains("reparse") || err.contains("junction"),
+                "expected reparse rejection, got: {}",
+                err
+            );
+            assert!(
+                !outside.join("updates").exists(),
+                "must NEVER create child inside junction target"
+            );
+            let _ = std::fs::remove_dir(&nh_junction);
         }
         let _ = std::fs::remove_dir_all(&root);
     }

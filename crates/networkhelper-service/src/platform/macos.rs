@@ -1,6 +1,6 @@
 use crate::ipc::{serve_ipc, wait_shutdown_signal};
 use crate::manifest::{cleanup_installed_artifacts, install_pinned_binaries};
-use crate::security::unix_sec::{chmod_path, chown_path};
+use crate::security::unix_sec::harden_path_fd;
 use crate::supervisor::CoreSupervisor;
 use std::io::Write;
 use std::path::Path;
@@ -101,7 +101,7 @@ pub fn install_service(
         f.sync_all()
             .map_err(|e| format!("sync {}: {}", tmp_path.display(), e))?;
     }
-    if let Err(e) = chown_path(&tmp_path, 0, 0).and_then(|_| chmod_path(&tmp_path, 0o644)) {
+    if let Err(e) = harden_path_fd(&tmp_path, Some(false), 0o644, Some((0, 0))) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
