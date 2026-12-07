@@ -204,9 +204,6 @@ export function useAppController() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
-  const [autoCheckUpdates, setAutoCheckUpdatesState] = useState<boolean>(() =>
-    readStoredBool("nh.autoCheckUpdates", true),
-  );
   const [autoInstallUpdates, setAutoInstallUpdatesState] = useState<boolean>(() =>
     readStoredBool("nh.autoInstallUpdates", false),
   );
@@ -234,7 +231,7 @@ export function useAppController() {
   autoInstallUpdatesRef.current = autoInstallUpdates;
   const notifiedUpdateVerRef = useRef<string | null>(null);
   const autoInstalledVerRef = useRef<string | null>(null);
-  const startupUpdateScheduledRef = useRef(false);
+  const startupUpdateCheckedRef = useRef(false);
 
   const markJobTerminal = useCallback((jobId?: string) => {
     if (!jobId) return;
@@ -476,15 +473,6 @@ export function useAppController() {
     }
   }, [isDesktop, markJobTerminal, refreshLogs]);
 
-  const setAutoCheckUpdates = useCallback((enabled: boolean) => {
-    setAutoCheckUpdatesState(enabled);
-    try {
-      localStorage.setItem("nh.autoCheckUpdates", String(enabled));
-    } catch {
-      // ignore
-    }
-  }, []);
-
   const setAutoInstallUpdates = useCallback((enabled: boolean) => {
     setAutoInstallUpdatesState(enabled);
     try {
@@ -605,12 +593,24 @@ export function useAppController() {
     [installUpdate, isDesktop, pushToast],
   );
 
-  const openUpdateModal = useCallback(() => {
-    setUpdateModalOpen(true);
-    if (!updateCheckingRef.current && !updateInstallingRef.current) {
-      void checkForUpdates({ silent: false });
-    }
-  }, [checkForUpdates]);
+  const openUpdateModal = useCallback(
+    (opts?: { recheck?: boolean }) => {
+      const shouldRecheck = opts?.recheck ?? !updateInfoRef.current?.updateAvailable;
+      setUpdateModalOpen(true);
+      if (shouldRecheck && !updateCheckingRef.current && !updateInstallingRef.current) {
+        void checkForUpdates({ silent: false });
+      }
+    },
+    [checkForUpdates],
+  );
+
+  const openUpdateDownload = useCallback(() => {
+    openUpdateModal({ recheck: !updateInfoRef.current?.updateAvailable });
+  }, [openUpdateModal]);
+
+  const openManualUpdateCheck = useCallback(() => {
+    openUpdateModal({ recheck: true });
+  }, [openUpdateModal]);
 
   const reconnect = useCallback(async () => {
     if (!isDesktop) return;
@@ -881,15 +881,16 @@ export function useAppController() {
     };
   }, [isDesktop, markJobTerminal, pushToast, refreshBackups, refreshLogs, refreshSnapshot]);
 
-  // Single silent background update check ~5s after Desktop startup when autoCheckUpdates is enabled.
+  // Automatically check for updates on every Desktop startup (StrictMode-safe).
   useEffect(() => {
-    if (!isDesktop || !autoCheckUpdates || startupUpdateScheduledRef.current) return;
-    startupUpdateScheduledRef.current = true;
+    if (!isDesktop || startupUpdateCheckedRef.current) return;
     const timer = window.setTimeout(() => {
+      if (startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
       void checkForUpdates({ silent: true });
-    }, 5000);
+    }, 0);
     return () => window.clearTimeout(timer);
-  }, [autoCheckUpdates, checkForUpdates, isDesktop]);
+  }, [checkForUpdates, isDesktop]);
 
   // Refresh contextual data on page transitions
   useEffect(() => {
@@ -1047,13 +1048,13 @@ export function useAppController() {
     updateModalOpen,
     setUpdateModalOpen,
     openUpdateModal,
+    openUpdateDownload,
+    openManualUpdateCheck,
     updateChecking,
     updateInstalling,
     updateInfo,
     updateError,
     updateProgress,
-    autoCheckUpdates,
-    setAutoCheckUpdates,
     autoInstallUpdates,
     setAutoInstallUpdates,
     checkForUpdates,

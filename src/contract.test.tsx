@@ -1546,10 +1546,12 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(invokeMock.mock.calls.filter(([c]) => c === "core_snapshot")).toHaveLength(0);
   });
 
-  it("checks for updates, displays SHA-256 + plain-text notes, streams update-progress, and installs verified release", async () => {
+  it("automatically checks for updates on every startup, shows a red bottom-left Download button when available, and installs verified release", async () => {
     const user = userEvent.setup();
     let resolveInstall!: (v: unknown) => void;
     const sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    // Even if an older preference tried to disable auto-check, startup must still check automatically
+    localStorage.setItem("nh.autoCheckUpdates", "false");
 
     invokeMock.mockImplementation(async (cmd: string) => {
       switch (cmd) {
@@ -1593,11 +1595,18 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
     });
 
-    // Click bottom-left Update icon right next to version number
-    const updateIconBtn = screen.getByRole("button", { name: "Check for Updates" });
-    await user.click(updateIconBtn);
+    // Startup automatically checks for updates and renders the red Download button in the bottom-left sidebar
+    const sidebar = screen.getByRole("complementary");
+    const redDownloadBtn = await within(sidebar).findByRole("button", { name: "Download v1.6.0" });
+    expect(redDownloadBtn.className).toContain("bg-[var(--danger)]");
+    expect(within(sidebar).queryByRole("button", { name: "Check for Updates" })).not.toBeInTheDocument();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
+
+    // Clicking the bottom-left red Download button opens UpdateModal directly without redundant re-checking
+    await user.click(redDownloadBtn);
 
     const dialog = await screen.findByRole("dialog");
+    expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
     expect(await within(dialog).findByText("v1.6.0 available")).toBeInTheDocument();
     expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
     // Release notes render strictly as escaped plain text (no <img> element created)
@@ -1644,5 +1653,57 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(
       await screen.findByText(/Installer launched\. Closing NetworkHelper Desktop/),
     ).toBeInTheDocument();
+  });
+
+  it("hides bottom-left update controls when up to date and runs manual Check for Updates from Settings", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "check_desktop_update":
+          return {
+            currentVersion: "1.5.7",
+            latestVersion: "1.5.7",
+            updateAvailable: false,
+            canAutoInstall: false,
+            checkedAt: "2026-12-10T10:05:00Z",
+            noReleaseYet: false,
+          };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
+    });
+
+    // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
+    const sidebar = screen.getByRole("complementary");
+    expect(within(sidebar).getByText("v1.5.7")).toBeInTheDocument();
+    expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
+    expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
+
+    // Manual Check for Updates lives in Settings and triggers a fresh check
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByText("Up to date")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Check for Updates" }));
+
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(2);
+    });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Software Updates")).toBeInTheDocument();
+    expect(within(dialog).getByText("Up to date")).toBeInTheDocument();
   });
 });

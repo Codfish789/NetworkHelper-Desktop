@@ -34,11 +34,10 @@ interface SettingsPageProps {
   updateChecking: boolean;
   updateInstalling: boolean;
   updateInfo: UpdateCheckResult | null;
-  autoCheckUpdates: boolean;
   autoInstallUpdates: boolean;
-  onChangeAutoCheckUpdates: (enabled: boolean) => void;
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
-  onOpenUpdates: () => void;
+  onCheckUpdates: () => void;
+  onOpenUpdateDownload: () => void;
 }
 
 const ACCENT_SWATCHES: { id: AccentPreset; color: string; labelKey: TranslationKey }[] = [
@@ -66,11 +65,10 @@ export function SettingsPage({
   updateChecking,
   updateInstalling,
   updateInfo,
-  autoCheckUpdates,
   autoInstallUpdates,
-  onChangeAutoCheckUpdates,
   onChangeAutoInstallUpdates,
-  onOpenUpdates,
+  onCheckUpdates,
+  onOpenUpdateDownload,
 }: SettingsPageProps) {
   const { t } = useI18n();
 
@@ -566,8 +564,8 @@ export function SettingsPage({
             title={`NetworkHelper Desktop v${appVersion}`}
             description={
               updateInfo?.checkedAt
-                ? t("update.lastChecked", { time: formatShortTime(updateInfo.checkedAt) })
-                : t("update.notCheckedYet")
+                ? `${t("update.lastChecked", { time: formatShortTime(updateInfo.checkedAt) })} · ${t("update.autoCheckHint")}`
+                : t("update.autoCheckHint")
             }
           >
             {updateChecking ? (
@@ -575,7 +573,7 @@ export function SettingsPage({
                 {t("update.checking")}
               </Badge>
             ) : updateInfo?.updateAvailable ? (
-              <Badge tone="primary" dot pulse>
+              <Badge tone="danger" dot pulse>
                 {t("update.availableBadge", { version: updateInfo.latestVersion })}
               </Badge>
             ) : updateInfo?.noReleaseYet ? (
@@ -584,28 +582,28 @@ export function SettingsPage({
               <Badge tone="success">{t("update.upToDate")}</Badge>
             ) : null}
             <Button
-              variant={updateInfo?.updateAvailable ? "primary" : "secondary"}
+              variant={updateInfo?.updateAvailable ? "secondary" : "primary"}
               size="sm"
-              icon={
-                updateInfo?.updateAvailable ? (
-                  <ArrowDownToLine className="w-3.5 h-3.5" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5" />
-                )
-              }
-              loading={updateChecking || updateInstalling}
-              onClick={onOpenUpdates}
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              loading={updateChecking}
+              disabled={updateInstalling}
+              onClick={onCheckUpdates}
             >
               {t("update.checkForUpdates")}
             </Button>
-          </SettingRow>
-
-          <SettingRow title={t("update.autoCheckTitle")} description={t("update.autoCheckDesc")}>
-            <Switch
-              checked={autoCheckUpdates}
-              label={t("update.autoCheckTitle")}
-              onChange={onChangeAutoCheckUpdates}
-            />
+            {updateInfo?.updateAvailable && (
+              <Button
+                variant="danger"
+                size="sm"
+                className="!bg-[var(--danger)] !text-white hover:brightness-110"
+                icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
+                loading={updateInstalling}
+                disabled={updateChecking}
+                onClick={onOpenUpdateDownload}
+              >
+                {t("update.downloadUpdate")}
+              </Button>
+            )}
           </SettingRow>
 
           <SettingRow title={t("update.autoInstallTitle")} description={t("update.autoInstallDesc")}>

@@ -18,9 +18,7 @@ interface UpdateModalProps {
   updateInfo: UpdateCheckResult | null;
   updateError: string | null;
   progress: UpdateProgressEvent | null;
-  autoCheckUpdates: boolean;
   autoInstallUpdates: boolean;
-  onChangeAutoCheck: (enabled: boolean) => void;
   onChangeAutoInstall: (enabled: boolean) => void;
   onCheckNow: () => Promise<void>;
   onDownloadAndInstall: () => Promise<void>;
@@ -42,9 +40,7 @@ export function UpdateModal({
   updateInfo,
   updateError,
   progress,
-  autoCheckUpdates,
   autoInstallUpdates,
-  onChangeAutoCheck,
   onChangeAutoInstall,
   onCheckNow,
   onDownloadAndInstall,
@@ -96,8 +92,9 @@ export function UpdateModal({
           </Button>
           {canAutoInstall && (
             <Button
-              variant="primary"
+              variant="danger"
               size="sm"
+              className="!bg-[var(--danger)] !text-white hover:brightness-110 shadow-[0_2px_8px_rgba(220,38,38,0.28)]"
               icon={<ArrowDownToLine className="w-3.5 h-3.5" />}
               loading={installing}
               disabled={checking || installing}
@@ -138,7 +135,7 @@ export function UpdateModal({
                 {t("update.checking")}
               </Badge>
             ) : updateAvailable && updateInfo ? (
-              <Badge tone="primary" dot pulse>
+              <Badge tone="danger" dot pulse>
                 {t("update.availableBadge", { version: updateInfo.latestVersion })}
               </Badge>
             ) : noReleaseYet ? (
@@ -237,24 +234,8 @@ export function UpdateModal({
           </div>
         )}
 
-        {/* Automatic Update Toggles */}
-        <div className="rounded-xl border border-[var(--divider)] divide-y divide-[var(--divider)] overflow-hidden">
-          <div className="px-3.5 py-3 flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-[12.5px] font-medium text-[var(--text)]">
-                {t("update.autoCheckTitle")}
-              </div>
-              <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-                {t("update.autoCheckDesc")}
-              </div>
-            </div>
-            <Switch
-              checked={autoCheckUpdates}
-              label={t("update.autoCheckTitle")}
-              onChange={onChangeAutoCheck}
-            />
-          </div>
-
+        {/* Automatic Update Preference */}
+        <div className="rounded-xl border border-[var(--divider)] overflow-hidden">
           <div className="px-3.5 py-3 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-[12.5px] font-medium text-[var(--text)]">

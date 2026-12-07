@@ -3,8 +3,8 @@ import {
   Activity,
   ArrowDownToLine,
   Home,
+  Loader2,
   Moon,
-  RefreshCw,
   Settings,
   Shield,
   SlidersHorizontal,
@@ -23,8 +23,8 @@ interface SidebarProps {
   appVersion: string;
   updateAvailable?: boolean;
   updateLatestVersion?: string;
-  updateBusy?: boolean;
-  onOpenUpdates: () => void;
+  updateInstalling?: boolean;
+  onOpenUpdateDownload: () => void;
 }
 
 const NAV_ITEMS: { id: NavPage; labelKey: TranslationKey; icon: typeof Home }[] = [
@@ -44,8 +44,8 @@ export function Sidebar({
   appVersion,
   updateAvailable = false,
   updateLatestVersion,
-  updateBusy = false,
-  onOpenUpdates,
+  updateInstalling = false,
+  onOpenUpdateDownload,
 }: SidebarProps) {
   const { t } = useI18n();
   const navRef = useRef<HTMLElement>(null);
@@ -153,46 +153,43 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Minimal Footer */}
-      <div className="px-4 py-3 border-t border-[var(--divider)] flex items-center justify-between text-[11px] text-[var(--muted)]">
-        <div className="flex items-center gap-1 min-w-0">
-          <span className="tabular-nums font-medium">v{appVersion}</span>
+      {/* Bottom-left Update Download CTA (only shown when a newer release is available) */}
+      {updateAvailable && (
+        <div className="px-3 pb-2.5 pt-2 border-t border-[var(--divider)]">
           <button
             type="button"
-            onClick={onOpenUpdates}
+            onClick={onOpenUpdateDownload}
             title={
-              updateBusy
-                ? t("update.checking")
-                : updateAvailable && updateLatestVersion
+              updateInstalling
+                ? t("update.stageDownloading")
+                : updateLatestVersion
                   ? t("update.availableBadge", { version: updateLatestVersion })
-                  : t("update.checkForUpdates")
+                  : t("update.downloadUpdate")
             }
             aria-label={
-              updateAvailable && updateLatestVersion
-                ? t("update.availableBadge", { version: updateLatestVersion })
-                : t("update.checkForUpdates")
+              updateLatestVersion
+                ? t("update.downloadVersion", { version: updateLatestVersion })
+                : t("update.downloadUpdate")
             }
-            className={`relative p-1 rounded-md transition-all duration-200 active:scale-90 cursor-pointer ${
-              updateBusy || updateAvailable
-                ? "text-[var(--primary)] hover:bg-[var(--primary-soft)]"
-                : "text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)]"
-            }`}
+            className="w-full h-8 px-3 rounded-lg bg-[var(--danger)] text-white hover:brightness-110 active:scale-[0.98] shadow-[0_2px_10px_rgba(220,38,38,0.34)] transition-all duration-150 flex items-center justify-center gap-1.5 text-[12px] font-semibold cursor-pointer"
           >
-            {updateBusy ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-            ) : updateAvailable ? (
-              <>
-                <ArrowDownToLine className="w-3.5 h-3.5" />
-                <span
-                  aria-hidden="true"
-                  className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-[var(--primary)] nh-pulse-dot"
-                />
-              </>
+            {updateInstalling ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
             ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
+              <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
             )}
+            <span className="truncate">
+              {updateLatestVersion
+                ? t("update.downloadVersion", { version: updateLatestVersion })
+                : t("update.downloadUpdate")}
+            </span>
           </button>
         </div>
+      )}
+
+      {/* Minimal Footer */}
+      <div className="px-4 py-3 border-t border-[var(--divider)] flex items-center justify-between text-[11px] text-[var(--muted)]">
+        <span className="tabular-nums font-medium">v{appVersion}</span>
         <button
           type="button"
           onClick={onCycleTheme}

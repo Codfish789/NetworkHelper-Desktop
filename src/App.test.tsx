@@ -642,47 +642,47 @@ describe("NetworkHelper Desktop UI", () => {
     }
   });
 
-  it("renders bottom-left Update icon right next to v1.5.7 in Sidebar, opens UpdateModal, and persists auto-update preferences", async () => {
+  it("keeps manual Check for Updates in Settings (never in the bottom-left sidebar) and persists auto-install preference", async () => {
     localStorage.clear();
     const user = userEvent.setup();
     render(<App />);
 
-    // Verify Sidebar bottom-left places the Update icon button immediately to the right of v1.5.7
-    const versionEl = screen.getByText("v1.5.7");
-    const updateBtn = screen.getByRole("button", { name: "Check for Updates" });
-    expect(versionEl.parentElement).toContainElement(updateBtn);
-    expect(versionEl.nextElementSibling).toBe(updateBtn);
+    // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
+    const sidebar = screen.getByRole("complementary");
+    expect(within(sidebar).getByText("v1.5.7")).toBeInTheDocument();
+    expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
+    expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
-    // Clicking the bottom-left Update icon opens UpdateModal and runs demo check
-    await user.click(updateBtn);
+    // Manual Check for Updates lives inside Settings -> Software Updates
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(
+      screen.getByText("Automatically checks for updates on every startup"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("switch", { name: "Check automatically on startup" }),
+    ).not.toBeInTheDocument();
+
+    const checkBtn = screen.getByRole("button", { name: "Check for Updates" });
+    await user.click(checkBtn);
+
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Software Updates")).toBeInTheDocument();
     expect(await within(dialog).findByText("Up to date")).toBeInTheDocument();
 
-    // Auto-check defaults to true, auto-install defaults to false; toggling persists to localStorage
-    const autoCheckSwitch = within(dialog).getByRole("switch", {
-      name: "Check automatically on startup",
-    });
+    // Auto-install defaults to false and persists to localStorage
     const autoInstallSwitch = within(dialog).getByRole("switch", {
       name: "Automatically download & install updates",
     });
-    expect(autoCheckSwitch).toHaveAttribute("aria-checked", "true");
     expect(autoInstallSwitch).toHaveAttribute("aria-checked", "false");
 
-    await user.click(autoCheckSwitch);
     await user.click(autoInstallSwitch);
-    expect(localStorage.getItem("nh.autoCheckUpdates")).toBe("false");
     expect(localStorage.getItem("nh.autoInstallUpdates")).toBe("true");
 
     const closeButtons = within(dialog).getAllByRole("button", { name: "Close" });
     await user.click(closeButtons[closeButtons.length - 1]);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
-    // Settings -> Software Updates switches reflect the same persisted state
-    await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(
-      screen.getByRole("switch", { name: "Check automatically on startup" }),
-    ).toHaveAttribute("aria-checked", "false");
+    // Settings -> Software Updates switch reflects the same persisted state
     expect(
       screen.getByRole("switch", { name: "Automatically download & install updates" }),
     ).toHaveAttribute("aria-checked", "true");

@@ -42,7 +42,7 @@
 - **Activity**: View **Diagnostics** (Probe Results, Health Check, Environment Checkup, DNS Resolvers) and filter/export **Live Logs** for both Core and Desktop.
 - **Settings**: Configure scheduled automation, edge IP auto-updates, Light/Dark appearance, language (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`), and **Software Updates**.
 
-Closing the main window hides the app to the system tray without stopping a service-managed `NetworkHelper-Core` instance (use the tray menu to show the window or quit). The bottom-left sidebar footer displays the installed version alongside a quick **Check for Updates** icon.
+Closing the main window hides the app to the system tray without stopping a service-managed `NetworkHelper-Core` instance (use the tray menu to show the window or quit). The app automatically checks for updates on every startup and displays a red **Download** button in the bottom-left sidebar whenever a newer release is available; manual update checks live under **Settings → Software Updates**.
 
 ## Building from Source
 

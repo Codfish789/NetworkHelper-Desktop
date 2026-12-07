@@ -219,8 +219,8 @@ export function App() {
           appVersion={APP_VERSION}
           updateAvailable={Boolean(ctrl.updateInfo?.updateAvailable)}
           updateLatestVersion={ctrl.updateInfo?.latestVersion}
-          updateBusy={ctrl.updateChecking || ctrl.updateInstalling}
-          onOpenUpdates={ctrl.openUpdateModal}
+          updateInstalling={ctrl.updateInstalling}
+          onOpenUpdateDownload={ctrl.openUpdateDownload}
         />
 
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -982,11 +982,10 @@ export function App() {
                   updateChecking={ctrl.updateChecking}
                   updateInstalling={ctrl.updateInstalling}
                   updateInfo={ctrl.updateInfo}
-                  autoCheckUpdates={ctrl.autoCheckUpdates}
                   autoInstallUpdates={ctrl.autoInstallUpdates}
-                  onChangeAutoCheckUpdates={ctrl.setAutoCheckUpdates}
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}
-                  onOpenUpdates={ctrl.openUpdateModal}
+                  onCheckUpdates={ctrl.openManualUpdateCheck}
+                  onOpenUpdateDownload={ctrl.openUpdateDownload}
                   onSaveScheduler={async (enabled, refreshIntervalSec, healthCheckSec) => {
                     if (!isDesktop) {
                       ctrl.updateDemoSnapshot((s) => ({
@@ -1195,9 +1194,7 @@ export function App() {
         updateInfo={ctrl.updateInfo}
         updateError={ctrl.updateError}
         progress={ctrl.updateProgress}
-        autoCheckUpdates={ctrl.autoCheckUpdates}
         autoInstallUpdates={ctrl.autoInstallUpdates}
-        onChangeAutoCheck={ctrl.setAutoCheckUpdates}
         onChangeAutoInstall={ctrl.setAutoInstallUpdates}
         onCheckNow={() => ctrl.checkForUpdates({ silent: false, currentVersion: APP_VERSION })}
         onDownloadAndInstall={() => ctrl.installUpdate(ctrl.updateInfo?.latestVersion)}
