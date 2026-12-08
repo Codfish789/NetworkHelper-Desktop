@@ -4,10 +4,28 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      vite-toolchain:
+        patterns:
+          - "vite"
+          - "@vitejs/*"
+          - "vitest"
+          - "@vitest/*"
+          - "@tailwindcss/vite"
+      tauri-js:
+        patterns:
+          - "@tauri-apps/*"
+      testing-library:
+        patterns:
+          - "@testing-library/*"
   - package-ecosystem: "cargo"
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      tauri-rust:
+        patterns:
+          - "tauri*"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
