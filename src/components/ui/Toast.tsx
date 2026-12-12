@@ -1,8 +1,8 @@
-import { CheckCircle2, AlertCircle, Info, X } from "lucide-react";
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from "lucide-react";
 
 export interface ToastItem {
   id: number;
-  tone: "success" | "error" | "info";
+  tone: "success" | "error" | "warn" | "info";
   message: string;
 }
 
@@ -33,6 +33,9 @@ export function ToastStack({
           {item.tone === "error" && (
             <AlertCircle className="w-4 h-4 text-[var(--danger)] shrink-0 nh-check-pop" />
           )}
+          {item.tone === "warn" && (
+            <AlertTriangle className="w-4 h-4 text-[var(--warn)] shrink-0 nh-check-pop" />
+          )}
           {item.tone === "info" && (
             <Info className="w-4 h-4 text-[var(--primary)] shrink-0 nh-check-pop" />
           )}
@@ -52,7 +55,9 @@ export function ToastStack({
                 ? "bg-[var(--success)]"
                 : item.tone === "error"
                   ? "bg-[var(--danger)]"
-                  : "bg-[var(--primary)]"
+                  : item.tone === "warn"
+                    ? "bg-[var(--warn)]"
+                    : "bg-[var(--primary)]"
             }`}
           />
         </div>

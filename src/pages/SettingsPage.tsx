@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowDownToLine, Loader2, Play, RefreshCw, Zap } from "lucide-react";
+import { AlertTriangle, ArrowDownToLine, Loader2, Play, RefreshCw, Square, Zap } from "lucide-react";
 import type {
   AccentPreset,
   CoreSnapshot,
@@ -9,7 +9,32 @@ import type {
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode, type TranslationKey } from "../i18n";
 import { Badge, Button, Card, SegmentedControl, SettingRow, Switch } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
-import { formatShortTime, formatThroughput, parseClampedInt } from "../utils/validation";
+import {
+  formatShortTime,
+  formatThroughput,
+  IP_UPDATE_MAX_ATTEMPTS,
+  IP_UPDATE_MAX_BACKOFF_SEC,
+  IP_UPDATE_MAX_INTERVAL_SEC,
+  IP_UPDATE_MIN_ATTEMPTS,
+  IP_UPDATE_MIN_BACKOFF_SEC,
+  IP_UPDATE_MIN_INTERVAL_SEC,
+  SCHEDULER_MAX_INTERVAL_SEC,
+  SPEED_TEST_MAX_INTERVAL_SEC,
+  SPEED_TEST_MIN_INTERVAL_SEC,
+  validateIpAutoUpdateDraft,
+  validateSchedulerDraft,
+  validateSpeedTestDraft,
+} from "../utils/validation";
+import {
+  extractIpAutoUpdateSettings,
+  extractSchedulerSettings,
+  extractSpeedTestSettings,
+  type ConfigGroupSubmission,
+  type ConfigSaveResult,
+  type IpAutoUpdateSettingsValues,
+  type SchedulerSettingsValues,
+  type SpeedTestSettingsValues,
+} from "../utils/configDraft";
 
 interface SettingsPageProps {
   snapshot: CoreSnapshot;
@@ -20,15 +45,17 @@ interface SettingsPageProps {
   onChangeAccent: (accent: AccentPreset) => void;
   locale: LocaleCode;
   onChangeLocale: (locale: LocaleCode) => Promise<void>;
-  onSaveScheduler: (enabled: boolean, refreshIntervalSec: number, healthCheckSec: number) => Promise<void>;
-  onSaveSpeedTest: (enabled: boolean, intervalSec: number, applyOnSuccess: boolean) => Promise<void>;
+  onSaveScheduler: (
+    submission: ConfigGroupSubmission<SchedulerSettingsValues>,
+  ) => Promise<ConfigSaveResult<SchedulerSettingsValues> | void>;
+  onToggleSchedulerRuntime?: (start: boolean) => Promise<void>;
+  onSaveSpeedTest: (
+    submission: ConfigGroupSubmission<SpeedTestSettingsValues>,
+  ) => Promise<ConfigSaveResult<SpeedTestSettingsValues> | void>;
   onRunSpeedTestNow: () => Promise<void>;
   onSaveIpUpdate: (
-    enabled: boolean,
-    intervalSec: number,
-    probeOnUpdate: boolean,
-    applyOnUpdate: boolean,
-  ) => Promise<void>;
+    submission: ConfigGroupSubmission<IpAutoUpdateSettingsValues>,
+  ) => Promise<ConfigSaveResult<IpAutoUpdateSettingsValues> | void>;
   onRunIpUpdateNow: () => Promise<void>;
   appVersion: string;
   updateChecking: boolean;
@@ -47,6 +74,27 @@ const ACCENT_SWATCHES: { id: AccentPreset; color: string; labelKey: TranslationK
   { id: "slate", color: "#475569", labelKey: "settings.accentSlate" },
 ];
 
+const SCHED_FIELD_LABELS: Record<keyof SchedulerSettingsValues, TranslationKey> = {
+  autoStart: "settings.schedAutoStart",
+  refreshIntervalSec: "settings.schedInterval",
+  healthCheckSec: "settings.schedHealthInterval",
+};
+
+const SPEED_FIELD_LABELS: Record<keyof SpeedTestSettingsValues, TranslationKey> = {
+  enabled: "settings.speedTestTitle",
+  intervalSec: "settings.speedTestInterval",
+  applyOnSuccess: "settings.speedTestApply",
+};
+
+const IP_FIELD_LABELS: Record<keyof IpAutoUpdateSettingsValues, TranslationKey> = {
+  enabled: "settings.ipUpdateTitle",
+  intervalSec: "settings.ipUpdateInterval",
+  attemptsPerInterval: "settings.ipUpdateAttempts",
+  retryBackoffSec: "settings.ipUpdateBackoff",
+  probeOnUpdate: "settings.ipUpdateProbe",
+  applyOnUpdate: "settings.ipUpdateApply",
+};
+
 export function SettingsPage({
   snapshot,
   jobBusy = false,
@@ -57,6 +105,7 @@ export function SettingsPage({
   locale,
   onChangeLocale,
   onSaveScheduler,
+  onToggleSchedulerRuntime,
   onSaveSpeedTest,
   onRunSpeedTestNow,
   onSaveIpUpdate,
@@ -72,77 +121,113 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const { t } = useI18n();
 
-  // Independent state & dirty flags for Scheduler, Scheduled Speed Test, and IP Auto-Update
-  // (string drafts prevent snapping mid-edit)
-  const [schedRunning, setSchedRunning] = useState(snapshot.scheduler.running);
-  const [schedIntervalDraft, setSchedIntervalDraft] = useState(
-    String(snapshot.scheduler.refreshIntervalSec),
+  // Independent draft state, base version/values, validation, and conflict tracking for each
+  // settings group. Dirty drafts retain their original baseVersion/baseValues across background
+  // snapshot refreshes so concurrent edits from other clients are never silently overwritten.
+  const [schedBaseVersion, setSchedBaseVersion] = useState(snapshot.configVersion);
+  const [schedBaseValues, setSchedBaseValues] = useState<SchedulerSettingsValues>(() =>
+    extractSchedulerSettings(snapshot),
   );
-  const [schedHealthDraft, setSchedHealthDraft] = useState(
-    String(snapshot.scheduler.healthCheckSec),
+  const [schedAutoStart, setSchedAutoStart] = useState(() => schedBaseValues.autoStart);
+  const [schedIntervalDraft, setSchedIntervalDraft] = useState(() =>
+    String(schedBaseValues.refreshIntervalSec),
+  );
+  const [schedHealthDraft, setSchedHealthDraft] = useState(() =>
+    String(schedBaseValues.healthCheckSec),
   );
   const [schedDirty, setSchedDirty] = useState(false);
   const [savingSched, setSavingSched] = useState(false);
+  const [togglingSchedRuntime, setTogglingSchedRuntime] = useState(false);
+  const [schedError, setSchedError] = useState<string | null>(null);
+  const [schedConflictFields, setSchedConflictFields] = useState<(keyof SchedulerSettingsValues)[]>(
+    [],
+  );
 
   const speedCfg = snapshot.speedTestSchedule;
-  const [speedEnabled, setSpeedEnabled] = useState(Boolean(speedCfg?.running || speedCfg?.enabled));
-  const [speedIntervalDraft, setSpeedIntervalDraft] = useState(String(speedCfg?.intervalSec ?? 3600));
-  const [speedApply, setSpeedApply] = useState(Boolean(speedCfg?.applyOnSuccess ?? false));
+  const [speedBaseVersion, setSpeedBaseVersion] = useState(snapshot.configVersion);
+  const [speedBaseValues, setSpeedBaseValues] = useState<SpeedTestSettingsValues>(() =>
+    extractSpeedTestSettings(snapshot),
+  );
+  const [speedEnabled, setSpeedEnabled] = useState(() => speedBaseValues.enabled);
+  const [speedIntervalDraft, setSpeedIntervalDraft] = useState(() =>
+    String(speedBaseValues.intervalSec),
+  );
+  const [speedApply, setSpeedApply] = useState(() => speedBaseValues.applyOnSuccess);
   const [speedDirty, setSpeedDirty] = useState(false);
   const [savingSpeed, setSavingSpeed] = useState(false);
   const [runningSpeed, setRunningSpeed] = useState(false);
+  const [speedError, setSpeedError] = useState<string | null>(null);
+  const [speedConflictFields, setSpeedConflictFields] = useState<(keyof SpeedTestSettingsValues)[]>(
+    [],
+  );
 
-  const ipCfg = snapshot.ipAutoUpdate;
-  const [ipEnabled, setIpEnabled] = useState(Boolean(ipCfg?.running || ipCfg?.enabled));
-  const [ipIntervalDraft, setIpIntervalDraft] = useState(String(ipCfg?.intervalSec ?? 3600));
-  const [ipProbe, setIpProbe] = useState(Boolean(ipCfg?.probeOnUpdate ?? true));
-  const [ipApply, setIpApply] = useState(Boolean(ipCfg?.applyOnUpdate ?? false));
+  const [ipBaseVersion, setIpBaseVersion] = useState(snapshot.configVersion);
+  const [ipBaseValues, setIpBaseValues] = useState<IpAutoUpdateSettingsValues>(() =>
+    extractIpAutoUpdateSettings(snapshot),
+  );
+  const [ipEnabled, setIpEnabled] = useState(() => ipBaseValues.enabled);
+  const [ipIntervalDraft, setIpIntervalDraft] = useState(() => String(ipBaseValues.intervalSec));
+  const [ipAttemptsDraft, setIpAttemptsDraft] = useState(() =>
+    String(ipBaseValues.attemptsPerInterval),
+  );
+  const [ipBackoffDraft, setIpBackoffDraft] = useState(() => String(ipBaseValues.retryBackoffSec));
+  const [ipProbe, setIpProbe] = useState(() => ipBaseValues.probeOnUpdate);
+  const [ipApply, setIpApply] = useState(() => ipBaseValues.applyOnUpdate);
   const [ipDirty, setIpDirty] = useState(false);
   const [savingIp, setSavingIp] = useState(false);
   const [runningIp, setRunningIp] = useState(false);
+  const [ipError, setIpError] = useState<string | null>(null);
+  const [ipConflictFields, setIpConflictFields] = useState<(keyof IpAutoUpdateSettingsValues)[]>(
+    [],
+  );
 
   useEffect(() => {
     if (!schedDirty) {
-      setSchedRunning(snapshot.scheduler.running);
-      setSchedIntervalDraft(String(snapshot.scheduler.refreshIntervalSec));
-      setSchedHealthDraft(String(snapshot.scheduler.healthCheckSec));
+      const next = extractSchedulerSettings(snapshot);
+      setSchedBaseVersion(snapshot.configVersion);
+      setSchedBaseValues(next);
+      setSchedAutoStart(next.autoStart);
+      setSchedIntervalDraft(String(next.refreshIntervalSec));
+      setSchedHealthDraft(String(next.healthCheckSec));
+      setSchedError(null);
+      setSchedConflictFields([]);
     }
-  }, [
-    schedDirty,
-    snapshot.scheduler.running,
-    snapshot.scheduler.refreshIntervalSec,
-    snapshot.scheduler.healthCheckSec,
-  ]);
+  }, [schedDirty, snapshot]);
 
   useEffect(() => {
-    if (!speedDirty && speedCfg) {
-      setSpeedEnabled(Boolean(speedCfg.running || speedCfg.enabled));
-      setSpeedIntervalDraft(String(speedCfg.intervalSec ?? 3600));
-      setSpeedApply(Boolean(speedCfg.applyOnSuccess));
+    if (!speedDirty) {
+      const next = extractSpeedTestSettings(snapshot);
+      setSpeedBaseVersion(snapshot.configVersion);
+      setSpeedBaseValues(next);
+      setSpeedEnabled(next.enabled);
+      setSpeedIntervalDraft(String(next.intervalSec));
+      setSpeedApply(next.applyOnSuccess);
+      setSpeedError(null);
+      setSpeedConflictFields([]);
     }
-  }, [
-    speedDirty,
-    speedCfg?.running,
-    speedCfg?.enabled,
-    speedCfg?.intervalSec,
-    speedCfg?.applyOnSuccess,
-  ]);
+  }, [speedDirty, snapshot]);
 
   useEffect(() => {
-    if (!ipDirty && ipCfg) {
-      setIpEnabled(Boolean(ipCfg.running || ipCfg.enabled));
-      setIpIntervalDraft(String(ipCfg.intervalSec));
-      setIpProbe(Boolean(ipCfg.probeOnUpdate));
-      setIpApply(Boolean(ipCfg.applyOnUpdate));
+    if (!ipDirty) {
+      const next = extractIpAutoUpdateSettings(snapshot);
+      setIpBaseVersion(snapshot.configVersion);
+      setIpBaseValues(next);
+      setIpEnabled(next.enabled);
+      setIpIntervalDraft(String(next.intervalSec));
+      setIpAttemptsDraft(String(next.attemptsPerInterval));
+      setIpBackoffDraft(String(next.retryBackoffSec));
+      setIpProbe(next.probeOnUpdate);
+      setIpApply(next.applyOnUpdate);
+      setIpError(null);
+      setIpConflictFields([]);
     }
-  }, [
-    ipDirty,
-    ipCfg?.running,
-    ipCfg?.enabled,
-    ipCfg?.intervalSec,
-    ipCfg?.probeOnUpdate,
-    ipCfg?.applyOnUpdate,
-  ]);
+  }, [ipDirty, snapshot]);
+
+  const currentSavedSched = extractSchedulerSettings(snapshot);
+  const hasSchedRuntimeOverride =
+    snapshot.scheduler.running &&
+    (snapshot.scheduler.refreshIntervalSec !== currentSavedSched.refreshIntervalSec ||
+      snapshot.scheduler.healthCheckSec !== currentSavedSched.healthCheckSec);
 
   const speedLastRun = formatShortTime(speedCfg?.lastRunAt);
   const speedNextRun = formatShortTime(speedCfg?.nextRunAt);
@@ -152,6 +237,11 @@ export function SettingsPage({
   const showSpeedStatus = Boolean(
     speedCfg && (speedCfg.runCount > 0 || speedCfg.running || speedCfg.lastError),
   );
+
+  const formatFieldList = <T extends object>(
+    fields: (keyof T)[],
+    labelMap: Record<keyof T, TranslationKey>,
+  ) => fields.map((field) => t(labelMap[field])).join(", ");
 
   const inputClass =
     "w-24 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] tabular-nums text-right";
@@ -228,88 +318,192 @@ export function SettingsPage({
         {/* Scheduler */}
         <Card className="overflow-hidden">
           <SettingRow title={t("settings.schedTitle")} description={t("settings.schedDesc")}>
-            <Switch
-              checked={schedRunning}
-              label={t("settings.schedTitle")}
-              onChange={(v) => {
-                setSchedRunning(v);
-                setSchedDirty(true);
-              }}
-            />
-          </SettingRow>
-
-          <div className="px-5 py-3.5 bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-4">
-              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                <span>{t("settings.schedInterval")}</span>
-                <input
-                  type="number"
-                  min={60}
-                  max={86400}
-                  value={schedIntervalDraft}
-                  onChange={(e) => {
-                    setSchedIntervalDraft(e.target.value);
-                    setSchedDirty(true);
-                  }}
-                  className={inputClass}
-                />
-              </label>
-              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
-                <span>{t("settings.schedHealthInterval")}</span>
-                <input
-                  type="number"
-                  min={30}
-                  max={86400}
-                  value={schedHealthDraft}
-                  onChange={(e) => {
-                    setSchedHealthDraft(e.target.value);
-                    setSchedDirty(true);
-                  }}
-                  className={inputClass}
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center gap-2">
-              {schedDirty && (
-                <Badge tone="warn" className="nh-chip-in">
-                  {t("settings.unsavedChanges")}
-                </Badge>
-              )}
+            <Badge tone={snapshot.scheduler.running ? "success" : "neutral"} dot>
+              {snapshot.scheduler.running ? t("common.active") : t("common.paused")}
+            </Badge>
+            {onToggleSchedulerRuntime && (
               <Button
-                variant="primary"
+                variant="ghost"
                 size="sm"
-                disabled={!schedDirty}
-                loading={savingSched}
+                icon={
+                  snapshot.scheduler.running ? (
+                    <Square className="w-3 h-3" />
+                  ) : (
+                    <Play className="w-3 h-3" />
+                  )
+                }
+                loading={togglingSchedRuntime}
+                disabled={savingSched}
                 onClick={async () => {
-                  const nextInterval = parseClampedInt(
-                    schedIntervalDraft,
-                    60,
-                    86400,
-                    snapshot.scheduler.refreshIntervalSec,
-                  );
-                  const nextHealth = parseClampedInt(
-                    schedHealthDraft,
-                    30,
-                    86400,
-                    snapshot.scheduler.healthCheckSec,
-                  );
-                  setSchedIntervalDraft(String(nextInterval));
-                  setSchedHealthDraft(String(nextHealth));
-                  setSavingSched(true);
+                  const wantStart = !snapshot.scheduler.running;
+                  if (
+                    wantStart &&
+                    currentSavedSched.refreshIntervalSec === 0 &&
+                    currentSavedSched.healthCheckSec === 0
+                  ) {
+                    setSchedError(t("settings.validationSchedBothZero"));
+                    return;
+                  }
+                  setSchedError(null);
+                  setTogglingSchedRuntime(true);
                   try {
-                    await onSaveScheduler(schedRunning, nextInterval, nextHealth);
-                    setSchedDirty(false);
+                    await onToggleSchedulerRuntime(wantStart);
                   } catch {
-                    // retain dirty flag on save failure
+                    // toast shown by controller
                   } finally {
-                    setSavingSched(false);
+                    setTogglingSchedRuntime(false);
                   }
                 }}
               >
-                {t("common.save")}
+                {snapshot.scheduler.running ? t("settings.schedStop") : t("settings.schedStart")}
               </Button>
+            )}
+            <div className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+              <span>{t("settings.schedAutoStart")}</span>
+              <Switch
+                checked={schedAutoStart}
+                label={t("settings.schedTitle")}
+                onChange={(v) => {
+                  setSchedAutoStart(v);
+                  setSchedDirty(true);
+                  if (schedError) setSchedError(null);
+                }}
+              />
             </div>
+          </SettingRow>
+
+          <div className="px-5 py-3.5 bg-[var(--surface-subtle)] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <span>{t("settings.schedInterval")}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={SCHEDULER_MAX_INTERVAL_SEC}
+                    step={1}
+                    value={schedIntervalDraft}
+                    onChange={(e) => {
+                      setSchedIntervalDraft(e.target.value);
+                      setSchedDirty(true);
+                      if (schedError) setSchedError(null);
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                  <span>{t("settings.schedHealthInterval")}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={SCHEDULER_MAX_INTERVAL_SEC}
+                    step={1}
+                    value={schedHealthDraft}
+                    onChange={(e) => {
+                      setSchedHealthDraft(e.target.value);
+                      setSchedDirty(true);
+                      if (schedError) setSchedError(null);
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {schedDirty && (
+                  <Badge tone="warn" className="nh-chip-in">
+                    {t("settings.unsavedChanges")}
+                  </Badge>
+                )}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!schedDirty}
+                  loading={savingSched}
+                  onClick={async () => {
+                    const validated = validateSchedulerDraft({
+                      autoStart: schedAutoStart,
+                      refreshIntervalDraft: schedIntervalDraft,
+                      healthCheckDraft: schedHealthDraft,
+                    });
+                    if (!validated.ok) {
+                      setSchedError(t(validated.errorKey));
+                      return;
+                    }
+                    setSchedError(null);
+                    setSavingSched(true);
+                    try {
+                      const result = await onSaveScheduler({
+                        baseVersion: schedBaseVersion,
+                        baseValues: schedBaseValues,
+                        draftValues: validated.values,
+                      });
+                      if (result?.status === "conflict") {
+                        setSchedBaseVersion(result.baseVersion);
+                        setSchedBaseValues(result.baseValues);
+                        setSchedAutoStart(result.mergedDraft.autoStart);
+                        setSchedIntervalDraft(String(result.mergedDraft.refreshIntervalSec));
+                        setSchedHealthDraft(String(result.mergedDraft.healthCheckSec));
+                        setSchedConflictFields(result.conflictingFields);
+                        setSchedDirty(true);
+                      } else if (result?.status === "saved") {
+                        setSchedBaseVersion(result.version);
+                        setSchedBaseValues(result.values);
+                        setSchedAutoStart(result.values.autoStart);
+                        setSchedIntervalDraft(String(result.values.refreshIntervalSec));
+                        setSchedHealthDraft(String(result.values.healthCheckSec));
+                        setSchedConflictFields([]);
+                        setSchedDirty(false);
+                      } else {
+                        setSchedConflictFields([]);
+                        setSchedDirty(false);
+                      }
+                    } catch {
+                      // retain dirty flag, baseVersion, and draft on save failure
+                    } finally {
+                      setSavingSched(false);
+                    }
+                  }}
+                >
+                  {t("common.save")}
+                </Button>
+              </div>
+            </div>
+
+            {hasSchedRuntimeOverride && (
+              <div className="flex items-center gap-2">
+                <Badge tone="primary">
+                  {t("settings.schedRuntimeOverride", {
+                    refresh: snapshot.scheduler.refreshIntervalSec,
+                    health: snapshot.scheduler.healthCheckSec,
+                  })}
+                </Badge>
+              </div>
+            )}
+
+            {schedError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">{schedError}</span>
+              </div>
+            )}
+
+            {schedConflictFields.length > 0 && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">
+                  {t("settings.conflictWarning", {
+                    fields: formatFieldList(schedConflictFields, SCHED_FIELD_LABELS),
+                  })}
+                </span>
+              </div>
+            )}
           </div>
         </Card>
 
@@ -344,6 +538,7 @@ export function SettingsPage({
               onChange={(v) => {
                 setSpeedEnabled(v);
                 setSpeedDirty(true);
+                if (speedError) setSpeedError(null);
               }}
             />
           </SettingRow>
@@ -354,12 +549,14 @@ export function SettingsPage({
                 <span>{t("settings.speedTestInterval")}</span>
                 <input
                   type="number"
-                  min={60}
-                  max={86400}
+                  min={SPEED_TEST_MIN_INTERVAL_SEC}
+                  max={SPEED_TEST_MAX_INTERVAL_SEC}
+                  step={1}
                   value={speedIntervalDraft}
                   onChange={(e) => {
                     setSpeedIntervalDraft(e.target.value);
                     setSpeedDirty(true);
+                    if (speedError) setSpeedError(null);
                   }}
                   className={inputClass}
                 />
@@ -373,6 +570,7 @@ export function SettingsPage({
                   onChange={(v) => {
                     setSpeedApply(v);
                     setSpeedDirty(true);
+                    if (speedError) setSpeedError(null);
                   }}
                 />
               </div>
@@ -408,6 +606,30 @@ export function SettingsPage({
               </div>
             )}
 
+            {speedError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">{speedError}</span>
+              </div>
+            )}
+
+            {speedConflictFields.length > 0 && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">
+                  {t("settings.conflictWarning", {
+                    fields: formatFieldList(speedConflictFields, SPEED_FIELD_LABELS),
+                  })}
+                </span>
+              </div>
+            )}
+
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
               {speedDirty && (
                 <Badge tone="warn" className="nh-chip-in">
@@ -420,19 +642,45 @@ export function SettingsPage({
                 disabled={!speedDirty}
                 loading={savingSpeed}
                 onClick={async () => {
-                  const nextSpeedInterval = parseClampedInt(
-                    speedIntervalDraft,
-                    60,
-                    86400,
-                    speedCfg?.intervalSec ?? 3600,
-                  );
-                  setSpeedIntervalDraft(String(nextSpeedInterval));
+                  const validated = validateSpeedTestDraft({
+                    enabled: speedEnabled,
+                    intervalDraft: speedIntervalDraft,
+                    applyOnSuccess: speedApply,
+                  });
+                  if (!validated.ok) {
+                    setSpeedError(t(validated.errorKey));
+                    return;
+                  }
+                  setSpeedError(null);
                   setSavingSpeed(true);
                   try {
-                    await onSaveSpeedTest(speedEnabled, nextSpeedInterval, speedApply);
-                    setSpeedDirty(false);
+                    const result = await onSaveSpeedTest({
+                      baseVersion: speedBaseVersion,
+                      baseValues: speedBaseValues,
+                      draftValues: validated.values,
+                    });
+                    if (result?.status === "conflict") {
+                      setSpeedBaseVersion(result.baseVersion);
+                      setSpeedBaseValues(result.baseValues);
+                      setSpeedEnabled(result.mergedDraft.enabled);
+                      setSpeedIntervalDraft(String(result.mergedDraft.intervalSec));
+                      setSpeedApply(result.mergedDraft.applyOnSuccess);
+                      setSpeedConflictFields(result.conflictingFields);
+                      setSpeedDirty(true);
+                    } else if (result?.status === "saved") {
+                      setSpeedBaseVersion(result.version);
+                      setSpeedBaseValues(result.values);
+                      setSpeedEnabled(result.values.enabled);
+                      setSpeedIntervalDraft(String(result.values.intervalSec));
+                      setSpeedApply(result.values.applyOnSuccess);
+                      setSpeedConflictFields([]);
+                      setSpeedDirty(false);
+                    } else {
+                      setSpeedConflictFields([]);
+                      setSpeedDirty(false);
+                    }
                   } catch {
-                    // retain dirty flag on save failure
+                    // retain dirty flag, baseVersion, and draft on save failure
                   } finally {
                     setSavingSpeed(false);
                   }
@@ -471,6 +719,7 @@ export function SettingsPage({
               onChange={(v) => {
                 setIpEnabled(v);
                 setIpDirty(true);
+                if (ipError) setIpError(null);
               }}
             />
           </SettingRow>
@@ -481,14 +730,50 @@ export function SettingsPage({
                 <span>{t("settings.ipUpdateInterval")}</span>
                 <input
                   type="number"
-                  min={300}
-                  max={86400}
+                  min={IP_UPDATE_MIN_INTERVAL_SEC}
+                  max={IP_UPDATE_MAX_INTERVAL_SEC}
+                  step={1}
                   value={ipIntervalDraft}
                   onChange={(e) => {
                     setIpIntervalDraft(e.target.value);
                     setIpDirty(true);
+                    if (ipError) setIpError(null);
                   }}
                   className={inputClass}
+                />
+              </label>
+
+              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span>{t("settings.ipUpdateAttempts")}</span>
+                <input
+                  type="number"
+                  min={IP_UPDATE_MIN_ATTEMPTS}
+                  max={IP_UPDATE_MAX_ATTEMPTS}
+                  step={1}
+                  value={ipAttemptsDraft}
+                  onChange={(e) => {
+                    setIpAttemptsDraft(e.target.value);
+                    setIpDirty(true);
+                    if (ipError) setIpError(null);
+                  }}
+                  className="w-20 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] tabular-nums text-right"
+                />
+              </label>
+
+              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                <span>{t("settings.ipUpdateBackoff")}</span>
+                <input
+                  type="number"
+                  min={IP_UPDATE_MIN_BACKOFF_SEC}
+                  max={IP_UPDATE_MAX_BACKOFF_SEC}
+                  step={1}
+                  value={ipBackoffDraft}
+                  onChange={(e) => {
+                    setIpBackoffDraft(e.target.value);
+                    setIpDirty(true);
+                    if (ipError) setIpError(null);
+                  }}
+                  className="w-20 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] tabular-nums text-right"
                 />
               </label>
 
@@ -500,6 +785,7 @@ export function SettingsPage({
                   onChange={(v) => {
                     setIpProbe(v);
                     setIpDirty(true);
+                    if (ipError) setIpError(null);
                   }}
                 />
               </div>
@@ -512,10 +798,35 @@ export function SettingsPage({
                   onChange={(v) => {
                     setIpApply(v);
                     setIpDirty(true);
+                    if (ipError) setIpError(null);
                   }}
                 />
               </div>
             </div>
+
+            {ipError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">{ipError}</span>
+              </div>
+            )}
+
+            {ipConflictFields.length > 0 && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">
+                  {t("settings.conflictWarning", {
+                    fields: formatFieldList(ipConflictFields, IP_FIELD_LABELS),
+                  })}
+                </span>
+              </div>
+            )}
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
               {ipDirty && (
@@ -529,19 +840,54 @@ export function SettingsPage({
                 disabled={!ipDirty}
                 loading={savingIp}
                 onClick={async () => {
-                  const nextIpInterval = parseClampedInt(
-                    ipIntervalDraft,
-                    300,
-                    86400,
-                    ipCfg?.intervalSec ?? 3600,
-                  );
-                  setIpIntervalDraft(String(nextIpInterval));
+                  const validated = validateIpAutoUpdateDraft({
+                    enabled: ipEnabled,
+                    intervalDraft: ipIntervalDraft,
+                    attemptsDraft: ipAttemptsDraft,
+                    backoffDraft: ipBackoffDraft,
+                    probeOnUpdate: ipProbe,
+                    applyOnUpdate: ipApply,
+                  });
+                  if (!validated.ok) {
+                    setIpError(t(validated.errorKey));
+                    return;
+                  }
+                  setIpError(null);
                   setSavingIp(true);
                   try {
-                    await onSaveIpUpdate(ipEnabled, nextIpInterval, ipProbe, ipApply);
-                    setIpDirty(false);
+                    const result = await onSaveIpUpdate({
+                      baseVersion: ipBaseVersion,
+                      baseValues: ipBaseValues,
+                      draftValues: validated.values,
+                    });
+                    if (result?.status === "conflict") {
+                      setIpBaseVersion(result.baseVersion);
+                      setIpBaseValues(result.baseValues);
+                      setIpEnabled(result.mergedDraft.enabled);
+                      setIpIntervalDraft(String(result.mergedDraft.intervalSec));
+                      setIpAttemptsDraft(String(result.mergedDraft.attemptsPerInterval));
+                      setIpBackoffDraft(String(result.mergedDraft.retryBackoffSec));
+                      setIpProbe(result.mergedDraft.probeOnUpdate);
+                      setIpApply(result.mergedDraft.applyOnUpdate);
+                      setIpConflictFields(result.conflictingFields);
+                      setIpDirty(true);
+                    } else if (result?.status === "saved") {
+                      setIpBaseVersion(result.version);
+                      setIpBaseValues(result.values);
+                      setIpEnabled(result.values.enabled);
+                      setIpIntervalDraft(String(result.values.intervalSec));
+                      setIpAttemptsDraft(String(result.values.attemptsPerInterval));
+                      setIpBackoffDraft(String(result.values.retryBackoffSec));
+                      setIpProbe(result.values.probeOnUpdate);
+                      setIpApply(result.values.applyOnUpdate);
+                      setIpConflictFields([]);
+                      setIpDirty(false);
+                    } else {
+                      setIpConflictFields([]);
+                      setIpDirty(false);
+                    }
                   } catch {
-                    // retain dirty flag on save failure
+                    // retain dirty flag, baseVersion, and draft on save failure
                   } finally {
                     setSavingIp(false);
                   }

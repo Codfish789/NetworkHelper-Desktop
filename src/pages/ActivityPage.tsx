@@ -12,7 +12,13 @@ import { useI18n } from "../i18n";
 import { SegmentedControl } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import { DiagnosticsTab } from "./activity/DiagnosticsTab";
-import { LogsTab, type LogLevelSetting, type LogSource } from "./activity/LogsTab";
+import { LogsTab, type LogSource } from "./activity/LogsTab";
+import {
+  extractLoggingSettings,
+  type ConfigGroupSubmission,
+  type ConfigSaveResult,
+  type LoggingSettingsValues,
+} from "../utils/configDraft";
 
 type ActivitySection = "diagnostics" | "logs";
 
@@ -33,10 +39,9 @@ interface ActivityPageProps {
   onResetLogFilters: () => Promise<void>;
   onRefreshDesktopLogs: () => Promise<void>;
   onClearLogs: () => Promise<void>;
-  onUpdateLogging: (patch: {
-    logLevel?: LogLevelSetting;
-    logFileEnabled?: boolean;
-  }) => Promise<void>;
+  onUpdateLogging: (
+    submission: ConfigGroupSubmission<LoggingSettingsValues>,
+  ) => Promise<ConfigSaveResult<LoggingSettingsValues> | void>;
   onOpenLogsFolder: (scope: LogSource) => Promise<void>;
   onExportReport: () => Promise<void>;
 }
@@ -78,6 +83,8 @@ export function ActivityPage(props: ActivityPageProps) {
             isDesktop={props.isDesktop}
             logs={props.logs}
             logging={props.snapshot.logging}
+            configVersion={props.snapshot.configVersion}
+            loggingConfig={extractLoggingSettings(props.snapshot)}
             desktopLogs={props.desktopLogs}
             onRefreshCore={props.onRefreshLogs}
             onResetCoreFilters={props.onResetLogFilters}

@@ -158,7 +158,13 @@ async function downloadAsset(assetUrl, destPath, token) {
   fs.writeFileSync(destPath, buf);
 }
 
-async function stageCoreFromRelease(releaseRef, targetInfo, destPath, allowLatestFallback) {
+async function stageCoreFromRelease(
+  releaseRef,
+  targetInfo,
+  destPath,
+  allowLatestFallback,
+  sourceLabel = "--core-release",
+) {
   const token = process.env.CORE_FETCH_TOKEN || process.env.GITHUB_TOKEN || "";
   const isExplicitTag = Boolean(releaseRef && releaseRef !== "latest");
   const primaryUrl = isExplicitTag
@@ -171,13 +177,14 @@ async function stageCoreFromRelease(releaseRef, targetInfo, destPath, allowLates
   } catch (err) {
     if (isExplicitTag && allowLatestFallback) {
       console.warn(
-        `Warning: explicit --core-release '${releaseRef}' unavailable (${err.message}); falling back to latest because --allow-latest-fallback was set.`
+        `Warning: pinned Core release '${releaseRef}' from ${sourceLabel} unavailable (${err.message}); falling back to latest because --allow-latest-fallback was set.`
       );
       release = await fetchJson(`https://api.github.com/repos/${CORE_REPO}/releases/latest`, token);
     } else if (isExplicitTag) {
       throw new Error(
-        `Explicit --core-release '${releaseRef}' could not be fetched from ${CORE_REPO} (${err.message}). ` +
-          `Refusing to fall back to /releases/latest (pass --allow-latest-fallback to override explicitly).`
+        `Pinned Core release '${releaseRef}' (from ${sourceLabel}) could not be fetched from ${CORE_REPO} (${err.message}). ` +
+          `Refusing to fall back to /releases/latest (pass --allow-latest-fallback to override explicitly). ` +
+          `Verify that tag '${releaseRef}' is published on ${CORE_REPO}, set CORE_FETCH_TOKEN if the repository is private, or pass --core-dir / --core-bin for local builds.`
       );
     } else {
       throw new Error(
@@ -190,7 +197,11 @@ async function stageCoreFromRelease(releaseRef, targetInfo, destPath, allowLates
   const assets = Array.isArray(release.assets) ? release.assets : [];
   const coreAsset = assets.find((a) => a.name === targetInfo.asset);
   if (!coreAsset) {
-    throw new Error(`Release ${release.tag_name} on ${CORE_REPO} does not contain asset '${targetInfo.asset}'`);
+    const available = assets.map((a) => a.name).filter(Boolean).join(", ") || "none";
+    throw new Error(
+      `Release ${release.tag_name} on ${CORE_REPO} does not contain asset '${targetInfo.asset}' (available: ${available}). ` +
+        `Publish the missing target artifact or pass --core-dir / --core-bin locally.`
+    );
   }
 
   const sumsAsset = assets.find((a) => a.name === "SHA256SUMS.txt");
@@ -333,7 +344,13 @@ async function main() {
   } else if (opts.coreDir) {
     stageCoreFromLocalRepo(path.resolve(opts.coreDir), targetInfo, coreDest);
   } else if (opts.coreRelease) {
-    await stageCoreFromRelease(opts.coreRelease, targetInfo, coreDest, opts.allowLatestFallback);
+    await stageCoreFromRelease(
+      opts.coreRelease,
+      targetInfo,
+      coreDest,
+      opts.allowLatestFallback,
+      "--core-release",
+    );
   } else if (fs.existsSync(path.join(defaultSiblingCore, "cmd", "networkhelper-core"))) {
     stageCoreFromLocalRepo(defaultSiblingCore, targetInfo, coreDest);
   } else {
@@ -342,7 +359,8 @@ async function main() {
       pinnedCoreRelease || "latest",
       targetInfo,
       coreDest,
-      opts.allowLatestFallback
+      opts.allowLatestFallback,
+      pinnedCoreRelease ? "package.json networkhelper.coreRelease" : "latest",
     );
   }
   makeExecutable(coreDest, isWin);

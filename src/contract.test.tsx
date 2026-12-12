@@ -294,7 +294,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
     expect(invokeMock).not.toHaveBeenCalledWith("core_upsert_rule", expect.anything());
 
-    // Saving Edge IP Auto-Update must preserve refreshCloudflarePool & attemptsPerInterval
+    // Saving Edge IP Auto-Update sends only the edited field so untouched server-side fields are preserved
     await user.click(screen.getByRole("button", { name: "Settings" }));
     await user.click(screen.getByRole("switch", { name: "Apply automatically" }));
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
@@ -304,13 +304,9 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
         patch: {
           expectedVersion: 12,
-          ipAutoUpdate: expect.objectContaining({
-            enabled: true,
-            refreshCloudflarePool: true,
-            attemptsPerInterval: 3,
-            retryBackoffSec: 30,
+          ipAutoUpdate: {
             applyOnUpdate: true,
-          }),
+          },
         },
       });
     });
@@ -853,14 +849,13 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         patch: {
           expectedVersion: 12,
           speedTestSchedule: {
-            enabled: true,
             intervalSec: 1800,
             applyOnSuccess: true,
           },
         },
       });
-      expect(invokeMock).toHaveBeenCalledWith("core_speed_test_action", { action: "start" });
     });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_speed_test_action", { action: "start" });
 
     const runNowButtons = screen.getAllByRole("button", { name: "Run Now" });
     await user.click(runNowButtons[0]);
@@ -1835,5 +1830,941 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Software Updates")).toBeInTheDocument();
     expect(within(dialog).getByText("Up to date")).toBeInTheDocument();
+  });
+
+  it("preserves dirty draft baseVersion across background refreshes, auto-rebases disjoint concurrent edits, and prompts on same-field conflicts across settings groups", async () => {
+    const user = userEvent.setup();
+    let configVersion = 12;
+    const serverConfig = {
+      scheduler: { autoStart: false, refreshIntervalSec: 1800, healthCheckSec: 300, refreshOnStartup: true },
+      speedTestSchedule: { enabled: true, intervalSec: 3600, applyOnSuccess: false },
+      ipAutoUpdate: {
+        enabled: true,
+        intervalSec: 3600,
+        attemptsPerInterval: 3,
+        retryBackoffSec: 30,
+        refreshCloudflarePool: true,
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+        customFeedUrls: [] as string[],
+      },
+      logging: { level: "info", fileEnabled: true, maxFileMB: 10, maxBackups: 5 },
+    };
+
+    const buildSnap = () => {
+      const snap = structuredClone(DEMO_SNAPSHOT);
+      snap.configVersion = configVersion;
+      snap.config = {
+        ...snap.config,
+        scheduler: { ...serverConfig.scheduler },
+        speedTestSchedule: { ...serverConfig.speedTestSchedule },
+        ipAutoUpdate: { ...serverConfig.ipAutoUpdate },
+        logging: { ...serverConfig.logging },
+      };
+      snap.scheduler = {
+        ...snap.scheduler,
+        running: false,
+        refreshIntervalSec: serverConfig.scheduler.refreshIntervalSec,
+        healthCheckSec: serverConfig.scheduler.healthCheckSec,
+      };
+      snap.speedTestSchedule = {
+        ...snap.speedTestSchedule!,
+        running: serverConfig.speedTestSchedule.enabled,
+        enabled: serverConfig.speedTestSchedule.enabled,
+        intervalSec: serverConfig.speedTestSchedule.intervalSec,
+        applyOnSuccess: serverConfig.speedTestSchedule.applyOnSuccess,
+      };
+      snap.ipAutoUpdate = {
+        ...snap.ipAutoUpdate!,
+        running: serverConfig.ipAutoUpdate.enabled,
+        enabled: serverConfig.ipAutoUpdate.enabled,
+        intervalSec: serverConfig.ipAutoUpdate.intervalSec,
+        attemptsPerInterval: serverConfig.ipAutoUpdate.attemptsPerInterval,
+        retryBackoffSec: serverConfig.ipAutoUpdate.retryBackoffSec,
+        probeOnUpdate: serverConfig.ipAutoUpdate.probeOnUpdate,
+        applyOnUpdate: serverConfig.ipAutoUpdate.applyOnUpdate,
+      };
+      snap.logging = {
+        ...snap.logging!,
+        level: serverConfig.logging.level,
+        fileEnabled: serverConfig.logging.fileEnabled,
+      };
+      return snap;
+    };
+
+    const patchLog: Record<string, unknown>[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return buildSnap();
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "core_patch_config": {
+          const patch = (args?.patch ?? {}) as Record<string, unknown>;
+          patchLog.push(structuredClone(patch));
+          if (patch.expectedVersion !== configVersion) {
+            throw new Error(
+              `[VERSION_CONFLICT] expected configVersion ${String(patch.expectedVersion)}, actual ${configVersion}`,
+            );
+          }
+          if (typeof patch.refreshIntervalSec === "number") {
+            serverConfig.scheduler.refreshIntervalSec = patch.refreshIntervalSec;
+          }
+          if (typeof patch.healthCheckSec === "number") {
+            serverConfig.scheduler.healthCheckSec = patch.healthCheckSec;
+          }
+          if (typeof patch.autoStart === "boolean") {
+            serverConfig.scheduler.autoStart = patch.autoStart;
+          }
+          if (patch.speedTestSchedule && typeof patch.speedTestSchedule === "object") {
+            Object.assign(serverConfig.speedTestSchedule, patch.speedTestSchedule);
+          }
+          if (patch.ipAutoUpdate && typeof patch.ipAutoUpdate === "object") {
+            Object.assign(serverConfig.ipAutoUpdate, patch.ipAutoUpdate);
+          }
+          if (typeof patch.logLevel === "string") {
+            serverConfig.logging.level = patch.logLevel;
+          }
+          if (typeof patch.logFileEnabled === "boolean") {
+            serverConfig.logging.fileEnabled = patch.logFileEnabled;
+          }
+          configVersion += 1;
+          return { version: configVersion };
+        }
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+
+    // 1. Disjoint Speed Test edit: Client A edits only intervalSec while Client B enables applyOnSuccess (v12 -> v13)
+    const speedIntervalInput = screen.getByLabelText("Speed test interval (sec)");
+    await user.clear(speedIntervalInput);
+    await user.type(speedIntervalInput, "1800");
+
+    // Simulate Client B saving applyOnSuccess=true and triggering background snapshot refresh before Client A saves
+    serverConfig.speedTestSchedule.applyOnSuccess = true;
+    configVersion = 13;
+    act(() => {
+      emitTauri("core-event", { type: "config.updated", payload: { version: 13 } });
+    });
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.filter(([c]) => c === "core_snapshot").length).toBeGreaterThanOrEqual(2);
+    });
+
+    // Client A clicks Save -> must still submit expectedVersion=12 (never silently bumped to 13!), receive VERSION_CONFLICT,
+    // auto-rebase to v13, and retry with ONLY intervalSec=1800 so BOTH edits survive!
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveButtons[1]);
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 12, speedTestSchedule: { intervalSec: 1800 } },
+        { expectedVersion: 13, speedTestSchedule: { intervalSec: 1800 } },
+      ]);
+    });
+    expect(serverConfig.speedTestSchedule).toEqual({
+      enabled: true,
+      intervalSec: 1800,
+      applyOnSuccess: true,
+    });
+    await waitFor(() => {
+      expect(screen.getByRole("switch", { name: "Apply fastest automatically" })).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      expect(saveButtons[1]).toBeDisabled();
+    });
+
+    // 2. True same-field conflict on Speed Test intervalSec: Client A edits 1800 -> 2400 while Client B edits 1800 -> 900 and disables applyOnSuccess (v14 -> v15)
+    patchLog.length = 0;
+    await user.clear(speedIntervalInput);
+    await user.type(speedIntervalInput, "2400");
+
+    serverConfig.speedTestSchedule.intervalSec = 900;
+    serverConfig.speedTestSchedule.applyOnSuccess = false;
+    configVersion = 15;
+
+    await user.click(saveButtons[1]);
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 14, speedTestSchedule: { intervalSec: 2400 } },
+      ]);
+    });
+    // Client B's value MUST NOT be silently overwritten, Client A's draft 2400 is preserved, non-conflicting applyOnSuccess=false merged, and conflict banner shown!
+    expect(serverConfig.speedTestSchedule.intervalSec).toBe(900);
+    expect(speedIntervalInput).toHaveValue(2400);
+    expect(screen.getByRole("switch", { name: "Apply fastest automatically" })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(saveButtons[1]).toBeEnabled();
+    expect(await screen.findByText(/Another client updated Speed test interval \(sec\)/i)).toBeInTheDocument();
+
+    // Explicit second Save overrides cleanly against v15 without touching applyOnSuccess
+    await user.click(saveButtons[1]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 14, speedTestSchedule: { intervalSec: 2400 } },
+        { expectedVersion: 15, speedTestSchedule: { intervalSec: 2400 } },
+      ]);
+    });
+    expect(serverConfig.speedTestSchedule).toEqual({
+      enabled: true,
+      intervalSec: 2400,
+      applyOnSuccess: false,
+    });
+
+    // 3. Scheduler disjoint rebase: Client A edits healthCheckSec while Client B edits refreshIntervalSec (v16 -> v17)
+    patchLog.length = 0;
+    const healthInput = screen.getByLabelText("Health check interval (sec)");
+    await user.clear(healthInput);
+    await user.type(healthInput, "600");
+
+    serverConfig.scheduler.refreshIntervalSec = 900;
+    configVersion = 17;
+    await user.click(saveButtons[0]);
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 16, healthCheckSec: 600 },
+        { expectedVersion: 17, healthCheckSec: 600 },
+      ]);
+    });
+    expect(serverConfig.scheduler).toMatchObject({
+      autoStart: false,
+      refreshIntervalSec: 900,
+      healthCheckSec: 600,
+    });
+
+    // 4. IP Auto-Update disjoint rebase: Client A edits applyOnUpdate while Client B edits intervalSec (v18 -> v19)
+    patchLog.length = 0;
+    await user.click(screen.getByRole("switch", { name: "Apply automatically" }));
+    serverConfig.ipAutoUpdate.intervalSec = 7200;
+    configVersion = 19;
+    await user.click(saveButtons[2]);
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 18, ipAutoUpdate: { applyOnUpdate: true } },
+        { expectedVersion: 19, ipAutoUpdate: { applyOnUpdate: true } },
+      ]);
+    });
+    expect(serverConfig.ipAutoUpdate).toMatchObject({
+      intervalSec: 7200,
+      applyOnUpdate: true,
+    });
+
+    // 5. Logging settings disjoint rebase + true same-field conflict in Activity -> Logs
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    // Disjoint: Client B disables file logging (v20 -> v21), Client A switches verbosity to Debug
+    patchLog.length = 0;
+    serverConfig.logging.fileEnabled = false;
+    configVersion = 21;
+    const verbosityTabs = screen.getByRole("tablist", { name: "Verbosity" });
+    await user.click(within(verbosityTabs).getByRole("tab", { name: "Debug" }));
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 20, logLevel: "debug" },
+        { expectedVersion: 21, logLevel: "debug" },
+      ]);
+    });
+    expect(serverConfig.logging).toMatchObject({ level: "debug", fileEnabled: false });
+
+    // True conflict: Client B changes logLevel to "warn" (v22 -> v23), Client A clicks "Error"
+    patchLog.length = 0;
+    serverConfig.logging.level = "warn";
+    configVersion = 23;
+    await user.click(within(verbosityTabs).getByRole("tab", { name: "Error" }));
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([{ expectedVersion: 22, logLevel: "error" }]);
+    });
+    expect(serverConfig.logging.level).toBe("warn");
+    expect(await screen.findByText(/Another client updated Verbosity at the same time/i)).toBeInTheDocument();
+  });
+
+  it("enforces scheduler validation bounds without silent clamping, preserves 0 intervals, and separates autoStart from running state", async () => {
+    const user = userEvent.setup();
+    let configVersion = 12;
+    let schedulerRunning = false;
+    let runtimeRefresh = 123;
+    let runtimeHealth = 456;
+    const cfgSched = {
+      autoStart: false,
+      refreshIntervalSec: 0,
+      healthCheckSec: 300,
+      refreshOnStartup: true,
+    };
+
+    const patchLog: Record<string, unknown>[] = [];
+    const schedActions: unknown[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.configVersion = configVersion;
+          snap.config = {
+            ...snap.config,
+            scheduler: { ...cfgSched },
+          };
+          snap.scheduler = {
+            ...snap.scheduler,
+            running: schedulerRunning,
+            refreshIntervalSec: runtimeRefresh,
+            healthCheckSec: runtimeHealth,
+          };
+          return snap;
+        }
+        case "core_patch_config": {
+          const patch = (args?.patch ?? {}) as Record<string, unknown>;
+          patchLog.push(structuredClone(patch));
+          if (typeof patch.refreshIntervalSec === "number") cfgSched.refreshIntervalSec = patch.refreshIntervalSec;
+          if (typeof patch.healthCheckSec === "number") cfgSched.healthCheckSec = patch.healthCheckSec;
+          if (typeof patch.autoStart === "boolean") cfgSched.autoStart = patch.autoStart;
+          configVersion += 1;
+          return { version: configVersion };
+        }
+        case "core_scheduler_action": {
+          schedActions.push(structuredClone(args));
+          if (args?.action === "stop") {
+            schedulerRunning = false;
+          } else if (args?.action === "start") {
+            schedulerRunning = true;
+            const payload = args?.payload as Record<string, number> | undefined;
+            runtimeRefresh = payload?.refreshIntervalSec ?? cfgSched.refreshIntervalSec;
+            runtimeHealth = payload?.healthCheckSec ?? cfgSched.healthCheckSec;
+          }
+          return {};
+        }
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+
+    // 1. Initial inputs come from snapshot.config.scheduler (0 and 300), NOT stale stopped runtime values (123 and 456)
+    const refreshInput = screen.getByLabelText("Refresh interval (sec)");
+    const healthInput = screen.getByLabelText("Health check interval (sec)");
+    const schedSwitch = screen.getByRole("switch", { name: "Auto-Optimize Schedule" });
+    expect(refreshInput).toHaveValue(0);
+    expect(healthInput).toHaveValue(300);
+    expect(schedSwitch).toHaveAttribute("aria-checked", "false");
+
+    // 2. Editing healthCheckSec from 300 -> 600 preserves refreshIntervalSec=0 (never rewritten to 60!) and NEVER starts stopped scheduler
+    await user.clear(healthInput);
+    await user.type(healthInput, "600");
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveButtons[0]);
+
+    await waitFor(() => {
+      expect(patchLog).toEqual([{ expectedVersion: 12, healthCheckSec: 600 }]);
+    });
+    expect(cfgSched).toMatchObject({ autoStart: false, refreshIntervalSec: 0, healthCheckSec: 600 });
+    expect(schedActions).toEqual([]);
+    expect(refreshInput).toHaveValue(0);
+
+    // 3. Pair 600/0 preserves healthCheckSec=0 and boundary values 10 and 604800 pass untouched without clamping to 86400
+    patchLog.length = 0;
+    await user.clear(refreshInput);
+    await user.type(refreshInput, "600");
+    await user.clear(healthInput);
+    await user.type(healthInput, "0");
+    await user.click(saveButtons[0]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 13, refreshIntervalSec: 600, healthCheckSec: 0 },
+      ]);
+    });
+
+    patchLog.length = 0;
+    await user.clear(refreshInput);
+    await user.type(refreshInput, "10");
+    await user.clear(healthInput);
+    await user.type(healthInput, "604800");
+    await user.click(saveButtons[0]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 14, refreshIntervalSec: 10, healthCheckSec: 604800 },
+      ]);
+    });
+
+    // 4. Invalid scheduler values (5, 700000, and 0/0 with autoStart=true) show inline validation alert and do NOT invoke patch API
+    patchLog.length = 0;
+    await user.clear(refreshInput);
+    await user.type(refreshInput, "5");
+    await user.click(saveButtons[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0 \(disabled\) or an integer between 10 and 604800/i);
+    expect(patchLog).toEqual([]);
+
+    await user.clear(refreshInput);
+    await user.type(refreshInput, "700000");
+    await user.click(saveButtons[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0 \(disabled\) or an integer between 10 and 604800/i);
+    expect(patchLog).toEqual([]);
+
+    await user.clear(refreshInput);
+    await user.type(refreshInput, "0");
+    await user.clear(healthInput);
+    await user.type(healthInput, "0");
+    await user.click(schedSwitch); // autoStart = true
+    await user.click(saveButtons[0]);
+    expect(screen.getByRole("alert")).toHaveTextContent(/must be greater than 0/i);
+    expect(patchLog).toEqual([]);
+
+    // 5. Turning autoStart=false allows 0/0 cleanly without starting scheduler
+    await user.click(schedSwitch); // autoStart = false
+    await user.click(saveButtons[0]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([
+        { expectedVersion: 15, refreshIntervalSec: 0, healthCheckSec: 0 },
+      ]);
+    });
+    expect(schedActions).toEqual([]);
+  }, 10000);
+
+  it("controls scheduler runtime separately from autoStart, shows live override badge, and enforces IP auto-update bounds without clamping", async () => {
+    const user = userEvent.setup();
+    let configVersion = 12;
+    let schedulerRunning = false;
+    let runtimeRefresh = 120;
+    let runtimeHealth = 45;
+    const cfgSched = {
+      autoStart: false,
+      refreshIntervalSec: 0,
+      healthCheckSec: 600,
+      refreshOnStartup: true,
+    };
+    const cfgIp = {
+      enabled: true,
+      intervalSec: 3600,
+      attemptsPerInterval: 3,
+      retryBackoffSec: 30,
+      refreshCloudflarePool: true,
+      probeOnUpdate: true,
+      applyOnUpdate: false,
+      customFeedUrls: [] as string[],
+    };
+
+    const patchLog: Record<string, unknown>[] = [];
+    const schedActions: unknown[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.configVersion = configVersion;
+          snap.config = {
+            ...snap.config,
+            scheduler: { ...cfgSched },
+            ipAutoUpdate: { ...cfgIp },
+          };
+          snap.scheduler = {
+            ...snap.scheduler,
+            running: schedulerRunning,
+            refreshIntervalSec: runtimeRefresh,
+            healthCheckSec: runtimeHealth,
+          };
+          snap.ipAutoUpdate = {
+            ...snap.ipAutoUpdate!,
+            running: cfgIp.enabled,
+            enabled: cfgIp.enabled,
+            intervalSec: cfgIp.intervalSec,
+            attemptsPerInterval: cfgIp.attemptsPerInterval,
+            retryBackoffSec: cfgIp.retryBackoffSec,
+            probeOnUpdate: cfgIp.probeOnUpdate,
+            applyOnUpdate: cfgIp.applyOnUpdate,
+          };
+          return snap;
+        }
+        case "core_patch_config": {
+          const patch = (args?.patch ?? {}) as Record<string, unknown>;
+          patchLog.push(structuredClone(patch));
+          if (typeof patch.refreshIntervalSec === "number") cfgSched.refreshIntervalSec = patch.refreshIntervalSec;
+          if (typeof patch.healthCheckSec === "number") cfgSched.healthCheckSec = patch.healthCheckSec;
+          if (typeof patch.autoStart === "boolean") cfgSched.autoStart = patch.autoStart;
+          if (patch.ipAutoUpdate && typeof patch.ipAutoUpdate === "object") {
+            Object.assign(cfgIp, patch.ipAutoUpdate);
+          }
+          configVersion += 1;
+          return { version: configVersion };
+        }
+        case "core_scheduler_action": {
+          schedActions.push(structuredClone(args));
+          if (args?.action === "stop") {
+            schedulerRunning = false;
+          } else if (args?.action === "start") {
+            schedulerRunning = true;
+          }
+          return {};
+        }
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    const schedSwitch = screen.getByRole("switch", { name: "Auto-Optimize Schedule" });
+    const healthInput = screen.getByLabelText("Health check interval (sec)");
+
+    // 1. Toggling autoStart alone while stopped preserves unrelated fields and does NOT start the scheduler
+    await user.click(schedSwitch); // autoStart = true
+    await user.click(saveButtons[0]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([{ expectedVersion: 12, autoStart: true }]);
+    });
+    expect(schedActions).toEqual([]);
+
+    // 2. Starting runtime scheduler separately exposes live runtime override badge when runtime differs from config
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => {
+      expect(schedActions).toEqual([{ action: "start", payload: undefined }]);
+    });
+    expect(
+      await screen.findByText(/Live override active: refresh 120s, health 45s/i),
+    ).toBeInTheDocument();
+
+    // 3. While running, saving 0/0 with autoStart=false calls stop (never start!)
+    schedActions.length = 0;
+    await user.click(schedSwitch); // autoStart = false
+    await user.clear(healthInput);
+    await user.type(healthInput, "0");
+    await user.click(saveButtons[0]);
+    await waitFor(() => {
+      expect(schedActions).toEqual([{ action: "stop", payload: undefined }]);
+    });
+
+    // 4. IP Auto-Update boundaries (60 and 604800 seconds) pass untouched without clamping; invalid attempts/backoff rejected inline
+    patchLog.length = 0;
+    const ipIntervalInput = screen.getByLabelText("Update interval (sec)");
+    await user.clear(ipIntervalInput);
+    await user.type(ipIntervalInput, "60");
+    await user.click(saveButtons[2]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([{ expectedVersion: 14, ipAutoUpdate: { intervalSec: 60 } }]);
+    });
+
+    patchLog.length = 0;
+    await user.clear(ipIntervalInput);
+    await user.type(ipIntervalInput, "604800");
+    await user.click(saveButtons[2]);
+    await waitFor(() => {
+      expect(patchLog).toEqual([{ expectedVersion: 15, ipAutoUpdate: { intervalSec: 604800 } }]);
+    });
+
+    patchLog.length = 0;
+    const ipAttemptsInput = screen.getByLabelText("Attempts per interval");
+    await user.clear(ipAttemptsInput);
+    await user.type(ipAttemptsInput, "121");
+    await user.click(saveButtons[2]);
+    expect(screen.getByRole("alert")).toHaveTextContent(/1 and 120/i);
+    expect(patchLog).toEqual([]);
+
+    const ipBackoffInput = screen.getByLabelText("Retry backoff (sec)");
+    await user.clear(ipAttemptsInput);
+    await user.type(ipAttemptsInput, "5");
+    await user.clear(ipBackoffInput);
+    await user.type(ipBackoffInput, "3601");
+    await user.click(saveButtons[2]);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0 and 3600/i);
+    expect(patchLog).toEqual([]);
+  }, 10000);
+
+  it("handles hostsCommitted partialSuccess outcomes cleanly across manual save, restore, preview commit, and async apply, and locks Save on post-commit reload failure", async () => {
+    const user = userEvent.setup();
+    let rawCalls = 0;
+    let failReloadAfterPartial = false;
+    let hostsDoc = structuredClone(DEMO_HOSTS_RAW);
+    let saveOutcome: Record<string, unknown> = {
+      action: "manual",
+      success: false,
+      hostsCommitted: true,
+      partialSuccess: true,
+      flush: { status: "failed", error: "dns responder unavailable" },
+      stateError: "state.json write denied",
+      warnings: [
+        "DNS cache flush failed: dns responder unavailable",
+        "state.json update failed: state.json write denied",
+      ],
+    };
+    let restoreOutcome: Record<string, unknown> = {
+      action: "restore",
+      success: false,
+      hostsCommitted: true,
+      partialSuccess: true,
+      stateError: "state persistence warning",
+      warnings: ["state.json update failed: state persistence warning"],
+    };
+    let commitOutcome: Record<string, unknown> = {
+      action: "apply",
+      success: false,
+      hostsCommitted: true,
+      partialSuccess: true,
+      flush: { status: "failed", error: "preview dns flush failed" },
+      warnings: ["DNS cache flush failed: preview dns flush failed"],
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot": {
+          const snap = structuredClone(DEMO_SNAPSHOT);
+          snap.hosts.entryCount = 2;
+          snap.hosts.entries = [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }];
+          return snap;
+        }
+        case "core_hosts_backups":
+          return structuredClone(DEMO_BACKUPS);
+        case "core_logs":
+          return [];
+        case "core_get_hosts_raw":
+          rawCalls += 1;
+          if (failReloadAfterPartial) {
+            throw new Error("hosts post-commit read failed");
+          }
+          return structuredClone(hostsDoc);
+        case "core_save_hosts_raw":
+          if (saveOutcome.hostsCommitted !== false) {
+            hostsDoc = {
+              ...hostsDoc,
+              content: String(args?.content ?? ""),
+              digest: `sha256:committed-${rawCalls + 1}`,
+            };
+          }
+          return structuredClone(saveOutcome);
+        case "core_restore_hosts":
+        case "core_restore_backup":
+          return structuredClone(restoreOutcome);
+        case "core_commit_preview":
+          return structuredClone(commitOutcome);
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("tab", { name: "Edit Hosts" })).toBeInTheDocument();
+    });
+
+    // 1. Manual hosts save with hostsCommitted=true, partialSuccess=true, success=false -> warning (NOT Action failed!) AND reloads fresh digest!
+    await user.click(screen.getByRole("tab", { name: "Edit Hosts" }));
+    const editor = await screen.findByRole("textbox", { name: "Edit Hosts" });
+    await waitFor(() => {
+      expect((editor as HTMLTextAreaElement).value).toContain("127.0.0.1 localhost");
+    });
+    await user.type(editor, "\n1.1.1.1 partial.example.com");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    expect(
+      await screen.findByText(/Hosts saved with warnings:.*dns responder unavailable/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Action failed:/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/state\.json update failed: state\.json write denied/i);
+
+    // 2. Subsequent save proves updated digest (`sha256:committed-2`) was captured from the post-commit reload;
+    //    now simulate post-commit reload failing -> preserves editor text and disables Save until Reload!
+    failReloadAfterPartial = true;
+    await user.type(editor, "\n8.8.8.8 reload-fail.example.com");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      const saveCalls = invokeMock.mock.calls.filter(([c]) => c === "core_save_hosts_raw");
+      expect(saveCalls).toHaveLength(2);
+      expect(saveCalls[1][1]).toEqual(
+        expect.objectContaining({ expectedDigest: "sha256:committed-2" }),
+      );
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/hosts post-commit read failed/i);
+    expect((editor as HTMLTextAreaElement).value).toContain("8.8.8.8 reload-fail.example.com");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+    // Recover via Reload, then verify uncommitted failure (hostsCommitted=false) keeps old digest & does not reload
+    failReloadAfterPartial = false;
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => {
+      expect(editor).not.toHaveAttribute("readonly");
+    });
+    const rawCallsBeforeFail = rawCalls;
+    saveOutcome = {
+      action: "manual",
+      success: false,
+      hostsCommitted: false,
+      hostsError: "hosts write permission denied",
+    };
+    await user.type(editor, "\n9.9.9.9 failed-write.example.com");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/Action failed: hosts write permission denied/i)).toBeInTheDocument();
+    expect(rawCalls).toBe(rawCallsBeforeFail);
+    expect((editor as HTMLTextAreaElement).value).toContain("9.9.9.9 failed-write.example.com");
+
+    // 3. Restore (Stop) with hostsCommitted=true, partialSuccess=true, success=false -> warning toast (not Action failed!)
+    await user.click(screen.getByRole("button", { name: "Stop" }));
+    expect(await screen.findByText(/Applied with warnings:.*state persistence warning/i)).toBeInTheDocument();
+
+    // 4. Preview commit with hostsCommitted=true, partialSuccess=true, success=false -> warning toast & closes dialog
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "preview-partial-1",
+          kind: "preview",
+          source: "desktop",
+          status: "completed",
+          seq: 40,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-12T00:00:00Z",
+          updatedAt: "2026-12-12T00:00:01Z",
+          report: {
+            planId: "plan-partial-1",
+            createdAt: "2026-12-12T00:00:01Z",
+            expiresAt: "2026-12-12T00:05:01Z",
+            mode: "direct",
+            configVersion: 12,
+            rulesVersion: 8,
+            hostsDigest: "sha256:p1",
+            consumed: false,
+            entries: [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }],
+            changes: [{ action: "add", domain: "github.com", newIp: "140.82.121.4" }],
+            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
+          },
+        },
+      });
+    });
+    const previewDialog = await screen.findByRole("dialog");
+    await user.click(within(previewDialog).getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(/Applied with warnings:.*preview dns flush failed/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    // 5. Async apply job completing with hostsCommitted=true, partialSuccess=true, success=false -> warning toast!
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "async-partial-1",
+          kind: "apply",
+          source: "desktop",
+          status: "completed",
+          seq: 41,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-12T00:00:02Z",
+          updatedAt: "2026-12-12T00:00:03Z",
+          report: {
+            action: "apply",
+            success: false,
+            hostsCommitted: true,
+            partialSuccess: true,
+            stateError: "async state file locked",
+            warnings: ["state.json update failed: async state file locked"],
+          },
+        },
+      });
+    });
+    expect(await screen.findByText(/Applied with warnings:.*async state file locked/i)).toBeInTheDocument();
+
+    // 6. Restore Backup with hostsCommitted=true, partialSuccess=true, success=false -> warning toast & closes confirm dialog!
+    restoreOutcome = {
+      action: "restore",
+      success: false,
+      hostsCommitted: true,
+      partialSuccess: true,
+      flush: { status: "failed", error: "backup flush warning" },
+      warnings: ["DNS cache flush failed: backup flush warning"],
+    };
+    await user.click(screen.getByRole("tab", { name: /Backups/i }));
+    const restoreBtns = screen.getAllByRole("button", { name: "Restore" });
+    await user.click(restoreBtns[restoreBtns.length - 1]);
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "Restore" }));
+    expect(await screen.findByText(/Applied with warnings:.*backup flush warning/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  }, 10000);
+
+  it("discards delayed full and incremental log queries after logs.cleared and manual clear while preserving new post-clear live SSE entries", async () => {
+    const user = userEvent.setup();
+    const pendingLogResolvers: Array<(entries: unknown[]) => void> = [];
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+          return [];
+        case "core_clear_logs":
+          return { cleared: true };
+        case "core_logs":
+          return new Promise((resolve) => {
+            pendingLogResolvers.push(resolve);
+          });
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Activity" })).toBeInTheDocument();
+      // Initial boot full log query is in flight
+      expect(pendingLogResolvers.length).toBeGreaterThanOrEqual(1);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+
+    // 1. While full log query is in flight, `logs.cleared` arrives followed by a brand-new post-clear live SSE log entry!
+    const delayedFullResolve = pendingLogResolvers[pendingLogResolvers.length - 1];
+    act(() => {
+      emitTauri("core-event", { type: "logs.cleared", payload: {} });
+      emitTauri("core-event", {
+        type: "log.entry",
+        payload: {
+          seq: 1,
+          timestamp: "2026-12-12T10:00:01Z",
+          level: "info",
+          component: "core",
+          message: "Live log after SSE clear",
+        },
+      });
+    });
+    expect(await screen.findByText("Live log after SSE clear")).toBeInTheDocument();
+
+    // Delayed full query resolves with stale pre-clear entry -> MUST be discarded!
+    await act(async () => {
+      delayedFullResolve([
+        {
+          seq: 900,
+          timestamp: "2026-12-12T09:59:00Z",
+          level: "warn",
+          component: "core",
+          message: "Stale pre-clear full query entry",
+        },
+      ]);
+    });
+    expect(screen.queryByText("Stale pre-clear full query entry")).not.toBeInTheDocument();
+    expect(screen.getByText("Live log after SSE clear")).toBeInTheDocument();
+
+    // 2. Hydrate logs cleanly so page navigation triggers an incremental `sinceSeq > 0` query
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => {
+      expect(pendingLogResolvers.length).toBeGreaterThanOrEqual(2);
+    });
+    const hydrateResolve = pendingLogResolvers[pendingLogResolvers.length - 1];
+    await act(async () => {
+      hydrateResolve([
+        {
+          seq: 10,
+          timestamp: "2026-12-12T10:00:05Z",
+          level: "info",
+          component: "core",
+          message: "Hydrated log seq 10",
+        },
+      ]);
+    });
+    expect(await screen.findByText("Hydrated log seq 10")).toBeInTheDocument();
+
+    // Navigate away and back to Activity to trigger an incremental `sinceSeq: 10` query
+    const countBeforeInc = pendingLogResolvers.length;
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await waitFor(() => {
+      expect(pendingLogResolvers.length).toBeGreaterThan(countBeforeInc);
+    });
+    const lastLogCall = invokeMock.mock.calls.filter(([c]) => c === "core_logs").pop();
+    expect(lastLogCall?.[1]).toEqual(expect.objectContaining({ sinceSeq: 10 }));
+    const delayedIncrementalResolve = pendingLogResolvers[pendingLogResolvers.length - 1];
+
+    // Switch to Logs tab and click manual Clear while the incremental query is still in flight
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(screen.getByRole("button", { name: "Clear" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_clear_logs", undefined);
+      expect(screen.queryByText("Hydrated log seq 10")).not.toBeInTheDocument();
+    });
+
+    // Brand-new live SSE entry arrives after manual clear
+    act(() => {
+      emitTauri("core-event", {
+        type: "log.entry",
+        payload: {
+          seq: 1,
+          timestamp: "2026-12-12T10:01:00Z",
+          level: "info",
+          component: "core",
+          message: "Live log after manual clear",
+        },
+      });
+    });
+    expect(await screen.findByText("Live log after manual clear")).toBeInTheDocument();
+
+    // Delayed incremental query resolves with stale pre-clear entry -> MUST be discarded!
+    await act(async () => {
+      delayedIncrementalResolve([
+        {
+          seq: 11,
+          timestamp: "2026-12-12T10:00:09Z",
+          level: "error",
+          component: "core",
+          message: "Stale pre-clear incremental entry",
+        },
+      ]);
+    });
+    expect(screen.queryByText("Stale pre-clear incremental entry")).not.toBeInTheDocument();
+    expect(screen.getByText("Live log after manual clear")).toBeInTheDocument();
   });
 });

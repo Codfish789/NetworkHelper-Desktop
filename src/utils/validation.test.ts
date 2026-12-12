@@ -6,6 +6,10 @@ import {
   isValidHostsDomain,
   isValidHostsIP,
   parseClampedInt,
+  parseStrictInteger,
+  validateIpAutoUpdateDraft,
+  validateSchedulerDraft,
+  validateSpeedTestDraft,
 } from "./validation";
 
 describe("validation helpers", () => {
@@ -91,5 +95,164 @@ describe("validation helpers", () => {
     expect(formatThroughput(742.5)).toBe("743 KB/s");
     expect(formatThroughput(1024)).toBe("1.00 MB/s");
     expect(formatThroughput(12450)).toBe("12.16 MB/s");
+  });
+
+  it("strictly validates scheduler intervals without silent clamping or rewriting 0", () => {
+    expect(parseStrictInteger("0")).toBe(0);
+    expect(parseStrictInteger("604800")).toBe(604800);
+    expect(parseStrictInteger("-1")).toBe(-1);
+    expect(parseStrictInteger("12.5")).toBeNull();
+    expect(parseStrictInteger("10abc")).toBeNull();
+    expect(parseStrictInteger("")).toBeNull();
+
+    // 0/600 and 600/0 preserve 0 cleanly
+    expect(
+      validateSchedulerDraft({ autoStart: true, refreshIntervalDraft: "0", healthCheckDraft: "600" }),
+    ).toEqual({ ok: true, values: { autoStart: true, refreshIntervalSec: 0, healthCheckSec: 600 } });
+    expect(
+      validateSchedulerDraft({ autoStart: true, refreshIntervalDraft: "600", healthCheckDraft: "0" }),
+    ).toEqual({ ok: true, values: { autoStart: true, refreshIntervalSec: 600, healthCheckSec: 0 } });
+
+    // Exact 10s and 7-day (604800s) boundaries pass untouched
+    expect(
+      validateSchedulerDraft({ autoStart: true, refreshIntervalDraft: "10", healthCheckDraft: "604800" }),
+    ).toEqual({
+      ok: true,
+      values: { autoStart: true, refreshIntervalSec: 10, healthCheckSec: 604800 },
+    });
+
+    // 0/0 allowed only when autoStart is false
+    expect(
+      validateSchedulerDraft({ autoStart: false, refreshIntervalDraft: "0", healthCheckDraft: "0" }),
+    ).toEqual({ ok: true, values: { autoStart: false, refreshIntervalSec: 0, healthCheckSec: 0 } });
+    expect(
+      validateSchedulerDraft({ autoStart: true, refreshIntervalDraft: "0", healthCheckDraft: "0" }),
+    ).toEqual({ ok: false, errorKey: "settings.validationSchedBothZero" });
+
+    // Invalid intervals rejected without silent clamping
+    for (const bad of ["-5", "1", "5", "9", "604801", "700000", "12.5", "abc", ""]) {
+      expect(
+        validateSchedulerDraft({ autoStart: false, refreshIntervalDraft: bad, healthCheckDraft: "300" }),
+      ).toEqual({ ok: false, errorKey: "settings.validationSchedRefreshRange" });
+      expect(
+        validateSchedulerDraft({ autoStart: false, refreshIntervalDraft: "300", healthCheckDraft: bad }),
+      ).toEqual({ ok: false, errorKey: "settings.validationSchedHealthRange" });
+    }
+  });
+
+  it("strictly validates speed test and IP auto-update bounds matching Core", () => {
+    expect(
+      validateSpeedTestDraft({ enabled: true, intervalDraft: "60", applyOnSuccess: false }),
+    ).toEqual({ ok: true, values: { enabled: true, intervalSec: 60, applyOnSuccess: false } });
+    expect(
+      validateSpeedTestDraft({ enabled: true, intervalDraft: "604800", applyOnSuccess: true }),
+    ).toEqual({ ok: true, values: { enabled: true, intervalSec: 604800, applyOnSuccess: true } });
+    for (const bad of ["0", "59", "604801", "-10", "3.14", ""]) {
+      expect(
+        validateSpeedTestDraft({ enabled: true, intervalDraft: bad, applyOnSuccess: false }),
+      ).toEqual({ ok: false, errorKey: "settings.validationSpeedIntervalRange" });
+    }
+
+    // IP Auto-Update boundaries: interval 60..604800, attempts 1..120, backoff 0..3600
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "60",
+        attemptsDraft: "1",
+        backoffDraft: "0",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({
+      ok: true,
+      values: {
+        enabled: true,
+        intervalSec: 60,
+        attemptsPerInterval: 1,
+        retryBackoffSec: 0,
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      },
+    });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "604800",
+        attemptsDraft: "120",
+        backoffDraft: "3600",
+        probeOnUpdate: false,
+        applyOnUpdate: true,
+      }),
+    ).toEqual({
+      ok: true,
+      values: {
+        enabled: true,
+        intervalSec: 604800,
+        attemptsPerInterval: 120,
+        retryBackoffSec: 3600,
+        probeOnUpdate: false,
+        applyOnUpdate: true,
+      },
+    });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "59",
+        attemptsDraft: "3",
+        backoffDraft: "30",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpIntervalRange" });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "700000",
+        attemptsDraft: "3",
+        backoffDraft: "30",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpIntervalRange" });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "3600",
+        attemptsDraft: "0",
+        backoffDraft: "30",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpAttemptsRange" });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "3600",
+        attemptsDraft: "121",
+        backoffDraft: "30",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpAttemptsRange" });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "3600",
+        attemptsDraft: "3",
+        backoffDraft: "-1",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpBackoffRange" });
+    expect(
+      validateIpAutoUpdateDraft({
+        enabled: true,
+        intervalDraft: "3600",
+        attemptsDraft: "3",
+        backoffDraft: "3601",
+        probeOnUpdate: true,
+        applyOnUpdate: false,
+      }),
+    ).toEqual({ ok: false, errorKey: "settings.validationIpBackoffRange" });
   });
 });

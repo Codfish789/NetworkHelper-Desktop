@@ -58,6 +58,33 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
   eventCursor: 42,
   config: {
     proxy: { sniMode: "auto" },
+    scheduler: {
+      refreshIntervalSec: 1800,
+      healthCheckSec: 300,
+      refreshOnStartup: true,
+      autoStart: true,
+    },
+    speedTestSchedule: {
+      enabled: true,
+      intervalSec: 3600,
+      applyOnSuccess: false,
+    },
+    ipAutoUpdate: {
+      enabled: true,
+      intervalSec: 3600,
+      attemptsPerInterval: 3,
+      retryBackoffSec: 30,
+      refreshCloudflarePool: true,
+      probeOnUpdate: true,
+      applyOnUpdate: false,
+      customFeedUrls: [],
+    },
+    logging: {
+      level: "info",
+      fileEnabled: true,
+      maxFileMB: 10,
+      maxBackups: 5,
+    },
   },
   rules: [
     {

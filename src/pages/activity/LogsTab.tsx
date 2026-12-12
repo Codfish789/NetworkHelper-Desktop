@@ -6,7 +6,12 @@ import type {
   LoggingStatus,
   LogQueryOptions,
 } from "../../types/api";
-import { useI18n } from "../../i18n";
+import { useI18n, type TranslationKey } from "../../i18n";
+import type {
+  ConfigGroupSubmission,
+  ConfigSaveResult,
+  LoggingSettingsValues,
+} from "../../utils/configDraft";
 import {
   Badge,
   Button,
@@ -25,18 +30,24 @@ interface LogsTabProps {
   isDesktop: boolean;
   logs: LogEntry[];
   logging?: LoggingStatus;
+  configVersion?: number;
+  loggingConfig?: LoggingSettingsValues;
   desktopLogs: DesktopLogsSnapshot | null;
   onRefreshCore: (opts?: LogQueryOptions) => Promise<void>;
   onResetCoreFilters?: () => Promise<void>;
   onRefreshDesktop: () => Promise<void>;
   onClearCore: () => Promise<void>;
-  onUpdateLogging: (patch: {
-    logLevel?: LogLevelSetting;
-    logFileEnabled?: boolean;
-  }) => Promise<void>;
+  onUpdateLogging: (
+    submission: ConfigGroupSubmission<LoggingSettingsValues>,
+  ) => Promise<ConfigSaveResult<LoggingSettingsValues> | void>;
   onOpenLogsFolder: (scope: LogSource) => Promise<void>;
   onExportReport: () => Promise<void>;
 }
+
+const LOGGING_FIELD_LABELS: Record<keyof LoggingSettingsValues, TranslationKey> = {
+  logLevel: "activity.logsVerbosity",
+  logFileEnabled: "activity.logsPersist",
+};
 
 function normalizeLevel(raw?: string): LogLevelSetting {
   const lv = String(raw ?? "info").toLowerCase();
@@ -87,6 +98,8 @@ export function LogsTab({
   isDesktop,
   logs,
   logging,
+  configVersion,
+  loggingConfig,
   desktopLogs,
   onRefreshCore,
   onResetCoreFilters,
@@ -105,7 +118,27 @@ export function LogsTab({
   const [refreshing, setRefreshing] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [updatingConfig, setUpdatingConfig] = useState(false);
+  const resolvedLoggingValues: LoggingSettingsValues = useMemo(
+    () =>
+      loggingConfig ?? {
+        logLevel: normalizeLevel(logging?.level),
+        logFileEnabled: Boolean(logging?.fileEnabled ?? true),
+      },
+    [logging?.fileEnabled, logging?.level, loggingConfig],
+  );
+  const [logBaseVersion, setLogBaseVersion] = useState<number>(configVersion ?? 0);
+  const [logBaseValues, setLogBaseValues] = useState<LoggingSettingsValues>(resolvedLoggingValues);
+  const [logConflictFields, setLogConflictFields] = useState<(keyof LoggingSettingsValues)[]>([]);
   const endRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!updatingConfig) {
+      if (typeof configVersion === "number") {
+        setLogBaseVersion(configVersion);
+      }
+      setLogBaseValues(resolvedLoggingValues);
+    }
+  }, [configVersion, resolvedLoggingValues, updatingConfig]);
   const filterChangedRef = useRef(false);
   const onRefreshCoreRef = useRef(onRefreshCore);
   onRefreshCoreRef.current = onRefreshCore;
@@ -241,9 +274,29 @@ export function LogsTab({
     logLevel?: LogLevelSetting;
     logFileEnabled?: boolean;
   }) => {
+    const draftValues: LoggingSettingsValues = {
+      ...logBaseValues,
+      ...(patch.logLevel !== undefined ? { logLevel: patch.logLevel } : {}),
+      ...(patch.logFileEnabled !== undefined ? { logFileEnabled: patch.logFileEnabled } : {}),
+    };
     setUpdatingConfig(true);
     try {
-      await onUpdateLogging(patch);
+      const result = await onUpdateLogging({
+        baseVersion: logBaseVersion,
+        baseValues: logBaseValues,
+        draftValues,
+      });
+      if (result?.status === "conflict") {
+        setLogBaseVersion(result.baseVersion);
+        setLogBaseValues(result.baseValues);
+        setLogConflictFields(result.conflictingFields);
+      } else if (result?.status === "saved") {
+        setLogBaseVersion(result.version);
+        setLogBaseValues(result.values);
+        setLogConflictFields([]);
+      } else {
+        setLogConflictFields([]);
+      }
     } catch {
       // toast already handled by parent
     } finally {
@@ -333,6 +386,20 @@ export function LogsTab({
             </Button>
           )}
         </div>
+
+        {source === "core" && logConflictFields.length > 0 && (
+          <div
+            role="alert"
+            className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span className="leading-snug break-words">
+              {t("settings.conflictLoggingWarning", {
+                fields: logConflictFields.map((f) => t(LOGGING_FIELD_LABELS[f])).join(", "),
+              })}
+            </span>
+          </div>
+        )}
 
         {/* Live File & Buffer Status Strip */}
         {(metaFilePath || metaRingCap > 0 || metaLastError || (source === "core" && logging)) && (

@@ -185,3 +185,160 @@ export function parseClampedInt(
   if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(min, parsed));
 }
+
+export const SCHEDULER_MIN_INTERVAL_SEC = 10;
+export const SCHEDULER_MAX_INTERVAL_SEC = 604800; // 7 days
+export const SPEED_TEST_MIN_INTERVAL_SEC = 60;
+export const SPEED_TEST_MAX_INTERVAL_SEC = 604800; // 7 days
+export const IP_UPDATE_MIN_INTERVAL_SEC = 60;
+export const IP_UPDATE_MAX_INTERVAL_SEC = 604800; // 7 days
+export const IP_UPDATE_MIN_ATTEMPTS = 1;
+export const IP_UPDATE_MAX_ATTEMPTS = 120;
+export const IP_UPDATE_MIN_BACKOFF_SEC = 0;
+export const IP_UPDATE_MAX_BACKOFF_SEC = 3600;
+
+/**
+ * Parses a strict base-10 integer string without silent truncation or coercion.
+ * Rejects empty strings, whitespace, decimals, exponents, and trailing characters.
+ */
+export function parseStrictInteger(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) return null;
+  return parsed;
+}
+
+export function isValidSchedulerInterval(value: number | null): value is number {
+  if (value === null || !Number.isInteger(value)) return false;
+  return (
+    value === 0 ||
+    (value >= SCHEDULER_MIN_INTERVAL_SEC && value <= SCHEDULER_MAX_INTERVAL_SEC)
+  );
+}
+
+export type ValidationOutcome<T, E extends string> =
+  | { ok: true; values: T }
+  | { ok: false; errorKey: E };
+
+export type SchedulerValidationErrorKey =
+  | "settings.validationSchedRefreshRange"
+  | "settings.validationSchedHealthRange"
+  | "settings.validationSchedBothZero";
+
+export function validateSchedulerDraft(input: {
+  autoStart: boolean;
+  refreshIntervalDraft: string;
+  healthCheckDraft: string;
+}): ValidationOutcome<
+  { autoStart: boolean; refreshIntervalSec: number; healthCheckSec: number },
+  SchedulerValidationErrorKey
+> {
+  const refreshIntervalSec = parseStrictInteger(input.refreshIntervalDraft);
+  if (!isValidSchedulerInterval(refreshIntervalSec)) {
+    return { ok: false, errorKey: "settings.validationSchedRefreshRange" };
+  }
+  const healthCheckSec = parseStrictInteger(input.healthCheckDraft);
+  if (!isValidSchedulerInterval(healthCheckSec)) {
+    return { ok: false, errorKey: "settings.validationSchedHealthRange" };
+  }
+  if (input.autoStart && refreshIntervalSec === 0 && healthCheckSec === 0) {
+    return { ok: false, errorKey: "settings.validationSchedBothZero" };
+  }
+  return {
+    ok: true,
+    values: {
+      autoStart: input.autoStart,
+      refreshIntervalSec,
+      healthCheckSec,
+    },
+  };
+}
+
+export type SpeedTestValidationErrorKey = "settings.validationSpeedIntervalRange";
+
+export function validateSpeedTestDraft(input: {
+  enabled: boolean;
+  intervalDraft: string;
+  applyOnSuccess: boolean;
+}): ValidationOutcome<
+  { enabled: boolean; intervalSec: number; applyOnSuccess: boolean },
+  SpeedTestValidationErrorKey
+> {
+  const intervalSec = parseStrictInteger(input.intervalDraft);
+  if (
+    intervalSec === null ||
+    intervalSec < SPEED_TEST_MIN_INTERVAL_SEC ||
+    intervalSec > SPEED_TEST_MAX_INTERVAL_SEC
+  ) {
+    return { ok: false, errorKey: "settings.validationSpeedIntervalRange" };
+  }
+  return {
+    ok: true,
+    values: {
+      enabled: input.enabled,
+      intervalSec,
+      applyOnSuccess: input.applyOnSuccess,
+    },
+  };
+}
+
+export type IpAutoUpdateValidationErrorKey =
+  | "settings.validationIpIntervalRange"
+  | "settings.validationIpAttemptsRange"
+  | "settings.validationIpBackoffRange";
+
+export function validateIpAutoUpdateDraft(input: {
+  enabled: boolean;
+  intervalDraft: string;
+  attemptsDraft: string;
+  backoffDraft: string;
+  probeOnUpdate: boolean;
+  applyOnUpdate: boolean;
+}): ValidationOutcome<
+  {
+    enabled: boolean;
+    intervalSec: number;
+    attemptsPerInterval: number;
+    retryBackoffSec: number;
+    probeOnUpdate: boolean;
+    applyOnUpdate: boolean;
+  },
+  IpAutoUpdateValidationErrorKey
+> {
+  const intervalSec = parseStrictInteger(input.intervalDraft);
+  if (
+    intervalSec === null ||
+    intervalSec < IP_UPDATE_MIN_INTERVAL_SEC ||
+    intervalSec > IP_UPDATE_MAX_INTERVAL_SEC
+  ) {
+    return { ok: false, errorKey: "settings.validationIpIntervalRange" };
+  }
+  const attemptsPerInterval = parseStrictInteger(input.attemptsDraft);
+  if (
+    attemptsPerInterval === null ||
+    attemptsPerInterval < IP_UPDATE_MIN_ATTEMPTS ||
+    attemptsPerInterval > IP_UPDATE_MAX_ATTEMPTS
+  ) {
+    return { ok: false, errorKey: "settings.validationIpAttemptsRange" };
+  }
+  const retryBackoffSec = parseStrictInteger(input.backoffDraft);
+  if (
+    retryBackoffSec === null ||
+    retryBackoffSec < IP_UPDATE_MIN_BACKOFF_SEC ||
+    retryBackoffSec > IP_UPDATE_MAX_BACKOFF_SEC
+  ) {
+    return { ok: false, errorKey: "settings.validationIpBackoffRange" };
+  }
+  return {
+    ok: true,
+    values: {
+      enabled: input.enabled,
+      intervalSec,
+      attemptsPerInterval,
+      retryBackoffSec,
+      probeOnUpdate: input.probeOnUpdate,
+      applyOnUpdate: input.applyOnUpdate,
+    },
+  };
+}

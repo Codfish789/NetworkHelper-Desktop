@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { AlertCircle, Loader2, RefreshCw, WifiOff } from "lucide-react";
-import { I18nContext } from "./i18n";
-import { extractApplyOutcomeDetail, useAppController } from "./state/useAppController";
+import { I18nContext, type TranslationKey } from "./i18n";
+import {
+  classifyApplyOutcome,
+  useAppController,
+} from "./state/useAppController";
 import { desktopClient, type RuleImportOptions } from "./services/client";
 import { DEMO_HOST_ENTRIES, DEMO_HOSTS_RAW } from "./services/demoData";
 import { Sidebar } from "./components/layout/Sidebar";
@@ -13,16 +16,65 @@ import { RulesPage } from "./pages/RulesPage";
 import { ProxyPage } from "./pages/ProxyPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import {
+  buildIpAutoUpdatePatch,
+  buildLoggingPatch,
+  buildSchedulerPatch,
+  buildSpeedTestPatch,
+  diffFields,
+  extractIpAutoUpdateSettings,
+  extractLoggingSettings,
+  extractSchedulerSettings,
+  extractSpeedTestSettings,
+  hasDiff,
+  isVersionConflictError,
+  reconcileConfigConflict,
+  type ConfigGroupSubmission,
+  type ConfigSaveResult,
+  type IpAutoUpdateSettingsValues,
+  type LoggingSettingsValues,
+  type SchedulerSettingsValues,
+  type SpeedTestSettingsValues,
+} from "./utils/configDraft";
 import type {
   ApplyOutcome,
   CAStatus,
   CloudflarePoolStatus,
+  CoreSnapshot,
   HostsRawDocument,
   IPAutoUpdateStatus,
   Rule,
   Subscription,
   SubscriptionSyncResult,
 } from "./types/api";
+
+const MAX_CONFIG_CONFLICT_REBASES = 3;
+
+const SCHED_FIELD_LABELS: Record<keyof SchedulerSettingsValues, TranslationKey> = {
+  autoStart: "settings.schedAutoStart",
+  refreshIntervalSec: "settings.schedInterval",
+  healthCheckSec: "settings.schedHealthInterval",
+};
+
+const SPEED_FIELD_LABELS: Record<keyof SpeedTestSettingsValues, TranslationKey> = {
+  enabled: "settings.speedTestTitle",
+  intervalSec: "settings.speedTestInterval",
+  applyOnSuccess: "settings.speedTestApply",
+};
+
+const IP_FIELD_LABELS: Record<keyof IpAutoUpdateSettingsValues, TranslationKey> = {
+  enabled: "settings.ipUpdateTitle",
+  intervalSec: "settings.ipUpdateInterval",
+  attemptsPerInterval: "settings.ipUpdateAttempts",
+  retryBackoffSec: "settings.ipUpdateBackoff",
+  probeOnUpdate: "settings.ipUpdateProbe",
+  applyOnUpdate: "settings.ipUpdateApply",
+};
+
+const LOGGING_FIELD_LABELS: Record<keyof LoggingSettingsValues, TranslationKey> = {
+  logLevel: "activity.logsVerbosity",
+  logFileEnabled: "activity.logsPersist",
+};
 
 const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.7";
 
@@ -53,6 +105,128 @@ export function App() {
     const payload = typeof ver === "number" ? { expectedVersion: ver, ...patch } : patch;
     return desktopClient.patchConfig(payload);
   };
+
+  async function saveConfigGroupWithRebase<T extends object>(opts: {
+    submission: ConfigGroupSubmission<T>;
+    extract: (snap: CoreSnapshot) => T;
+    buildPatch: (diff: Partial<T>) => Record<string, unknown>;
+    fieldLabels: Record<keyof T, TranslationKey>;
+    successToastKey: TranslationKey;
+    validateRebased?: (merged: T) => TranslationKey | null;
+    afterPatch?: (ctx: {
+      diff: Partial<T>;
+      appliedValues: T;
+      latestSnapshot: CoreSnapshot;
+    }) => Promise<void>;
+  }): Promise<ConfigSaveResult<T>> {
+    let curBaseVersion = opts.submission.baseVersion;
+    let curBase = opts.submission.baseValues;
+    let curDraft = opts.submission.draftValues;
+
+    for (let attempt = 0; attempt <= MAX_CONFIG_CONFLICT_REBASES; attempt++) {
+      const diff = diffFields(curBase, curDraft);
+      if (!hasDiff(diff)) {
+        const latest = (await ctrl.fetchLatestSnapshot()) ?? ctrl.snapshotRef.current;
+        return {
+          status: "saved",
+          version: latest?.configVersion ?? curBaseVersion,
+          values: latest ? opts.extract(latest) : curDraft,
+        };
+      }
+
+      const patchBody = opts.buildPatch(diff);
+      const payload: Record<string, unknown> = {
+        expectedVersion: curBaseVersion,
+        ...patchBody,
+      };
+
+      try {
+        await desktopClient.patchConfig(payload);
+        const latest = (await ctrl.fetchLatestSnapshot()) ?? ctrl.snapshotRef.current;
+        if (opts.afterPatch && latest) {
+          await opts.afterPatch({
+            diff,
+            appliedValues: curDraft,
+            latestSnapshot: latest,
+          });
+          await ctrl.fetchLatestSnapshot();
+        }
+        const finalSnap = ctrl.snapshotRef.current ?? latest;
+        ctrl.pushToast("success", t(opts.successToastKey));
+        return {
+          status: "saved",
+          version: finalSnap?.configVersion ?? curBaseVersion + 1,
+          values: finalSnap ? opts.extract(finalSnap) : curDraft,
+        };
+      } catch (err) {
+        if (!isVersionConflictError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
+          throw err;
+        }
+
+        const freshSnap = await ctrl.fetchLatestSnapshot();
+        if (!freshSnap) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
+          throw err;
+        }
+
+        const remoteVersion = freshSnap.configVersion;
+        const remoteValues = opts.extract(freshSnap);
+        const reconciled = reconcileConfigConflict(curBase, curDraft, remoteValues);
+
+        if (reconciled.kind === "conflict") {
+          const fieldsText = reconciled.conflictingFields
+            .map((f) => t(opts.fieldLabels[f]))
+            .join(", ");
+          ctrl.pushToast("warn", t("toast.settingsConflict", { fields: fieldsText }));
+          return {
+            status: "conflict",
+            baseVersion: remoteVersion,
+            baseValues: remoteValues,
+            mergedDraft: reconciled.mergedDraft,
+            conflictingFields: reconciled.conflictingFields,
+          };
+        }
+
+        if (reconciled.kind === "noop") {
+          ctrl.pushToast("success", t(opts.successToastKey));
+          return {
+            status: "saved",
+            version: remoteVersion,
+            values: remoteValues,
+          };
+        }
+
+        if (opts.validateRebased) {
+          const invalidKey = opts.validateRebased(reconciled.mergedDraft);
+          if (invalidKey) {
+            ctrl.pushToast("error", t(invalidKey));
+            return {
+              status: "conflict",
+              baseVersion: remoteVersion,
+              baseValues: remoteValues,
+              mergedDraft: reconciled.mergedDraft,
+              conflictingFields: Object.keys(reconciled.retryDiff) as (keyof T)[],
+            };
+          }
+        }
+
+        if (remoteVersion === curBaseVersion || attempt === MAX_CONFIG_CONFLICT_REBASES) {
+          const msg = err instanceof Error ? err.message : String(err);
+          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
+          throw err;
+        }
+
+        curBaseVersion = remoteVersion;
+        curBase = remoteValues;
+        curDraft = reconciled.mergedDraft;
+      }
+    }
+
+    throw new Error("Configuration conflict retry limit exceeded");
+  }
 
   const copyToClipboard = async (text: string, successToast: string) => {
     try {
@@ -148,13 +322,14 @@ export function App() {
       return;
     }
     if (res?.applyOutcome) {
-      const detail = extractApplyOutcomeDetail(res.applyOutcome);
-      if (res.applyOutcome.success === false) {
-        ctrl.pushToast("error", t("toast.actionFailed", { error: detail || "Apply failed" }));
+      const classified = classifyApplyOutcome(res.applyOutcome);
+      if (classified.status === "failed") {
+        ctrl.pushToast("error", t("toast.actionFailed", { error: classified.detail || "Apply failed" }));
         return;
       }
-      if (res.applyOutcome.partialSuccess || detail) {
-        ctrl.pushToast("info", t("toast.appliedPartial", { detail: detail || "partial" }));
+      ctrl.bumpHostsCommitSeq();
+      if (classified.status === "partial") {
+        ctrl.pushToast("warn", t("toast.appliedPartial", { detail: classified.detail || "partial" }));
         return;
       }
     }
@@ -285,6 +460,7 @@ export function App() {
                   snapshot={snapshot}
                   backups={ctrl.backups}
                   activeJob={ctrl.activeJob}
+                  hostsCommitSeq={ctrl.hostsCommitSeq}
                   onNavigate={ctrl.setActivePage}
                   onSetMode={async (hostsOptimize, sniGuard) => {
                     if (sniGuard && !snapshot.ca.systemTrusted) {
@@ -315,19 +491,17 @@ export function App() {
                       true,
                     )) as ApplyOutcome | undefined;
                     void ctrl.refreshBackups();
-                    if (outcome && outcome.success === false) {
-                      const detail = extractApplyOutcomeDetail(outcome) || "Restore failed";
+                    const classified = classifyApplyOutcome(outcome);
+                    if (classified.status === "failed") {
+                      const detail = classified.detail || "Restore failed";
                       ctrl.pushToast("error", t("toast.actionFailed", { error: detail }));
                       throw new Error(detail);
                     }
-                    if (
-                      outcome?.partialSuccess ||
-                      (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
-                    ) {
-                      const detail = extractApplyOutcomeDetail(outcome);
+                    ctrl.bumpHostsCommitSeq();
+                    if (classified.status === "partial") {
                       ctrl.pushToast(
-                        "info",
-                        t("toast.appliedPartial", { detail: detail || "partial" }),
+                        "warn",
+                        t("toast.appliedPartial", { detail: classified.detail || "partial" }),
                       );
                       return;
                     }
@@ -344,19 +518,17 @@ export function App() {
                       true,
                     )) as ApplyOutcome | undefined;
                     void ctrl.refreshBackups();
-                    if (outcome && outcome.success === false) {
-                      const detail = extractApplyOutcomeDetail(outcome) || "Restore failed";
+                    const classified = classifyApplyOutcome(outcome);
+                    if (classified.status === "failed") {
+                      const detail = classified.detail || "Restore failed";
                       ctrl.pushToast("error", t("toast.actionFailed", { error: detail }));
                       throw new Error(detail);
                     }
-                    if (
-                      outcome?.partialSuccess ||
-                      (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
-                    ) {
-                      const detail = extractApplyOutcomeDetail(outcome);
+                    ctrl.bumpHostsCommitSeq();
+                    if (classified.status === "partial") {
                       ctrl.pushToast(
-                        "info",
-                        t("toast.appliedPartial", { detail: detail || "partial" }),
+                        "warn",
+                        t("toast.appliedPartial", { detail: classified.detail || "partial" }),
                       );
                       return;
                     }
@@ -378,7 +550,7 @@ export function App() {
                       };
                       setDemoHostsRaw(nextDoc);
                       ctrl.pushToast("success", t("toast.hostsSaved"));
-                      return { action: "manual", success: true };
+                      return { action: "manual", success: true, hostsCommitted: true };
                     }
                     const outcome = (await ctrl.runAction(
                       () => desktopClient.saveHostsRaw(opts),
@@ -386,19 +558,16 @@ export function App() {
                       true,
                     )) as ApplyOutcome | undefined;
                     void ctrl.refreshBackups();
-                    if (outcome && outcome.success === false) {
-                      const detail = extractApplyOutcomeDetail(outcome) || "Save failed";
+                    const classified = classifyApplyOutcome(outcome);
+                    if (classified.status === "failed") {
+                      const detail = classified.detail || "Save failed";
                       ctrl.pushToast("error", t("toast.actionFailed", { error: detail }));
                       throw new Error(detail);
                     }
-                    if (
-                      outcome?.partialSuccess ||
-                      (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
-                    ) {
-                      const detail = extractApplyOutcomeDetail(outcome);
+                    if (classified.status === "partial") {
                       ctrl.pushToast(
-                        "info",
-                        t("toast.appliedPartial", { detail: detail || "partial" }),
+                        "warn",
+                        t("toast.hostsSavedPartial", { detail: classified.detail || "partial" }),
                       );
                       return outcome;
                     }
@@ -656,17 +825,30 @@ export function App() {
                         true,
                       )) as SubscriptionSyncResult[] | undefined;
                       const errs = (results ?? [])
-                        .map((r) => r.error || (r.applyOutcome?.success === false ? extractApplyOutcomeDetail(r.applyOutcome) : ""))
+                        .map((r) => {
+                          if (r.error) return r.error;
+                          if (r.applyOutcome) {
+                            const c = classifyApplyOutcome(r.applyOutcome);
+                            if (c.status === "failed") return c.detail || "Apply failed";
+                          }
+                          return "";
+                        })
                         .filter(Boolean);
                       if (errs.length > 0) {
                         ctrl.pushToast("error", t("toast.actionFailed", { error: errs.join("; ") }));
                         return;
                       }
                       const warns = (results ?? [])
-                        .map((r) => (r.applyOutcome?.partialSuccess || r.applyOutcome?.warnings?.length ? extractApplyOutcomeDetail(r.applyOutcome) : ""))
+                        .map((r) => {
+                          if (r.applyOutcome) {
+                            const c = classifyApplyOutcome(r.applyOutcome);
+                            if (c.status === "partial") return c.detail || "partial";
+                          }
+                          return "";
+                        })
                         .filter(Boolean);
                       if (warns.length > 0) {
-                        ctrl.pushToast("info", t("toast.appliedPartial", { detail: warns.join("; ") }));
+                        ctrl.pushToast("warn", t("toast.appliedPartial", { detail: warns.join("; ") }));
                         return;
                       }
                       ctrl.pushToast("success", t("toast.subSynced"));
@@ -906,27 +1088,42 @@ export function App() {
                     const ok = await ctrl.clearLogs();
                     if (ok) ctrl.pushToast("success", t("toast.logsCleared"));
                   }}
-                  onUpdateLogging={async (patch) => {
+                  onUpdateLogging={async (submission) => {
                     if (!isDesktop) {
+                      const next = submission.draftValues;
                       ctrl.updateDemoSnapshot((s) => ({
                         ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          logging: {
+                            ...((s.config?.logging as Record<string, unknown> | undefined) ?? {}),
+                            level: next.logLevel,
+                            fileEnabled: next.logFileEnabled,
+                          },
+                        },
                         logging: s.logging
                           ? {
                               ...s.logging,
-                              ...(patch.logLevel ? { level: patch.logLevel } : {}),
-                              ...(typeof patch.logFileEnabled === "boolean"
-                                ? { fileEnabled: patch.logFileEnabled }
-                                : {}),
+                              level: next.logLevel,
+                              fileEnabled: next.logFileEnabled,
                             }
                           : undefined,
                       }));
                       ctrl.pushToast("success", t("toast.loggingUpdated"));
-                      return;
+                      return {
+                        status: "saved",
+                        version: snapshot.configVersion + 1,
+                        values: next,
+                      };
                     }
-                    await ctrl.runAction(
-                      () => patchConfigWithVersion(patch),
-                      "toast.loggingUpdated",
-                    );
+                    return saveConfigGroupWithRebase<LoggingSettingsValues>({
+                      submission,
+                      extract: extractLoggingSettings,
+                      buildPatch: buildLoggingPatch,
+                      fieldLabels: LOGGING_FIELD_LABELS,
+                      successToastKey: "toast.loggingUpdated",
+                    });
                   }}
                   onOpenLogsFolder={async (scope) => {
                     if (!isDesktop) return;
@@ -986,52 +1183,114 @@ export function App() {
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}
                   onCheckUpdates={ctrl.openManualUpdateCheck}
                   onOpenUpdateDownload={ctrl.openUpdateDownload}
-                  onSaveScheduler={async (enabled, refreshIntervalSec, healthCheckSec) => {
+                  onSaveScheduler={async (submission) => {
+                    if (!isDesktop) {
+                      const next = submission.draftValues;
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          scheduler: {
+                            ...((s.config?.scheduler as Record<string, unknown> | undefined) ?? {}),
+                            autoStart: next.autoStart,
+                            refreshIntervalSec: next.refreshIntervalSec,
+                            healthCheckSec: next.healthCheckSec,
+                          },
+                        },
+                        scheduler: {
+                          ...s.scheduler,
+                          running:
+                            s.scheduler.running &&
+                            (next.refreshIntervalSec > 0 || next.healthCheckSec > 0),
+                          refreshIntervalSec: next.refreshIntervalSec,
+                          healthCheckSec: next.healthCheckSec,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.automationSaved"));
+                      return {
+                        status: "saved",
+                        version: snapshot.configVersion + 1,
+                        values: next,
+                      };
+                    }
+                    return saveConfigGroupWithRebase<SchedulerSettingsValues>({
+                      submission,
+                      extract: extractSchedulerSettings,
+                      buildPatch: buildSchedulerPatch,
+                      fieldLabels: SCHED_FIELD_LABELS,
+                      successToastKey: "toast.automationSaved",
+                      validateRebased: (merged) =>
+                        merged.autoStart &&
+                        merged.refreshIntervalSec === 0 &&
+                        merged.healthCheckSec === 0
+                          ? "settings.validationSchedBothZero"
+                          : null,
+                      afterPatch: async ({ diff, appliedValues, latestSnapshot }) => {
+                        if (!latestSnapshot.scheduler.running) {
+                          return;
+                        }
+                        if (
+                          appliedValues.refreshIntervalSec === 0 &&
+                          appliedValues.healthCheckSec === 0
+                        ) {
+                          await desktopClient.schedulerAction("stop");
+                          return;
+                        }
+                        if (
+                          diff.refreshIntervalSec !== undefined ||
+                          diff.healthCheckSec !== undefined
+                        ) {
+                          await desktopClient.schedulerAction("stop");
+                          await desktopClient.schedulerAction("start", {
+                            refreshIntervalSec: appliedValues.refreshIntervalSec,
+                            healthCheckSec: appliedValues.healthCheckSec,
+                          });
+                        }
+                      },
+                    });
+                  }}
+                  onToggleSchedulerRuntime={async (start) => {
                     if (!isDesktop) {
                       ctrl.updateDemoSnapshot((s) => ({
                         ...s,
                         scheduler: {
                           ...s.scheduler,
-                          running: enabled,
-                          refreshIntervalSec,
-                          healthCheckSec,
+                          running: start,
                         },
                       }));
-                      ctrl.pushToast("success", t("toast.automationSaved"));
+                      ctrl.pushToast("success", t("toast.schedulerUpdated"));
                       return;
                     }
-                    await ctrl.runAction(async () => {
-                      await patchConfigWithVersion({
-                        refreshIntervalSec,
-                        healthCheckSec,
-                        autoStart: enabled,
-                      });
-                      if (enabled) {
-                        if (snapshot.scheduler.running) {
-                          await desktopClient.schedulerAction("stop");
-                        }
-                        await desktopClient.schedulerAction("start", {
-                          refreshIntervalSec,
-                          healthCheckSec,
-                        });
-                      } else if (snapshot.scheduler.running) {
-                        await desktopClient.schedulerAction("stop");
-                      }
-                    }, "toast.automationSaved");
+                    await ctrl.runAction(
+                      () => desktopClient.schedulerAction(start ? "start" : "stop"),
+                      "toast.schedulerUpdated",
+                    );
                   }}
-                  onSaveSpeedTest={async (enabled, intervalSec, applyOnSuccess) => {
+                  onSaveSpeedTest={async (submission) => {
                     if (!isDesktop) {
+                      const next = submission.draftValues;
                       ctrl.updateDemoSnapshot((s) => ({
                         ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          speedTestSchedule: {
+                            ...((s.config?.speedTestSchedule as Record<string, unknown> | undefined) ?? {}),
+                            enabled: next.enabled,
+                            intervalSec: next.intervalSec,
+                            applyOnSuccess: next.applyOnSuccess,
+                          },
+                        },
                         speedTestSchedule: {
-                          running: enabled,
-                          enabled,
-                          intervalSec,
-                          applyOnSuccess,
+                          running: next.enabled,
+                          enabled: next.enabled,
+                          intervalSec: next.intervalSec,
+                          applyOnSuccess: next.applyOnSuccess,
                           runCount: s.speedTestSchedule?.runCount ?? 0,
                           lastRunAt: s.speedTestSchedule?.lastRunAt,
-                          nextRunAt: enabled
-                            ? new Date(Date.now() + intervalSec * 1000).toISOString()
+                          nextRunAt: next.enabled
+                            ? new Date(Date.now() + next.intervalSec * 1000).toISOString()
                             : undefined,
                           lastAvgKBps: s.speedTestSchedule?.lastAvgKBps,
                           lastMaxKBps: s.speedTestSchedule?.lastMaxKBps,
@@ -1040,18 +1299,24 @@ export function App() {
                         },
                       }));
                       ctrl.pushToast("success", t("toast.automationSaved"));
-                      return;
+                      return {
+                        status: "saved",
+                        version: snapshot.configVersion + 1,
+                        values: next,
+                      };
                     }
-                    await ctrl.runAction(async () => {
-                      await patchConfigWithVersion({
-                        speedTestSchedule: {
-                          enabled,
-                          intervalSec,
-                          applyOnSuccess,
-                        },
-                      });
-                      await desktopClient.speedTestAction(enabled ? "start" : "stop");
-                    }, "toast.automationSaved");
+                    return saveConfigGroupWithRebase<SpeedTestSettingsValues>({
+                      submission,
+                      extract: extractSpeedTestSettings,
+                      buildPatch: buildSpeedTestPatch,
+                      fieldLabels: SPEED_FIELD_LABELS,
+                      successToastKey: "toast.automationSaved",
+                      afterPatch: async ({ diff }) => {
+                        if (diff.enabled !== undefined) {
+                          await desktopClient.speedTestAction(diff.enabled ? "start" : "stop");
+                        }
+                      },
+                    });
                   }}
                   onRunSpeedTestNow={async () => {
                     if (!isDesktop) {
@@ -1082,45 +1347,56 @@ export function App() {
                     );
                     if (job) ctrl.trackStartedJob(job);
                   }}
-                  onSaveIpUpdate={async (
-                    enabled,
-                    intervalSec,
-                    probeOnUpdate,
-                    applyOnUpdate,
-                  ) => {
+                  onSaveIpUpdate={async (submission) => {
                     if (!isDesktop) {
+                      const next = submission.draftValues;
                       ctrl.updateDemoSnapshot((s) => ({
                         ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          ipAutoUpdate: {
+                            ...((s.config?.ipAutoUpdate as Record<string, unknown> | undefined) ?? {}),
+                            enabled: next.enabled,
+                            intervalSec: next.intervalSec,
+                            attemptsPerInterval: next.attemptsPerInterval,
+                            retryBackoffSec: next.retryBackoffSec,
+                            probeOnUpdate: next.probeOnUpdate,
+                            applyOnUpdate: next.applyOnUpdate,
+                          },
+                        },
                         ipAutoUpdate: s.ipAutoUpdate
                           ? {
                               ...s.ipAutoUpdate,
-                              enabled,
-                              running: enabled,
-                              intervalSec,
-                              probeOnUpdate,
-                              applyOnUpdate,
+                              enabled: next.enabled,
+                              running: next.enabled,
+                              intervalSec: next.intervalSec,
+                              attemptsPerInterval: next.attemptsPerInterval,
+                              retryBackoffSec: next.retryBackoffSec,
+                              probeOnUpdate: next.probeOnUpdate,
+                              applyOnUpdate: next.applyOnUpdate,
                             }
                           : undefined,
                       }));
                       ctrl.pushToast("success", t("toast.automationSaved"));
-                      return;
+                      return {
+                        status: "saved",
+                        version: snapshot.configVersion + 1,
+                        values: next,
+                      };
                     }
-                    const existing = snapshot.ipAutoUpdate;
-                    await ctrl.runAction(async () => {
-                      await patchConfigWithVersion({
-                        ipAutoUpdate: {
-                          enabled,
-                          intervalSec,
-                          attemptsPerInterval: existing?.attemptsPerInterval ?? 3,
-                          retryBackoffSec: existing?.retryBackoffSec ?? 30,
-                          refreshCloudflarePool: existing?.refreshCloudflarePool ?? true,
-                          probeOnUpdate,
-                          applyOnUpdate,
-                          customFeedUrls: existing?.customFeedUrls ?? [],
-                        },
-                      });
-                      await desktopClient.ipUpdateAction(enabled ? "start" : "stop");
-                    }, "toast.automationSaved");
+                    return saveConfigGroupWithRebase<IpAutoUpdateSettingsValues>({
+                      submission,
+                      extract: extractIpAutoUpdateSettings,
+                      buildPatch: buildIpAutoUpdatePatch,
+                      fieldLabels: IP_FIELD_LABELS,
+                      successToastKey: "toast.automationSaved",
+                      afterPatch: async ({ diff }) => {
+                        if (diff.enabled !== undefined) {
+                          await desktopClient.ipUpdateAction(diff.enabled ? "start" : "stop");
+                        }
+                      },
+                    });
                   }}
                   onRunIpUpdateNow={async () => {
                     if (!isDesktop) {
@@ -1169,17 +1445,18 @@ export function App() {
             true,
           )) as ApplyOutcome | undefined;
           void ctrl.refreshBackups();
-          if (outcome && outcome.success === false) {
-            const detail = extractApplyOutcomeDetail(outcome);
-            ctrl.pushToast("error", t("toast.actionFailed", { error: detail || "Apply failed" }));
-            return;
+          const classified = classifyApplyOutcome(outcome);
+          if (classified.status === "failed") {
+            const detail = classified.detail || "Apply failed";
+            ctrl.pushToast("error", t("toast.actionFailed", { error: detail }));
+            throw new Error(detail);
           }
-          if (
-            outcome?.partialSuccess ||
-            (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
-          ) {
-            const detail = extractApplyOutcomeDetail(outcome);
-            ctrl.pushToast("info", t("toast.appliedPartial", { detail: detail || "partial" }));
+          ctrl.bumpHostsCommitSeq();
+          if (classified.status === "partial") {
+            ctrl.pushToast(
+              "warn",
+              t("toast.appliedPartial", { detail: classified.detail || "partial" }),
+            );
             return;
           }
           ctrl.pushToast("success", t("toast.appliedSuccess"));

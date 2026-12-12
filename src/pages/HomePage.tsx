@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -25,6 +25,7 @@ import { useI18n } from "../i18n";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, SegmentedControl, Switch } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import { formatShortTime, isValidHostsDomain, isValidHostsIP } from "../utils/validation";
+import { classifyApplyOutcome } from "../utils/applyOutcome";
 
 type ModeChoice = "hosts" | "sni" | "both";
 type BottomTab = "mappings" | "backups" | "editor";
@@ -33,6 +34,7 @@ interface HomePageProps {
   snapshot: CoreSnapshot;
   backups: HostsBackupInfo[];
   activeJob: JobSnapshot | null;
+  hostsCommitSeq?: number;
   onSetMode: (hostsOptimize: boolean, sniGuard: boolean) => Promise<void>;
   onOptimize: () => Promise<void>;
   onStop: () => Promise<void>;
@@ -56,6 +58,7 @@ export function HomePage({
   snapshot,
   backups,
   activeJob,
+  hostsCommitSeq = 0,
   onSetMode,
   onOptimize,
   onStop,
@@ -81,10 +84,12 @@ export function HomePage({
   const [loadingHosts, setLoadingHosts] = useState(false);
   const [savingHosts, setSavingHosts] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorWarning, setEditorWarning] = useState<string | null>(null);
   const [quickIp, setQuickIp] = useState("");
   const [quickDomain, setQuickDomain] = useState("");
   const [quickError, setQuickError] = useState<string | null>(null);
   const loadReqSeqRef = useRef(0);
+  const lastCommitSeqRef = useRef(hostsCommitSeq);
   const onLoadHostsRawRef = useRef(onLoadHostsRaw);
   onLoadHostsRawRef.current = onLoadHostsRaw;
 
@@ -92,6 +97,7 @@ export function HomePage({
     const reqId = ++loadReqSeqRef.current;
     setLoadingHosts(true);
     setEditorError(null);
+    setEditorWarning(null);
     setQuickError(null);
     try {
       const doc = await onLoadHostsRawRef.current();
@@ -109,6 +115,14 @@ export function HomePage({
       }
     }
   };
+
+  useEffect(() => {
+    if (hostsCommitSeq === lastCommitSeqRef.current) return;
+    lastCommitSeqRef.current = hostsCommitSeq;
+    if (bottomTab === "editor" && hostsDoc && !editorDirty && !savingHosts) {
+      void loadHostsRaw();
+    }
+  }, [bottomTab, editorDirty, hostsCommitSeq, hostsDoc, savingHosts]);
 
   const handleSwitchBottomTab = (next: BottomTab) => {
     setBottomTab(next);
@@ -140,6 +154,7 @@ export function HomePage({
     }
     setQuickError(null);
     setEditorError(null);
+    setEditorWarning(null);
     const line = `${ip} ${domain}`;
     setEditorContent((prev) => {
       if (!prev) return `${line}\n`;
@@ -154,13 +169,19 @@ export function HomePage({
     if (!editorDirty || !canEditHosts || !hostsDoc?.digest || savingHosts || loadingHosts) return;
     setSavingHosts(true);
     setEditorError(null);
+    setEditorWarning(null);
     try {
-      await onSaveHostsRaw({
+      const outcome = await onSaveHostsRaw({
         content: editorContent,
         expectedDigest: hostsDoc.digest,
         createBackup: true,
         flushDns: true,
       });
+      const classified = classifyApplyOutcome(outcome);
+      if (!classified.hostsCommitted) {
+        setEditorError(classified.detail || "Save failed");
+        return;
+      }
       const reqId = ++loadReqSeqRef.current;
       try {
         const refreshed = await onLoadHostsRawRef.current();
@@ -169,6 +190,11 @@ export function HomePage({
           setHostsReloadRequired(false);
           setEditorContent(refreshed.content);
           setEditorDirty(false);
+          if (classified.status === "partial") {
+            setEditorWarning(
+              t("home.hostsSavedPartialBanner", { detail: classified.detail || "partial" }),
+            );
+          }
         }
       } catch (reloadErr) {
         if (reqId === loadReqSeqRef.current) {
@@ -178,7 +204,11 @@ export function HomePage({
           setHostsReloadRequired(true);
           setHostsDoc((prev) => (prev ? { ...prev, digest: "" } : null));
           const errMsg = reloadErr instanceof Error ? reloadErr.message : String(reloadErr);
-          setEditorError(`${errMsg} — ${t("home.hostsReloadRequired")}`);
+          const partialPrefix =
+            classified.status === "partial" && classified.detail
+              ? `${t("home.hostsSavedPartialBanner", { detail: classified.detail })} · `
+              : "";
+          setEditorError(`${partialPrefix}${errMsg} — ${t("home.hostsReloadRequired")}`);
         }
       }
     } catch (e) {
@@ -659,6 +689,16 @@ export function HomePage({
               )}
             </div>
 
+            {editorWarning && (
+              <div
+                role="status"
+                className="px-3.5 py-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="leading-snug break-words">{editorWarning}</span>
+              </div>
+            )}
+
             {editorError && (
               <div
                 role="alert"
@@ -681,6 +721,7 @@ export function HomePage({
                 setEditorContent(e.target.value);
                 setEditorDirty(true);
                 if (editorError) setEditorError(null);
+                if (editorWarning) setEditorWarning(null);
               }}
               placeholder={t("home.hostsEditorPlaceholder")}
               className="w-full px-3.5 py-2.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] leading-relaxed text-[var(--text)] placeholder:text-[var(--muted)] resize-y focus:outline-none focus:border-[var(--primary)] disabled:opacity-60"

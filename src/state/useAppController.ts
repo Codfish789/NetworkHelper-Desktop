@@ -35,6 +35,9 @@ import {
   type TranslationKey,
 } from "../i18n";
 import type { ToastItem } from "../components/ui";
+import { classifyApplyOutcome, extractApplyOutcomeDetail } from "../utils/applyOutcome";
+
+export { classifyApplyOutcome, extractApplyOutcomeDetail };
 
 const REFRESH_EVENT_TYPES = new Set([
   "hosts.applied",
@@ -121,31 +124,24 @@ function extractApplyPlan(report: unknown): ApplyPlan | null {
 function extractApplyOutcome(report: unknown): ApplyOutcome | null {
   if (!report || typeof report !== "object") return null;
   const obj = report as Record<string, unknown>;
-  if (typeof obj.action === "string" || typeof obj.success === "boolean") {
+  if (
+    typeof obj.action === "string" ||
+    typeof obj.success === "boolean" ||
+    typeof obj.hostsCommitted === "boolean"
+  ) {
     return obj as unknown as ApplyOutcome;
   }
   if (obj.outcome && typeof obj.outcome === "object") {
     const nested = obj.outcome as Record<string, unknown>;
-    if (typeof nested.action === "string" || typeof nested.success === "boolean") {
+    if (
+      typeof nested.action === "string" ||
+      typeof nested.success === "boolean" ||
+      typeof nested.hostsCommitted === "boolean"
+    ) {
       return nested as unknown as ApplyOutcome;
     }
   }
   return null;
-}
-
-export function extractApplyOutcomeDetail(outcome?: ApplyOutcome): string {
-  if (!outcome) return "";
-  const parts: string[] = [];
-  if (outcome.hostsError) parts.push(outcome.hostsError);
-  if (outcome.flushError) parts.push(outcome.flushError);
-  if (outcome.flush?.error) parts.push(outcome.flush.error);
-  if (outcome.stateError) parts.push(outcome.stateError);
-  if (Array.isArray(outcome.warnings)) {
-    for (const w of outcome.warnings) {
-      if (w) parts.push(w);
-    }
-  }
-  return parts.join("; ");
 }
 
 function extractResolverNodes(report: unknown): ResolverNodeResult[] | null {
@@ -196,6 +192,10 @@ export function useAppController() {
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [trayCertAction, setTrayCertAction] = useState<string | null>(null);
+  const [hostsCommitSeq, setHostsCommitSeq] = useState(0);
+  const bumpHostsCommitSeq = useCallback(() => {
+    setHostsCommitSeq((n) => n + 1);
+  }, []);
 
   // Software update state & persistent preferences
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -361,7 +361,7 @@ export function useAppController() {
       const reqSeq = ++logsReqSeqRef.current;
       try {
         const list = await desktopClient.logs(effectiveOpts);
-        if (reqSeq < logsReqSeqRef.current || !Array.isArray(list)) return;
+        if (reqSeq !== logsReqSeqRef.current || !Array.isArray(list)) return;
         logsHydratedRef.current = true;
         if (isIncremental) {
           setLogs((prev) => {
@@ -428,13 +428,17 @@ export function useAppController() {
     }
   }, [isDesktop, pushToast]);
 
-  const refreshSnapshot = useCallback(async () => {
-    if (!isDesktop) return true;
+  const fetchLatestSnapshot = useCallback(async (): Promise<CoreSnapshot | null> => {
+    if (!isDesktop) return snapshotRef.current;
     const reqSeq = ++snapshotReqSeqRef.current;
     try {
       const snap = await desktopClient.snapshot();
       if (reqSeq < snapshotReqSeqRef.current) {
-        return true;
+        const current = snapshotRef.current;
+        if (current && current.configVersion >= snap.configVersion) {
+          return current;
+        }
+        return snap;
       }
       const nextInstanceId = snap.info?.instanceId ?? null;
       const instanceChanged = Boolean(
@@ -444,6 +448,7 @@ export function useAppController() {
       );
       if (instanceChanged) {
         lastInstanceIdRef.current = nextInstanceId;
+        logsReqSeqRef.current += 1;
         lastLogSeqRef.current = 0;
         logsHydratedRef.current = false;
         setLogs([]);
@@ -457,21 +462,30 @@ export function useAppController() {
       setBooting(false);
       setBootError(null);
       const nextActive = snap.activeJob ?? null;
-      if (nextActive && (isTerminalJobStatus(nextActive.status) || terminalJobIdsRef.current.has(nextActive.jobId))) {
+      if (
+        nextActive &&
+        (isTerminalJobStatus(nextActive.status) || terminalJobIdsRef.current.has(nextActive.jobId))
+      ) {
         markJobTerminal(nextActive.jobId);
         setActiveJob(null);
       } else {
         setActiveJob(nextActive);
       }
-      return true;
+      return snap;
     } catch {
       if (reqSeq < snapshotReqSeqRef.current) {
-        return false;
+        return null;
       }
       setConnected(false);
-      return false;
+      return null;
     }
   }, [isDesktop, markJobTerminal, refreshLogs]);
+
+  const refreshSnapshot = useCallback(async () => {
+    if (!isDesktop) return true;
+    const snap = await fetchLatestSnapshot();
+    return snap !== null;
+  }, [fetchLatestSnapshot, isDesktop]);
 
   const setAutoInstallUpdates = useCallback((enabled: boolean) => {
     setAutoInstallUpdatesState(enabled);
@@ -689,6 +703,7 @@ export function useAppController() {
           if (lastInstanceIdRef.current && lastInstanceIdRef.current !== evInstanceId) {
             instanceRestarted = true;
             lastInstanceIdRef.current = evInstanceId;
+            logsReqSeqRef.current += 1;
             lastLogSeqRef.current = 0;
             logsHydratedRef.current = false;
             setLogs([]);
@@ -699,6 +714,7 @@ export function useAppController() {
         }
 
         if (type === "logs.cleared") {
+          logsReqSeqRef.current += 1;
           lastLogSeqRef.current = 0;
           setLogs([]);
           void refreshSnapshot();
@@ -744,32 +760,32 @@ export function useAppController() {
             }
           } else if (job.kind === "apply") {
             const outcome = extractApplyOutcome(job.report);
+            const classified = classifyApplyOutcome(outcome);
             const isInteractiveSource =
               !job.source || job.source === "desktop" || job.source === "desktop-tray";
-            if (outcome && outcome.success === false) {
-              const detail = extractApplyOutcomeDetail(outcome);
+            if (classified.status === "failed") {
               pushToast(
                 "error",
                 translate(localeRef.current, "toast.actionFailed", {
-                  error: detail || "Apply failed",
+                  error: classified.detail || "Apply failed",
                 }),
               );
-            } else if (isInteractiveSource) {
-              if (
-                outcome?.partialSuccess ||
-                (Array.isArray(outcome?.warnings) && outcome.warnings.length > 0)
-              ) {
-                const detail = extractApplyOutcomeDetail(outcome);
-                pushToast(
-                  "info",
-                  translate(localeRef.current, "toast.appliedPartial", {
-                    detail: detail || "partial",
-                  }),
-                );
-              } else if (outcome && outcome.entryCount === 0) {
-                pushToast("info", translate(localeRef.current, "preview.noCandidates"));
-              } else {
-                pushToast("success", translate(localeRef.current, "toast.appliedSuccess"));
+            } else if (classified.status === "partial") {
+              bumpHostsCommitSeq();
+              pushToast(
+                "warn",
+                translate(localeRef.current, "toast.appliedPartial", {
+                  detail: classified.detail || "partial",
+                }),
+              );
+            } else {
+              bumpHostsCommitSeq();
+              if (isInteractiveSource) {
+                if (outcome && outcome.entryCount === 0) {
+                  pushToast("info", translate(localeRef.current, "preview.noCandidates"));
+                } else {
+                  pushToast("success", translate(localeRef.current, "toast.appliedSuccess"));
+                }
               }
             }
           } else if (job.kind === "health" && job.report) {
@@ -883,7 +899,7 @@ export function useAppController() {
       unlistenTrayCert?.();
       unlistenUpdateProgress?.();
     };
-  }, [isDesktop, markJobTerminal, pushToast, refreshBackups, refreshLogs, refreshSnapshot]);
+  }, [bumpHostsCommitSeq, isDesktop, markJobTerminal, pushToast, refreshBackups, refreshLogs, refreshSnapshot]);
 
   // Automatically check for updates on every Desktop startup (StrictMode-safe).
   useEffect(() => {
@@ -983,6 +999,7 @@ export function useAppController() {
   );
 
   const clearLogs = useCallback(async (): Promise<boolean> => {
+    logsReqSeqRef.current += 1;
     if (!isDesktop) {
       setLogs([]);
       setSnapshot((prev) =>
@@ -992,6 +1009,7 @@ export function useAppController() {
     }
     try {
       await desktopClient.clearLogs();
+      logsReqSeqRef.current += 1;
       lastLogSeqRef.current = 0;
       setLogs([]);
       void refreshSnapshot();
@@ -1076,5 +1094,8 @@ export function useAppController() {
     dismissToast,
     runAction,
     refreshSnapshot,
+    fetchLatestSnapshot,
+    hostsCommitSeq,
+    bumpHostsCommitSeq,
   };
 }
