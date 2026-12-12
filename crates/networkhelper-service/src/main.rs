@@ -226,10 +226,26 @@ mod tests {
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    struct TestDirCleanup(PathBuf);
+    impl Drop for TestDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "nh-svc-main-test-{}-{}-{}",
+        #[cfg(target_os = "windows")]
+        let base = if crate::security::win::is_process_elevated() {
+            networkhelper_service_protocol::windows_program_data_dir()
+        } else {
+            std::env::temp_dir()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::temp_dir();
+
+        let dir = base.join(format!(
+            "NetworkHelper-MainTest-{}-{}-{}",
             tag,
             std::process::id(),
             id
@@ -242,6 +258,7 @@ mod tests {
     #[test]
     fn install_diagnostic_log_scrubs_secrets_escapes_crlf_and_rejects_hardlinks() {
         let root = temp_dir("install-log");
+        let _cleanup1 = TestDirCleanup(root.clone());
         let log_dir = root.join("logs");
 
         append_install_diagnostic_log_to(
@@ -260,6 +277,7 @@ mod tests {
 
         // Hardlinked service-install.log must be rejected.
         let root2 = temp_dir("install-log-hardlink");
+        let _cleanup2 = TestDirCleanup(root2.clone());
         let log_dir2 = root2.join("logs");
         std::fs::create_dir_all(&log_dir2).unwrap();
         let victim = root2.join("victim.txt");
@@ -270,8 +288,5 @@ mod tests {
             assert!(err.contains("hardlinked"), "unexpected err: {}", err);
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original");
         }
-
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&root2);
     }
 }

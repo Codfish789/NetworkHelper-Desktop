@@ -905,7 +905,23 @@ mod tests {
 
     #[tokio::test]
     async fn watchdog_retry_never_respawns_after_explicit_stop_core() {
-        let dir = std::env::temp_dir().join(format!("nh-svc-stop-race-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        let base = if crate::security::win::is_process_elevated() {
+            networkhelper_service_protocol::windows_program_data_dir()
+        } else {
+            std::env::temp_dir()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::temp_dir();
+
+        let dir = base.join(format!("NetworkHelper-SupTest-{}", std::process::id()));
+        let _cleanup = Cleanup(dir.clone());
         let _ = std::fs::remove_dir_all(&dir);
         let bin_dir = dir.join("bin");
         let data_dir = dir.join("data");
