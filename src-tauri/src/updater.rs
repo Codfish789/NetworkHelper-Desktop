@@ -1812,8 +1812,11 @@ mod tests {
         assert!(sanitize_download_filename("").is_err());
     }
 
+    static UPDATE_BUSY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn update_busy_guard_prevents_concurrent_updates_until_dropped() {
+        let _lock = UPDATE_BUSY_TEST_LOCK.lock().unwrap();
         let guard = UpdateBusyGuard::acquire().expect("first acquire");
         assert!(
             UpdateBusyGuard::acquire().is_err(),
@@ -1979,6 +1982,7 @@ mod tests {
             let sha = hex::encode(Sha256::digest(payload));
             let (handle, _) = update_fs::open_and_verify_final_installer(&final_path, &sha)
                 .expect("open verified handle");
+            let _lock = UPDATE_BUSY_TEST_LOCK.lock().unwrap();
             let mut guard = UpdateBusyGuard::acquire().expect("acquire busy guard");
             guard.retain_verified_handle(handle);
             assert!(
