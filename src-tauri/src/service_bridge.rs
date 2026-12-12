@@ -211,6 +211,62 @@ impl ServiceBridge {
         Some(digest)
     }
 
+    /// Validates and converts the JSON body from `GET /service/v1/core/endpoint` into an
+    /// `EndpointConfig`, strictly enforcing loopback-only `httpUrl` and local-only `ipcPath`
+    /// so even a compromised/tampered response can never redirect Desktop to remote hosts.
+    fn parse_service_core_endpoint_json(val: &Value) -> Option<EndpointConfig> {
+        let raw_http = val
+            .get("httpUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let http_url = if raw_http.is_empty() {
+            String::new()
+        } else {
+            match crate::core_client::validate_loopback_endpoint_url(raw_http) {
+                Ok(origin) => origin,
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Rejecting non-loopback httpUrl returned by service IPC"
+                    );
+                    return None;
+                }
+            }
+        };
+        let ipc_path = match val
+            .get("ipcPath")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_ipc) => match crate::core_client::validate_ipc_path(raw_ipc) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Rejecting invalid ipcPath returned by service IPC"
+                    );
+                    return None;
+                }
+            },
+            None => None,
+        };
+        if http_url.is_empty() && ipc_path.is_none() {
+            return None;
+        }
+        Some(EndpointConfig {
+            http_url,
+            ipc_path,
+            secret: val
+                .get("secret")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string()),
+            mode: "service".to_string(),
+        })
+    }
+
     /// Queries the running SYSTEM service over OS-authenticated local IPC for Core's live endpoint
     /// (primary discovery path in Service Mode when `C:\ProgramData\...\core-endpoint.json` is admin-only).
     pub async fn query_service_core_endpoint() -> Option<EndpointConfig> {
@@ -226,27 +282,7 @@ impl ServiceBridge {
             return None;
         }
         let val: Value = serde_json::from_str(&raw.body).ok()?;
-        let http_url = val
-            .get("httpUrl")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let ipc_path = val
-            .get("ipcPath")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        if http_url.is_empty() && ipc_path.is_none() {
-            return None;
-        }
-        Some(EndpointConfig {
-            http_url,
-            ipc_path,
-            secret: val
-                .get("secret")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            mode: "service".to_string(),
-        })
+        Self::parse_service_core_endpoint_json(&val)
     }
 
     /// Locates bundled companion binaries strictly relative to current_exe() in release builds.
@@ -304,6 +340,12 @@ impl ServiceBridge {
                 if meta.file_type().is_symlink() {
                     continue;
                 }
+            }
+            #[cfg(target_os = "windows")]
+            if networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(&cand)
+                .is_err()
+            {
+                continue;
             }
             if let Ok(canon) = cand.canonicalize() {
                 if canon.is_file() {
@@ -625,6 +667,12 @@ impl ServiceBridge {
         };
 
         let mut guard = self.sidecar_child.lock().await;
+        #[cfg(target_os = "windows")]
+        let _pinned_elevated_bin = if elevated {
+            Some(verify_and_pin_elevated_sidecar_binary(&bin)?)
+        } else {
+            None
+        };
         let mut cmd = Command::new(&bin);
         cmd.args(&sidecar_args)
             .stdin(Stdio::null())
@@ -1163,20 +1211,245 @@ pub(crate) type LocalIpcStream = tokio::net::windows::named_pipe::NamedPipeClien
 #[cfg(unix)]
 pub(crate) type LocalIpcStream = tokio::net::UnixStream;
 
+/// Verifies an elevated Windows fallback sidecar executable before spawning:
+/// - Local drive letter prefix (no UNC / device prefixes or `..`)
+/// - Zero reparse points / junctions on ancestors or executable
+/// - Non-hardlinked regular file (`nNumberOfLinks == 1`)
+/// - Strict Administrator / SYSTEM write-protection on binary and ancestors
+/// - Opens and returns a `FILE_SHARE_READ`-only handle so the binary cannot be modified,
+///   renamed, or replaced between verification and `CreateProcessW`!
+#[cfg(target_os = "windows")]
+fn verify_and_pin_elevated_sidecar_binary(bin: &Path) -> Result<std::fs::File, String> {
+    use networkhelper_service_protocol::win_hardening;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
+    };
+
+    win_hardening::validate_local_disk_path(bin)?;
+    win_hardening::verify_no_reparse_ancestors(bin)?;
+    let is_dir = win_hardening::verify_non_reparse_no_hardlink(bin)?;
+    if is_dir {
+        return Err(format!(
+            "refusing directory as elevated sidecar binary: {}",
+            bin.display()
+        ));
+    }
+    win_hardening::verify_admin_write_protected(bin, true)?;
+
+    let wide: Vec<u16> = bin
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            0,
+        )
+    };
+    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "pin elevated sidecar binary {} failed: {}",
+            bin.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        return Err(format!(
+            "GetFileInformationByHandle({}) failed: {}",
+            bin.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(format!(
+            "refusing reparse, directory, or hardlinked elevated sidecar binary {} (links={})",
+            bin.display(),
+            info.nNumberOfLinks
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "windows")]
+const WINDOWS_IPC_CLIENT_ACCESS_MASK: u32 = 0x0012_019b;
+
+#[cfg(any(target_os = "windows", test))]
+fn is_privileged_pipe_owner_sid(sid: &str) -> bool {
+    sid == "S-1-5-18" || sid == "S-1-5-32-544"
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_pipe_server_identity(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    endpoint: &str,
+) -> Result<(u32, String), String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    let mut server_pid: u32 = 0;
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } == 0 || server_pid == 0 {
+        return Err(format!(
+            "GetNamedPipeServerProcessId({}) failed: {}",
+            endpoint,
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut owner_sid = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd as HLOCAL) };
+        }
+        return Err(format!(
+            "GetSecurityInfo(OWNER, {}) failed with Win32 error {}",
+            endpoint, rc
+        ));
+    }
+
+    let owner_str = unsafe {
+        let mut wide_ptr: *mut u16 = null_mut();
+        let out = if ConvertSidToStringSidW(owner_sid, &mut wide_ptr) != 0 && !wide_ptr.is_null() {
+            let mut len = 0usize;
+            while *wide_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
+            LocalFree(wide_ptr as HLOCAL);
+            Some(s)
+        } else {
+            None
+        };
+        LocalFree(sd as HLOCAL);
+        out
+    }
+    .ok_or_else(|| format!("unable to decode Named Pipe owner SID on {}", endpoint))?;
+
+    Ok((server_pid, owner_str))
+}
+
+#[cfg(target_os = "windows")]
+fn open_windows_named_pipe_client_raw(
+    endpoint: &str,
+) -> Result<windows_sys::Win32::Foundation::HANDLE, std::io::Error> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    let wide: Vec<u16> = OsStr::new(endpoint)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Explicitly request 0x0012019b (omitting FILE_CREATE_PIPE_INSTANCE 0x4 while retaining
+    // READ_CONTROL 0x20000 for GetSecurityInfo server-owner verification) so Medium-IL clients
+    // connect cleanly to the hardened service pipe DACL without requesting GENERIC_WRITE.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            WINDOWS_IPC_CLIENT_ACCESS_MASK,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            0,
+        )
+    };
+    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(raw)
+}
+
+#[cfg(unix)]
+fn unix_endpoint_requires_root_peer(endpoint: &str) -> bool {
+    if endpoint == default_service_ipc_endpoint() {
+        return true;
+    }
+    if networkhelper_service_protocol::default_core_ipc_path().as_deref() == Some(endpoint) {
+        return true;
+    }
+    unsafe { libc::geteuid() == 0 }
+}
+
 #[cfg(any(target_os = "windows", unix))]
 async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, ServiceIpcError> {
     #[cfg(target_os = "windows")]
     {
-        use tokio::net::windows::named_pipe::ClientOptions;
+        use tokio::net::windows::named_pipe::NamedPipeClient;
+        use windows_sys::Win32::Foundation::CloseHandle;
+
         const ERROR_PIPE_BUSY: i32 = 231;
-        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
-        const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            let mut opts = ClientOptions::new();
-            opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
-            match opts.open(endpoint) {
-                Ok(s) => return Ok(s),
+            match open_windows_named_pipe_client_raw(endpoint) {
+                Ok(raw_handle) => {
+                    let (_server_pid, owner_sid) =
+                        match query_windows_pipe_server_identity(raw_handle, endpoint) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                unsafe { CloseHandle(raw_handle) };
+                                return Err(ServiceIpcError::Other(err));
+                            }
+                        };
+                    if !is_privileged_pipe_owner_sid(&owner_sid) {
+                        unsafe { CloseHandle(raw_handle) };
+                        return Err(ServiceIpcError::Other(format!(
+                            "refusing untrusted Named Pipe server on {} owned by non-privileged SID {}",
+                            endpoint, owner_sid
+                        )));
+                    }
+                    let client = unsafe {
+                        NamedPipeClient::from_raw_handle(raw_handle as *mut std::ffi::c_void)
+                    }
+                    .map_err(|e| {
+                        ServiceIpcError::Other(format!(
+                            "attach Named Pipe client handle ({}): {}",
+                            endpoint, e
+                        ))
+                    })?;
+                    return Ok(client);
+                }
                 Err(e)
                     if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
                 {
@@ -1195,7 +1468,7 @@ async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, Se
     #[cfg(unix)]
     {
         let _ = Instant::now();
-        tokio::net::UnixStream::connect(endpoint)
+        let stream = tokio::net::UnixStream::connect(endpoint)
             .await
             .map_err(|e| {
                 let msg = format!("IPC socket unavailable ({}): {}", endpoint, e);
@@ -1204,7 +1477,32 @@ async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, Se
                 } else {
                     ServiceIpcError::Other(msg)
                 }
-            })
+            })?;
+        let cred = stream.peer_cred().map_err(|e| {
+            ServiceIpcError::Other(format!(
+                "IPC peer_cred verification failed ({}): {}",
+                endpoint, e
+            ))
+        })?;
+        if unix_endpoint_requires_root_peer(endpoint) {
+            if cred.uid() != 0 {
+                return Err(ServiceIpcError::Other(format!(
+                    "refusing untrusted non-root IPC peer uid={} on {}",
+                    cred.uid(),
+                    endpoint
+                )));
+            }
+        } else {
+            let my_uid = unsafe { libc::geteuid() };
+            if cred.uid() != 0 && cred.uid() != my_uid {
+                return Err(ServiceIpcError::Other(format!(
+                    "refusing untrusted foreign-user IPC peer uid={} on {}",
+                    cred.uid(),
+                    endpoint
+                )));
+            }
+        }
+        Ok(stream)
     }
 }
 
@@ -1672,5 +1970,165 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn parse_service_core_endpoint_json_enforces_loopback_http_and_local_ipc() {
+        assert!(
+            ServiceBridge::parse_service_core_endpoint_json(&serde_json::json!({
+                "httpUrl": "https://attacker.example.com:35566",
+                "secret": "stolen-secret"
+            }))
+            .is_none(),
+            "remote https:// returned via service IPC must be rejected"
+        );
+        assert!(
+            ServiceBridge::parse_service_core_endpoint_json(&serde_json::json!({
+                "httpUrl": "http://127.0.0.1:35566",
+                "ipcPath": r"\\attacker.local\pipe\networkhelper-core"
+            }))
+            .is_none(),
+            "remote UNC ipcPath returned via service IPC must be rejected"
+        );
+        let ok = ServiceBridge::parse_service_core_endpoint_json(&serde_json::json!({
+            "httpUrl": "http://127.0.0.1:35566/",
+            "secret": "local-secret-0123456789abcdef"
+        }))
+        .expect("loopback service endpoint must be accepted");
+        assert_eq!(ok.http_url, "http://127.0.0.1:35566");
+        assert_eq!(ok.mode, "service");
+
+        assert!(is_privileged_pipe_owner_sid("S-1-5-18"));
+        assert!(is_privileged_pipe_owner_sid("S-1-5-32-544"));
+        assert!(!is_privileged_pipe_owner_sid(
+            "S-1-5-21-3623811015-3361044348-30300820-1001"
+        ));
+        assert!(!is_privileged_pipe_owner_sid("S-1-1-0"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_named_pipe_client_verifies_server_owner_and_connects_without_create_instance()
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr::null_mut;
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+        let user_sid = networkhelper_service_protocol::win_hardening::current_user_sid_string()
+            .expect("current user SID");
+        let pipe_name = format!(r"\\.\pipe\networkhelper-pipe-verify-{}", std::process::id());
+        let sddl = format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;{})S:(ML;;NWNR;;;ME)",
+            user_sid
+        );
+        let wide_sddl: Vec<u16> = OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide_sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true).reject_remote_clients(true);
+        let _server = unsafe {
+            opts.create_with_security_attributes_raw(
+                &pipe_name,
+                &mut sa as *mut SECURITY_ATTRIBUTES as *mut std::ffi::c_void,
+            )
+        }
+        .expect("create test named pipe with 0x0012019b SDDL");
+        unsafe { LocalFree(sd as HLOCAL) };
+
+        // Client MUST connect using 0x0012019b (no FILE_CREATE_PIPE_INSTANCE) and read server PID + owner SID.
+        let raw = open_windows_named_pipe_client_raw(&pipe_name)
+            .expect("client open with 0x0012019b must succeed");
+        let (server_pid, owner_sid) = query_windows_pipe_server_identity(raw, &pipe_name)
+            .expect("query pipe server identity");
+        unsafe { CloseHandle(raw) };
+        assert_eq!(server_pid, std::process::id());
+        assert!(owner_sid.starts_with("S-1-"));
+
+        // Non-elevated user holding only 0x0012019b MUST be blocked by Windows from creating
+        // a competing second instance of the same named pipe (proving FILE_CREATE_PIPE_INSTANCE is absent!).
+        if !is_process_elevated() {
+            let mut opts_squat = ServerOptions::new();
+            opts_squat
+                .first_pipe_instance(false)
+                .reject_remote_clients(true);
+            let squat_err = opts_squat
+                .create(&pipe_name)
+                .expect_err("0x0012019b DACL must block non-privileged FILE_CREATE_PIPE_INSTANCE");
+            assert_eq!(
+                squat_err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected PermissionDenied when attempting competing pipe instance, got {:?}",
+                squat_err
+            );
+        }
+        drop(_server);
+
+        // connect_local_ipc_detailed MUST accept only privileged owners (SY/BA) and reject user-owned pipes!
+        let pipe_name_2 = format!(
+            r"\\.\pipe\networkhelper-pipe-verify2-{}",
+            std::process::id()
+        );
+        let mut opts2 = ServerOptions::new();
+        opts2.first_pipe_instance(true).reject_remote_clients(true);
+        let _server2 = opts2.create(&pipe_name_2).expect("second test pipe");
+        let connect_res = connect_local_ipc_detailed(&pipe_name_2).await;
+        if is_privileged_pipe_owner_sid(&owner_sid) {
+            assert!(
+                connect_res.is_ok(),
+                "privileged pipe owner {} should be accepted: {:?}",
+                owner_sid,
+                connect_res
+            );
+        } else {
+            let err =
+                connect_res.expect_err("unprivileged pipe owner must be rejected fail-closed");
+            assert!(
+                err.into_string().contains("non-privileged SID"),
+                "expected untrusted pipe owner error"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn verify_and_pin_elevated_sidecar_binary_rejects_unc_hardlinks_and_unprivileged_files() {
+        assert!(verify_and_pin_elevated_sidecar_binary(Path::new(
+            r"\\attacker\share\networkhelper-core.exe"
+        ))
+        .is_err());
+
+        let root =
+            std::env::temp_dir().join(format!("nh-desktop-elev-bin-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bin = root.join("networkhelper-core.exe");
+        std::fs::write(&bin, b"fake-exe").unwrap();
+        // A regular file under %TEMP% is user-owned/writable and MUST fail strict admin verification.
+        assert!(verify_and_pin_elevated_sidecar_binary(&bin).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

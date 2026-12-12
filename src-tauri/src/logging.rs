@@ -240,11 +240,11 @@ fn scrub_json_secret_values(input: &str, debug_escaped: bool) -> String {
                                 val_end += 1;
                             }
                         }
-                        if val_end + qlen <= bytes.len() && val_end > val_start {
+                        if val_end > val_start {
                             out.push_str(&input[copy_from..val_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + qlen;
+                            i = val_end.saturating_add(qlen).min(bytes.len());
                             continue;
                         }
                     }
@@ -309,11 +309,11 @@ fn scrub_debug_struct_secret_fields(input: &str) -> String {
                             }
                             val_end += 1;
                         }
-                        if val_end < bytes.len() && val_end > val_start {
+                        if val_end > val_start {
                             out.push_str(&input[copy_from..val_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + 1;
+                            i = val_end.saturating_add(1).min(bytes.len());
                             continue;
                         }
                     }
@@ -369,11 +369,11 @@ fn scrub_kv_secret_values(input: &str) -> String {
                             }
                             val_end += 1;
                         }
-                        if val_end < bytes.len() && val_end > inner_start {
+                        if val_end > inner_start {
                             out.push_str(&input[copy_from..inner_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + 1;
+                            i = val_end.saturating_add(1).min(bytes.len());
                             continue;
                         }
                     } else {
@@ -694,12 +694,12 @@ mod fs_sec {
         ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -708,7 +708,6 @@ mod fs_sec {
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
         OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -796,43 +795,14 @@ mod fs_sec {
     }
 
     fn current_user_sid_string() -> Option<String> {
-        unsafe {
-            let mut token: HANDLE = INVALID_HANDLE_VALUE;
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-            if len == 0 {
-                CloseHandle(token);
-                return None;
-            }
-            let mut buf = vec![0u8; len as usize];
-            let ok =
-                GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, len, &mut len);
-            CloseHandle(token);
-            if ok == 0 {
-                return None;
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut wide_ptr: *mut u16 = null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
-                return None;
-            }
-            let mut slen = 0usize;
-            while *wide_ptr.add(slen) != 0 {
-                slen += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, slen));
-            LocalFree(wide_ptr as HLOCAL);
-            if s.starts_with("S-1-")
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
-            {
-                Some(s)
-            } else {
-                None
-            }
+        let s = networkhelper_service_protocol::win_hardening::current_user_sid_string()?;
+        if s.starts_with("S-1-")
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+        {
+            Some(s)
+        } else {
+            None
         }
     }
 
@@ -2240,9 +2210,27 @@ fn resolve_windows_explorer_path_from(system_root: Option<&std::ffi::OsStr>) -> 
 }
 
 #[cfg(target_os = "windows")]
+fn query_windows_directory() -> Option<std::ffi::OsString> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        Some(OsString::from_wide(&buf[..len]))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn resolve_windows_explorer_path() -> PathBuf {
-    let candidate = resolve_windows_explorer_path_from(std::env::var_os("SystemRoot").as_deref());
-    if fs_sec::is_reparse_point_if_exists(&candidate).unwrap_or(true) {
+    let win_dir = query_windows_directory();
+    let candidate = resolve_windows_explorer_path_from(win_dir.as_deref());
+    if fs_sec::verify_no_reparse_ancestors(&candidate).is_err()
+        || fs_sec::is_reparse_point_if_exists(&candidate).unwrap_or(true)
+    {
         return PathBuf::from(r"C:\Windows\explorer.exe");
     }
     if std::fs::symlink_metadata(&candidate)
@@ -2362,6 +2350,27 @@ mod tests {
                 "accessToken=a1 apiKey=k1 refreshToken=r1 bearerToken=b1 controlSecret=c1 privateKey=p1 clientSecret=cs1 authToken=au1 sessionToken=s1"
             ),
             "accessToken=[REDACTED] apiKey=[REDACTED] refreshToken=[REDACTED] bearerToken=[REDACTED] controlSecret=[REDACTED] privateKey=[REDACTED] clientSecret=[REDACTED] authToken=[REDACTED] sessionToken=[REDACTED]"
+        );
+        // Truncated quoted secrets (missing closing quote) MUST still be redacted.
+        assert_eq!(
+            scrub_secrets(r#"{"secret":"truncated-json-secret"#),
+            r#"{"secret":"[REDACTED]"#
+        );
+        assert_eq!(
+            scrub_secrets(r#"debug="{\"token\":\"truncated-escaped-token"#),
+            r#"debug="{\"token\":\"[REDACTED]"#
+        );
+        assert_eq!(
+            scrub_secrets("Endpoint { secret: Some(\"truncated-debug-val"),
+            "Endpoint { secret: Some(\"[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets("password=\"truncated-kv-pass"),
+            "password=\"[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets("ticket='truncated-single-quote"),
+            "ticket='[REDACTED]"
         );
     }
 
@@ -2610,6 +2619,15 @@ mod tests {
             resolve_windows_explorer_path_from(Some(std::ffi::OsStr::new(r"C:\Windows\..\Evil"))),
             PathBuf::from(r"C:\Windows\explorer.exe")
         );
+        #[cfg(target_os = "windows")]
+        {
+            let resolved = resolve_windows_explorer_path();
+            assert!(
+                networkhelper_service_protocol::win_hardening::validate_local_disk_path(&resolved)
+                    .is_ok()
+            );
+            assert!(resolved.is_file());
+        }
     }
 
     #[test]

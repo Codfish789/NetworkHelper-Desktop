@@ -205,12 +205,11 @@ pub mod win {
     };
     use windows_sys::Win32::Security::{
         AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
-        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
-        LookupPrivilegeValueW, TokenElevation, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
-        TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, LookupPrivilegeValueW,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+        LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW,
@@ -270,47 +269,11 @@ pub mod win {
     }
 
     pub fn is_process_elevated() -> bool {
-        unsafe {
-            let mut token: HANDLE = INVALID_HANDLE_VALUE;
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return false;
-            }
-            let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
-            let mut ret_len = 0u32;
-            let ok = GetTokenInformation(
-                token,
-                TokenElevation,
-                &mut elev as *mut _ as *mut _,
-                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            );
-            CloseHandle(token);
-            ok != 0 && elev.TokenIsElevated != 0
-        }
+        networkhelper_service_protocol::win_hardening::is_process_elevated()
     }
 
     pub fn current_user_sid_string() -> Option<String> {
-        unsafe {
-            let mut token: HANDLE = INVALID_HANDLE_VALUE;
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-            if len == 0 {
-                CloseHandle(token);
-                return None;
-            }
-            let mut buf = vec![0u8; len as usize];
-            let ok =
-                GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, len, &mut len);
-            CloseHandle(token);
-            if ok == 0 {
-                return None;
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            sid_to_string(user.User.Sid)
-        }
+        networkhelper_service_protocol::win_hardening::current_user_sid_string()
     }
 
     unsafe fn sid_to_string(psid: *mut std::ffi::c_void) -> Option<String> {
@@ -592,17 +555,28 @@ pub mod win {
         Ok(())
     }
 
+    /// Explicit Windows Named Pipe client access mask for the authorized installing user SID:
+    /// `FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES` (`0x0012019b`).
+    /// Strictly OMITS `FILE_CREATE_PIPE_INSTANCE` (`0x00000004`, which `GENERIC_WRITE`/`GRGW`
+    /// would grant!) so an authorized Medium-IL user can NEVER create competing pipe instances to
+    /// intercept/spoof IPC requests, while retaining `READ_CONTROL` (`0x00020000`) so clients can
+    /// verify the pipe server's privileged owner SID via `GetSecurityInfo`.
+    pub const SERVICE_PIPE_CLIENT_ACCESS_MASK: u32 = 0x0012_019b;
+    #[cfg(test)]
+    pub const FILE_CREATE_PIPE_INSTANCE_BIT: u32 = 0x0000_0004;
+
     /// Builds the SDDL string for the `networkhelper-service` Named Pipe:
     /// - Protected DACL (`D:P`) blocking inherited permissions
     /// - Full access to SYSTEM (`SY`) and Built-in Administrators (`BA`)
-    /// - Read/Write access (`GRGW`) strictly to the validated installing user SID; if absent or invalid,
-    ///   fails closed to `SY`/`BA`-only (NEVER broadens to Interactive Users `IU` or Everyone `WD`)
+    /// - Non-instance-creating read/write access (`0x0012019b`, explicitly omitting
+    ///   `FILE_CREATE_PIPE_INSTANCE`) strictly to the validated installing user SID; if absent or
+    ///   invalid, fails closed to `SY`/`BA`-only (NEVER broadens to Interactive Users `IU` or Everyone `WD`)
     /// - Mandatory Integrity Label `S:(ML;;NWNR;;;ME)` blocking Low-Integrity & AppContainer reads/writes!
     pub fn build_service_pipe_sddl(allowed_client_sid: Option<&str>) -> String {
         match allowed_client_sid.and_then(|raw| validate_allowed_client_sid(raw).ok()) {
             Some(valid) => format!(
-                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{})S:(ML;;NWNR;;;ME)",
-                valid
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{:08x};;;{})S:(ML;;NWNR;;;ME)",
+                SERVICE_PIPE_CLIENT_ACCESS_MASK, valid
             ),
             None => "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNR;;;ME)".to_string(),
         }
@@ -1613,10 +1587,25 @@ where
 /// `C:\Program Files\NetworkHelper` BEFORE creating or traversing `\bin`).
 pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
-    win::verify_no_reparse_ancestors(path)?;
+    {
+        networkhelper_service_protocol::win_hardening::validate_local_disk_path(path)?;
+        win::verify_no_reparse_ancestors(path)?;
+    }
 
     #[cfg(target_os = "windows")]
     let win_elevated = win::is_process_elevated();
+    #[cfg(target_os = "windows")]
+    let (win_dir_sddl, win_file_sddl) = if admin_private {
+        (
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)",
+        )
+    } else {
+        (
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;AU)",
+            "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;AU)",
+        )
+    };
     #[cfg(unix)]
     let unix_mode = if admin_private { 0o700 } else { 0o755 };
     #[cfg(unix)]
@@ -1624,6 +1613,8 @@ pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String>
 
     // Create/verify component-by-component and lock down each owned/created parent IMMEDIATELY
     // before creating or entering any child segment (closing parent-before-child TOCTOU).
+    // On elevated Windows, owned segments are atomically created with SECURITY_ATTRIBUTES and
+    // unprivileged squatted directories are checked for exclusive handles & quarantined aside.
     let mut current = PathBuf::new();
     let mut inside_owned_tree = false;
     for comp in path.components() {
@@ -1636,6 +1627,23 @@ pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String>
                 inside_owned_tree = true;
             }
         }
+        let is_leaf = current == path;
+
+        #[cfg(target_os = "windows")]
+        if win_elevated && (inside_owned_tree || is_leaf) {
+            networkhelper_service_protocol::win_hardening::ensure_owned_dir_component_elevated(
+                &current,
+                win_dir_sddl,
+                win_file_sddl,
+                if admin_private {
+                    "service admin-private"
+                } else {
+                    "service install-readonly"
+                },
+            )?;
+            continue;
+        }
+
         let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
@@ -1678,7 +1686,6 @@ pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String>
             }
         }
 
-        let is_leaf = current == path;
         if inside_owned_tree || created_now || is_leaf {
             #[cfg(target_os = "windows")]
             if win_elevated {
@@ -1698,6 +1705,11 @@ pub fn ensure_secure_dir(path: &Path, admin_private: bool) -> Result<(), String>
     if is_networkhelper_owned_path(path) {
         harden_owned_subtree_recursive(path, admin_private)?;
     }
+    #[cfg(target_os = "windows")]
+    networkhelper_service_protocol::win_hardening::verify_admin_write_protected(
+        path,
+        win_elevated,
+    )?;
     Ok(())
 }
 
@@ -1832,13 +1844,53 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn builds_sddl_with_mandatory_medium_integrity_and_fail_closed_fallback() {
-        let sddl =
-            win::build_service_pipe_sddl(Some("S-1-5-21-3623811015-3361044348-30300820-1001"));
-        assert!(sddl.starts_with("D:P("));
-        assert!(sddl.contains("S-1-5-21-3623811015-3361044348-30300820-1001"));
-        assert!(sddl.ends_with("S:(ML;;NWNR;;;ME)"));
+    fn builds_sddl_with_mandatory_medium_integrity_and_omits_create_pipe_instance() {
+        // Explicit client mask 0x0012019b MUST NOT grant FILE_CREATE_PIPE_INSTANCE (0x4),
+        // while keeping READ_CONTROL (0x20000) so Medium-IL clients can verify the server owner.
+        assert_eq!(
+            win::SERVICE_PIPE_CLIENT_ACCESS_MASK & win::FILE_CREATE_PIPE_INSTANCE_BIT,
+            0
+        );
+        assert_ne!(win::SERVICE_PIPE_CLIENT_ACCESS_MASK & 0x0002_0000, 0);
+
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
+        let sddl = win::build_service_pipe_sddl(Some(sid));
+        assert_eq!(
+            sddl,
+            format!(
+                "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;{})S:(ML;;NWNR;;;ME)",
+                sid
+            )
+        );
+        assert!(!sddl.contains("GRGW"));
         assert!(!sddl.contains("WD"));
+
+        // Verify the SDDL parses cleanly via Win32 ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+            use windows_sys::Win32::Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            };
+            use windows_sys::Win32::Security::PSECURITY_DESCRIPTOR;
+
+            let wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "service pipe SDDL must parse via Win32");
+            assert!(!sd.is_null());
+            unsafe { LocalFree(sd as HLOCAL) };
+        }
 
         // Invalid or missing client SID must fail closed to SY/BA only (NEVER IU!)
         let fallback_bad = win::build_service_pipe_sddl(Some("S-1-1-0"));
@@ -1848,6 +1900,18 @@ mod tests {
             fallback_none,
             "D:P(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NWNR;;;ME)"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ensure_secure_dir_rejects_unc_and_device_prefixes() {
+        assert!(
+            ensure_secure_dir(Path::new(r"\\attacker\share\NetworkHelper\core"), true).is_err()
+        );
+        assert!(
+            ensure_secure_dir(Path::new(r"\\?\UNC\attacker\share\NetworkHelper"), true).is_err()
+        );
+        assert!(ensure_secure_dir(Path::new(r"\\.\C:\ProgramData\NetworkHelper"), true).is_err());
     }
 
     #[cfg(target_os = "windows")]

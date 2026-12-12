@@ -34,19 +34,31 @@ const DOWNLOAD_CHUNK_TIMEOUT_SECS: u64 = 45;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-pub(crate) struct UpdateBusyGuard;
+pub(crate) struct UpdateBusyGuard {
+    /// Optional read-locked handle (`FILE_SHARE_READ`-only on Windows) kept open through the
+    /// delayed shutdown window so the verified installer `.exe` cannot be overwritten or deleted
+    /// while `ShellExecuteW` / Windows UAC / NSIS is initializing.
+    _verified_handle: Option<std::fs::File>,
+}
 
 impl UpdateBusyGuard {
     fn acquire() -> Result<Self, String> {
         UPDATE_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map(|_| Self)
+            .map(|_| Self {
+                _verified_handle: None,
+            })
             .map_err(|_| "An update download or installation is already in progress".to_string())
+    }
+
+    fn retain_verified_handle(&mut self, handle: std::fs::File) {
+        self._verified_handle = Some(handle);
     }
 }
 
 impl Drop for UpdateBusyGuard {
     fn drop(&mut self) {
+        self._verified_handle = None;
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
 }
@@ -1364,19 +1376,31 @@ fn launch_verified_installer(
     Ok((true, false))
 }
 
+fn cleanup_failed_update_artifact(part_path: &Path, final_path: &Path, renamed_to_final: bool) {
+    let target = if renamed_to_final {
+        final_path
+    } else {
+        part_path
+    };
+    if let Ok(true) = update_fs::verify_existing_safe_regular_file(target) {
+        let _ = std::fs::remove_file(target);
+    }
+}
+
 /// Re-fetches official GitHub release metadata, enforces fail-closed SHA-256 verification
 /// from `SHA256SUMS*.txt`, streams the installer into a private non-reparse directory while
 /// emitting live `update-progress` events, verifies the SHA-256 digest in constant time on an
-/// open read-locked file handle (held open across installer launch), and launches safely.
+/// open read-locked file handle (held open across installer launch and through the delayed exit
+/// window on Windows), and launches safely.
 ///
 /// Returns `Some(UpdateBusyGuard)` alongside the result when `should_exit` is true so the caller
-/// keeps `UPDATE_IN_PROGRESS` asserted through the delayed shutdown window.
+/// keeps both `UPDATE_IN_PROGRESS` and the read-locked installer handle alive until exit.
 pub(crate) async fn download_and_install_update(
     app: &AppHandle,
     expected_version: Option<&str>,
     silent: bool,
 ) -> Result<(UpdateInstallResult, Option<UpdateBusyGuard>), String> {
-    let busy = UpdateBusyGuard::acquire()?;
+    let mut busy = UpdateBusyGuard::acquire()?;
     let current = current_app_version();
     let client = build_github_client()?;
 
@@ -1454,6 +1478,7 @@ pub(crate) async fn download_and_install_update(
     };
     emit_progress(app, "downloading", 0, expected_total);
 
+    let mut renamed_to_final = false;
     let download_res: Result<(std::fs::File, String, u64), String> = async {
         let resp = tokio::time::timeout(
             Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
@@ -1544,6 +1569,7 @@ pub(crate) async fn download_and_install_update(
                 e
             )
         })?;
+        renamed_to_final = true;
         // Re-open `final_path` strictly read-locked (`FILE_SHARE_READ` only on Windows,
         // `O_NOFOLLOW` on Unix), verify handle metadata (`nNumberOfLinks == 1`, non-reparse),
         // and re-hash directly from that open handle to eliminate post-rename TOCTOU.
@@ -1556,17 +1582,20 @@ pub(crate) async fn download_and_install_update(
     let (verified_handle, actual_sha256, downloaded_bytes) = match download_res {
         Ok(ok) => ok,
         Err(err) => {
-            let _ = std::fs::remove_file(&part_path);
-            warn!(error = %err, "Update download/verification failed; removed partial file");
+            cleanup_failed_update_artifact(&part_path, &final_path, renamed_to_final);
+            warn!(
+                error = %err,
+                renamed_to_final,
+                "Update download/verification failed; cleaned up unverified artifact"
+            );
             return Err(err);
         }
     };
 
     emit_progress(app, "installing", downloaded_bytes, Some(downloaded_bytes));
-    // Keep `verified_handle` open (blocking writes & deletes on Windows) across installer launch!
-    let launch_res = launch_verified_installer(&final_path, &dir, silent);
-    drop(verified_handle);
-    let (launched, should_exit) = launch_res?;
+    // Keep `verified_handle` open (blocking writes & deletes on Windows) across installer launch
+    // AND, when Desktop is exiting to run the installer, retain it inside `exit_guard` until exit!
+    let (launched, should_exit) = launch_verified_installer(&final_path, &dir, silent)?;
 
     info!(
         repo = OFFICIAL_GITHUB_REPO,
@@ -1577,7 +1606,13 @@ pub(crate) async fn download_and_install_update(
         "Verified update installer launched"
     );
 
-    let exit_guard = if should_exit { Some(busy) } else { None };
+    let exit_guard = if should_exit {
+        busy.retain_verified_handle(verified_handle);
+        Some(busy)
+    } else {
+        drop(verified_handle);
+        None
+    };
     Ok((
         UpdateInstallResult {
             version: latest,
@@ -1896,6 +1931,66 @@ mod tests {
                 "expected hardlink rejection, got: {}",
                 err
             );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_failed_update_artifact_removes_post_rename_final_and_busy_guard_retains_lock() {
+        let root =
+            std::env::temp_dir().join(format!("nh-updater-m1-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Pre-rename failure removes `.part` and leaves unrelated files untouched.
+        let part = root.join("app.exe.part");
+        let final_path = root.join("app.exe");
+        std::fs::write(&part, b"partial").unwrap();
+        cleanup_failed_update_artifact(&part, &final_path, false);
+        assert!(!part.exists());
+
+        // 2. Post-rename failure removes `final_path` when it is a safe non-hardlinked regular file.
+        std::fs::write(&final_path, b"bad-final").unwrap();
+        cleanup_failed_update_artifact(&part, &final_path, true);
+        assert!(
+            !final_path.exists(),
+            "post-rename verification failure must delete unverified final_path"
+        );
+
+        // 3. Post-rename cleanup MUST refuse deleting a hardlinked file.
+        let victim = root.join("victim.dat");
+        std::fs::write(&victim, b"keep").unwrap();
+        if std::fs::hard_link(&victim, &final_path).is_ok() {
+            cleanup_failed_update_artifact(&part, &final_path, true);
+            assert!(
+                final_path.exists(),
+                "cleanup must NOT remove hardlinked final_path"
+            );
+            let _ = std::fs::remove_file(&final_path);
+        }
+
+        // 4. UpdateBusyGuard retains the verified read-locked handle across the delayed exit window.
+        #[cfg(target_os = "windows")]
+        {
+            use sha2::{Digest, Sha256};
+            let payload = b"nsis-installer-stub";
+            std::fs::write(&final_path, payload).unwrap();
+            let sha = hex::encode(Sha256::digest(payload));
+            let (handle, _) = update_fs::open_and_verify_final_installer(&final_path, &sha)
+                .expect("open verified handle");
+            let mut guard = UpdateBusyGuard::acquire().expect("acquire busy guard");
+            guard.retain_verified_handle(handle);
+            assert!(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&final_path)
+                    .is_err(),
+                "UpdateBusyGuard must keep FILE_SHARE_READ-only handle alive until exit"
+            );
+            assert!(std::fs::remove_file(&final_path).is_err());
+            drop(guard);
+            assert!(std::fs::remove_file(&final_path).is_ok());
         }
 
         let _ = std::fs::remove_dir_all(&root);

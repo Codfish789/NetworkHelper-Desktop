@@ -215,11 +215,11 @@ fn scrub_json_secret_values(input: &str, debug_escaped: bool) -> String {
                                 val_end += 1;
                             }
                         }
-                        if val_end + qlen <= bytes.len() && val_end > val_start {
+                        if val_end > val_start {
                             out.push_str(&input[copy_from..val_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + qlen;
+                            i = val_end.saturating_add(qlen).min(bytes.len());
                             continue;
                         }
                     }
@@ -284,11 +284,11 @@ fn scrub_debug_struct_secret_fields(input: &str) -> String {
                             }
                             val_end += 1;
                         }
-                        if val_end < bytes.len() && val_end > val_start {
+                        if val_end > val_start {
                             out.push_str(&input[copy_from..val_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + 1;
+                            i = val_end.saturating_add(1).min(bytes.len());
                             continue;
                         }
                     }
@@ -344,11 +344,11 @@ fn scrub_kv_secret_values(input: &str) -> String {
                             }
                             val_end += 1;
                         }
-                        if val_end < bytes.len() && val_end > inner_start {
+                        if val_end > inner_start {
                             out.push_str(&input[copy_from..inner_start]);
                             out.push_str("[REDACTED]");
                             copy_from = val_end;
-                            i = val_end + 1;
+                            i = val_end.saturating_add(1).min(bytes.len());
                             continue;
                         }
                     } else {
@@ -865,8 +865,16 @@ mod tests {
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "nh-service-log-test-{}-{}-{}",
+        #[cfg(target_os = "windows")]
+        let base = if crate::security::win::is_process_elevated() {
+            networkhelper_service_protocol::windows_program_data_dir()
+        } else {
+            std::env::temp_dir()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::temp_dir();
+        let dir = base.join(format!(
+            "NetworkHelper-ServiceLogTest-{}-{}-{}",
             tag,
             std::process::id(),
             id
@@ -951,6 +959,28 @@ mod tests {
         assert!(formatted.contains("auth_token=[REDACTED]"));
         assert!(formatted.contains("secret_source=env"));
         assert!(!formatted.contains("raw-secret"));
+
+        // Truncated quoted secrets (missing closing quote) MUST still be redacted.
+        assert_eq!(
+            scrub_secrets(r#"{"secret":"truncated-json-secret"#),
+            r#"{"secret":"[REDACTED]"#
+        );
+        assert_eq!(
+            scrub_secrets(r#"body="{\"token\":\"truncated-escaped-tok"#),
+            r#"body="{\"token\":\"[REDACTED]"#
+        );
+        assert_eq!(
+            scrub_secrets("Endpoint { secret: Some(\"truncated-debug-secret"),
+            "Endpoint { secret: Some(\"[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets("password=\"truncated-kv-pass"),
+            "password=\"[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets("ticket='truncated-single-quote"),
+            "ticket='[REDACTED]"
+        );
     }
 
     #[test]

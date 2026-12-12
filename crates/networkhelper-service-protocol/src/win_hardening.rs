@@ -4,8 +4,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-    ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LUID,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE,
+    HLOCAL, INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -13,19 +14,21 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
-    LookupPrivilegeValueW, TokenElevation, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl,
+    GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenUser, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
+    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
+    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FILE_WRITE_EA, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    CreateDirectoryW, CreateFileW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -34,6 +37,9 @@ const ACCESS_ALLOWED_COMPOUND_ACE_TYPE: u32 = 4;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u32 = 5;
 const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u32 = 9;
 const ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE: u32 = 11;
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u32 = 0x11;
+const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 0x1;
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 
 const WRITE_MASK: u32 = FILE_WRITE_DATA
@@ -171,17 +177,26 @@ pub fn current_user_sid_string() -> Option<String> {
         }
         let mut len = 0u32;
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
-        if len == 0 {
+        if (len as usize) < std::mem::size_of::<TOKEN_USER>() {
             CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; len as usize];
-        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, len, &mut len);
+        // Use a pointer-aligned usize buffer (avoiding unaligned reference UB on TOKEN_USER).
+        let word_count = (len as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; word_count];
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr() as *mut _,
+            len,
+            &mut ret_len,
+        );
         CloseHandle(token);
-        if ok == 0 {
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<TOKEN_USER>() {
             return None;
         }
-        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
         sid_to_string(user.User.Sid)
     }
 }
@@ -216,10 +231,12 @@ fn try_enable_privilege(name: &str) {
     }
 }
 
-fn parse_sddl_dacl(
+/// Parses an SDDL string into `(PSECURITY_DESCRIPTOR, dacl, optional_sacl)`.
+/// The caller MUST free `PSECURITY_DESCRIPTOR` with `LocalFree`.
+fn parse_sddl_security_descriptor(
     path_label: &str,
     sddl: &str,
-) -> Result<(PSECURITY_DESCRIPTOR, *mut ACL), String> {
+) -> Result<(PSECURITY_DESCRIPTOR, *mut ACL, *mut ACL), String> {
     let wide_sddl = to_wide_null(OsStr::new(sddl));
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let ok = unsafe {
@@ -246,7 +263,318 @@ fn parse_sddl_dacl(
         unsafe { LocalFree(sd as HLOCAL) };
         return Err(format!("extract DACL for {}", path_label));
     }
-    Ok((sd, dacl))
+    let mut sacl_present = 0i32;
+    let mut sacl: *mut ACL = null_mut();
+    let mut sacl_defaulted = 0i32;
+    let got_sacl =
+        unsafe { GetSecurityDescriptorSacl(sd, &mut sacl_present, &mut sacl, &mut sacl_defaulted) };
+    let sacl_ptr = if got_sacl != 0 && sacl_present != 0 && !sacl.is_null() {
+        sacl
+    } else {
+        null_mut()
+    };
+    Ok((sd, dacl, sacl_ptr))
+}
+
+/// Atomically creates a missing directory via Win32 `CreateDirectoryW` with a `SECURITY_ATTRIBUTES`
+/// carrying the target protected SDDL (zero pre-ACL creation window).
+/// Returns `Ok(true)` if newly created, or `Ok(false)` if the path already existed (`ERROR_ALREADY_EXISTS`).
+pub fn create_dir_with_sddl(path: &Path, sddl: &str) -> Result<bool, String> {
+    validate_local_disk_path(path)?;
+    verify_no_reparse_ancestors(path)?;
+
+    let wide_sddl = to_wide_null(OsStr::new(sddl));
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let ok_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok_sd == 0 || sd.is_null() {
+        return Err(format!(
+            "parse SDDL for CreateDirectoryW({}): {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let wide_path = to_wide_null(path.as_os_str());
+    let created = unsafe { CreateDirectoryW(wide_path.as_ptr(), &sa) };
+    let last_err = if created == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    unsafe { LocalFree(sd as HLOCAL) };
+    if created != 0 {
+        return Ok(true);
+    }
+    if last_err == ERROR_ALREADY_EXISTS {
+        return Ok(false);
+    }
+    Err(format!(
+        "CreateDirectoryW({}) failed: {}",
+        path.display(),
+        std::io::Error::from_raw_os_error(last_err as i32)
+    ))
+}
+
+fn get_path_owner_sid(path: &Path) -> Result<String, String> {
+    let (handle, _info) =
+        open_verified_handle(path, READ_CONTROL | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
+    let mut owner_sid = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS || sd.is_null() {
+        return Err(format!(
+            "GetSecurityInfo(OWNER, {}) failed with Win32 error {}",
+            path.display(),
+            rc
+        ));
+    }
+    let out = unsafe { sid_to_string(owner_sid) };
+    unsafe { LocalFree(sd as HLOCAL) };
+    out.ok_or_else(|| format!("unable to decode owner SID on {}", path.display()))
+}
+
+/// Opens an existing non-reparse directory with `dwShareMode = 0` (strictly exclusive), proving
+/// no other process in the OS holds a conflicting read/write/delete handle to the directory.
+fn open_exclusive_dir_handle(
+    path: &Path,
+    desired_access: u32,
+) -> Result<(OwnedHandle, BY_HANDLE_FILE_INFORMATION), (u32, String)> {
+    let wide = to_wide_null(path.as_os_str());
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            0, // dwShareMode = 0: strictly exclusive!
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() };
+        return Err((
+            code,
+            format!(
+                "exclusive open of {} failed with Win32 error {}",
+                path.display(),
+                code
+            ),
+        ));
+    }
+    let guard = OwnedHandle(raw);
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(guard.0, &mut info) } == 0 {
+        let code = unsafe { GetLastError() };
+        return Err((
+            code,
+            format!(
+                "GetFileInformationByHandle({}) failed with Win32 error {}",
+                path.display(),
+                code
+            ),
+        ));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err((0, format!("refusing reparse point {}", path.display())));
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err((0, format!("expected directory at {}", path.display())));
+    }
+    Ok((guard, info))
+}
+
+/// Renames an untrusted squatted directory aside to a randomized sibling `.quarantine.<pid>.<nanos>`
+/// path without `MOVEFILE_REPLACE_EXISTING`. Fails closed if any external process holds an open
+/// handle to the directory or any nested child.
+fn rename_dir_to_quarantine(path: &Path) -> Result<PathBuf, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("cannot quarantine root path {}", path.display()))?;
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("cannot determine directory name for {}", path.display()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    let src_w = to_wide_null(path.as_os_str());
+    for attempt in 0..8u32 {
+        let tag = (nanos as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(attempt as u64);
+        let dst = parent.join(format!("{}.quarantine.{}.{:016x}", base, pid, tag));
+        if dst.exists() {
+            continue;
+        }
+        let dst_w = to_wide_null(dst.as_os_str());
+        // Flags = 0 (strictly omit MOVEFILE_REPLACE_EXISTING) so we never clobber an existing path.
+        let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok != 0 {
+            return Ok(dst);
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            continue;
+        }
+        return Err(format!(
+            "refusing squatted directory {}: quarantine rename failed with Win32 error {} (open handle or active tamper)",
+            path.display(),
+            err
+        ));
+    }
+    Err(format!(
+        "failed to allocate unique quarantine target for squatted directory {}",
+        path.display()
+    ))
+}
+
+/// Quarantines a pre-created directory owned by a non-privileged SID:
+/// 1. Acquires a strictly exclusive `dwShareMode = 0` handle (requesting `DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE`
+///    so NT kernel `IoCheckShareAccess` ALWAYS detects any attacker-held open handle -> fail closed on
+///    `ERROR_SHARING_VIOLATION`!).
+/// 2. Locks the squatted directory's owner + DACL to `SY`/`BA`-only so no non-admin can reopen it.
+/// 3. Renames the squatted directory aside to a randomized `.quarantine.*` sibling so the caller can
+///    atomically create a brand-new NTFS directory object with `CreateDirectoryW` + protected SDDL.
+fn quarantine_squatted_dir(path: &Path) -> Result<PathBuf, String> {
+    verify_no_reparse_ancestors(path)?;
+    try_enable_privilege("SeTakeOwnershipPrivilege");
+    try_enable_privilege("SeRestorePrivilege");
+    try_enable_privilege("SeBackupPrivilege");
+
+    let excl_access = DELETE
+        | FILE_LIST_DIRECTORY
+        | FILE_ADD_FILE
+        | READ_CONTROL
+        | WRITE_DAC
+        | WRITE_OWNER
+        | FILE_READ_ATTRIBUTES;
+
+    let excl_handle = match open_exclusive_dir_handle(path, excl_access) {
+        Ok((handle, _info)) => {
+            apply_admin_private_acl_on_handle(handle.0, true)?;
+            handle
+        }
+        Err((code, msg)) if code == ERROR_SHARING_VIOLATION => {
+            return Err(format!(
+                "refusing squatted directory {} held open by another process ({})",
+                path.display(),
+                msg
+            ));
+        }
+        Err((code, msg)) if code == ERROR_ACCESS_DENIED => {
+            // Squatter stripped Administrators rights from the DACL: reclaim ownership and lock to
+            // SY/BA first so Administrators can run the exclusive `dwShareMode = 0` handle check.
+            apply_admin_private_acl(path)?;
+            match open_exclusive_dir_handle(
+                path,
+                DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+            ) {
+                Ok((handle, _info)) => handle,
+                Err((excl_code, excl_msg)) if excl_code == ERROR_SHARING_VIOLATION => {
+                    return Err(format!(
+                        "refusing squatted directory {} held open by another process ({})",
+                        path.display(),
+                        excl_msg
+                    ));
+                }
+                Err((_excl_code, excl_msg)) => {
+                    return Err(format!(
+                        "refusing squatted directory {} (exclusive verification failed: {}; initial: {})",
+                        path.display(),
+                        excl_msg,
+                        msg
+                    ));
+                }
+            }
+        }
+        Err((_code, msg)) => return Err(msg),
+    };
+
+    // Release our exclusive handle immediately after locking the directory to SY/BA-only, then
+    // rename the squatted directory aside so no pre-planted children or Low-IL SACLs remain.
+    drop(excl_handle);
+    rename_dir_to_quarantine(path)
+}
+
+/// Ensures a `NetworkHelper*` owned directory component exists securely when running elevated:
+/// - If missing: creates it atomically via `CreateDirectoryW` with `dir_sddl` (zero pre-ACL window).
+/// - If existing and already owned by a privileged SID (`SY`/`BA`/`TrustedInstaller`): preserves
+///   existing legitimate user data and upgrades the ACL/label in-place to `dir_sddl`.
+/// - If existing and owned by a NON-privileged SID (or unreadable DACL, i.e., squatted): proves
+///   exclusivity via `dwShareMode = 0` (failing closed if an attacker holds an open handle!),
+///   quarantines/renames the squatted directory aside, and atomically creates a fresh directory
+///   with `CreateDirectoryW` + `dir_sddl`.
+pub fn ensure_owned_dir_component_elevated(
+    path: &Path,
+    dir_sddl: &str,
+    file_sddl: &str,
+    label: &str,
+) -> Result<(), String> {
+    validate_local_disk_path(path)?;
+    verify_no_reparse_ancestors(path)?;
+
+    if create_dir_with_sddl(path, dir_sddl)? {
+        return Ok(());
+    }
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("stat dir {}: {}", path.display(), e))?;
+    if meta.file_type().is_symlink() || is_reparse_point_if_exists(path)? {
+        return Err(format!(
+            "refusing symlink/reparse directory component {}",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("expected directory at {}", path.display()));
+    }
+
+    let owner_is_privileged = get_path_owner_sid(path)
+        .map(|sid| is_privileged_sid(&sid))
+        .unwrap_or(false);
+    if owner_is_privileged {
+        // Legitimate SYSTEM/Administrator-owned install directory: preserve contents and enforce
+        // the target protected DACL (+ Mandatory Integrity Label SACL if specified).
+        apply_custom_protected_sddl(path, dir_sddl, file_sddl, label)?;
+        return Ok(());
+    }
+
+    // Existing owned directory is owned by a non-privileged SID (squatted): verify zero open
+    // handles, quarantine aside, and atomically create a fresh directory with protected SDDL.
+    let _quarantined = quarantine_squatted_dir(path)?;
+    if !create_dir_with_sddl(path, dir_sddl)? {
+        return Err(format!(
+            "concurrent directory squatting detected while recreating {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn open_verified_handle(
@@ -376,18 +704,22 @@ pub fn apply_admin_private_acl_on_handle(handle: HANDLE, is_dir: bool) -> Result
         ADMIN_PRIVATE_FILE_SDDL
     };
     let res = (|| -> Result<(), String> {
-        let (sd, dacl) = parse_sddl_dacl("<handle>", sddl)?;
+        let (sd, dacl, sacl) = parse_sddl_security_descriptor("<handle>", sddl)?;
+        let mut info_flags = OWNER_SECURITY_INFORMATION
+            | DACL_SECURITY_INFORMATION
+            | PROTECTED_DACL_SECURITY_INFORMATION;
+        if !sacl.is_null() {
+            info_flags |= LABEL_SECURITY_INFORMATION;
+        }
         let rc = unsafe {
             SetSecurityInfo(
                 handle,
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                info_flags,
                 owner_psid,
                 null_mut(),
                 dacl,
-                null_mut(),
+                sacl,
             )
         };
         unsafe { LocalFree(sd as HLOCAL) };
@@ -408,133 +740,12 @@ pub fn apply_admin_private_acl_on_handle(handle: HANDLE, is_dir: bool) -> Result
 /// non-reparse, non-hardlinked path using handle-based `SetSecurityInfo`, falling back to
 /// two-step ownership reclaim + NTFS file-ID verified DACL replacement if squatted.
 pub fn apply_admin_private_acl(path: &Path) -> Result<(), String> {
-    verify_no_reparse_ancestors(path)?;
-
-    try_enable_privilege("SeTakeOwnershipPrivilege");
-    try_enable_privilege("SeRestorePrivilege");
-    try_enable_privilege("SeBackupPrivilege");
-
-    let owner_sddl = if current_user_sid_string().as_deref() == Some("S-1-5-18") {
-        "S-1-5-18"
-    } else {
-        "S-1-5-32-544"
-    };
-    let wide_owner = to_wide_null(OsStr::new(owner_sddl));
-    let mut owner_psid = null_mut();
-    if unsafe { ConvertStringSidToSidW(wide_owner.as_ptr(), &mut owner_psid) } == 0
-        || owner_psid.is_null()
-    {
-        return Err(format!("resolve privileged owner SID {}", owner_sddl));
-    }
-
-    let res = (|| -> Result<(), String> {
-        match open_verified_handle(
-            path,
-            READ_CONTROL | WRITE_OWNER | WRITE_DAC | FILE_READ_ATTRIBUTES,
-            SHARE_ALL,
-            true,
-        ) {
-            Ok((handle, info)) => {
-                let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let sddl = if is_dir {
-                    ADMIN_PRIVATE_DIR_SDDL
-                } else {
-                    ADMIN_PRIVATE_FILE_SDDL
-                };
-                let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
-                let rc = unsafe {
-                    SetSecurityInfo(
-                        handle.0,
-                        SE_FILE_OBJECT,
-                        OWNER_SECURITY_INFORMATION
-                            | DACL_SECURITY_INFORMATION
-                            | PROTECTED_DACL_SECURITY_INFORMATION,
-                        owner_psid,
-                        null_mut(),
-                        dacl,
-                        null_mut(),
-                    )
-                };
-                unsafe { LocalFree(sd as HLOCAL) };
-                if rc == ERROR_SUCCESS {
-                    return Ok(());
-                }
-            }
-            Err(open_err) => {
-                if open_err.starts_with("refusing ") {
-                    return Err(open_err);
-                }
-            }
-        }
-
-        let (owner_handle, info1) =
-            open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
-        let rc_owner = unsafe {
-            SetSecurityInfo(
-                owner_handle.0,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                owner_psid,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        drop(owner_handle);
-        if rc_owner != ERROR_SUCCESS {
-            return Err(format!(
-                "SetSecurityInfo(OWNER, {}) failed with Win32 error {}",
-                path.display(),
-                rc_owner
-            ));
-        }
-
-        let (dacl_handle, info2) = open_verified_handle(
-            path,
-            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-            SHARE_ALL,
-            true,
-        )?;
-        if info2.dwVolumeSerialNumber != info1.dwVolumeSerialNumber
-            || info2.nFileIndexHigh != info1.nFileIndexHigh
-            || info2.nFileIndexLow != info1.nFileIndexLow
-        {
-            return Err(format!(
-                "object identity changed during ACL hardening of {} (TOCTOU detected)",
-                path.display()
-            ));
-        }
-        let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        let sddl = if is_dir {
-            ADMIN_PRIVATE_DIR_SDDL
-        } else {
-            ADMIN_PRIVATE_FILE_SDDL
-        };
-        let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
-        let rc_dacl = unsafe {
-            SetSecurityInfo(
-                dacl_handle.0,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                dacl,
-                null_mut(),
-            )
-        };
-        unsafe { LocalFree(sd as HLOCAL) };
-        if rc_dacl != ERROR_SUCCESS {
-            return Err(format!(
-                "SetSecurityInfo(DACL, {}) failed with Win32 error {}",
-                path.display(),
-                rc_dacl
-            ));
-        }
-        Ok(())
-    })();
-
-    unsafe { LocalFree(owner_psid as HLOCAL) };
-    res
+    apply_custom_protected_sddl(
+        path,
+        ADMIN_PRIVATE_DIR_SDDL,
+        ADMIN_PRIVATE_FILE_SDDL,
+        "admin-private",
+    )
 }
 
 unsafe fn verify_security_descriptor_acl(
@@ -772,9 +983,9 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
         }
     }
 
-    // Create/verify component-by-component and reclaim ownership + apply protected ACL on every
-    // owned or newly created parent segment IMMEDIATELY before creating or traversing any child
-    // (closing parent-before-child directory creation TOCTOU windows).
+    // Create/verify component-by-component and lock down every owned or newly created parent
+    // segment IMMEDIATELY before creating or traversing any child (atomically with SECURITY_ATTRIBUTES
+    // when missing, and quarantining unprivileged squatted directories after exclusive-handle checks).
     let mut current = PathBuf::new();
     let mut inside_owned_tree = false;
     for comp in path.components() {
@@ -786,6 +997,16 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
             if is_networkhelper_owned_component(name) {
                 inside_owned_tree = true;
             }
+        }
+        let is_leaf = current == path;
+        if elevated && (inside_owned_tree || is_leaf) {
+            ensure_owned_dir_component_elevated(
+                &current,
+                ADMIN_PRIVATE_DIR_SDDL,
+                ADMIN_PRIVATE_FILE_SDDL,
+                "admin-private",
+            )?;
+            continue;
         }
         let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
@@ -807,8 +1028,7 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
             }
             Err(e) => return Err(format!("stat dir {}: {}", current.display(), e)),
         }
-        let is_leaf = current == path;
-        if elevated && (inside_owned_tree || created_now || is_leaf) {
+        if elevated && created_now {
             apply_admin_private_acl(&current)?;
         }
     }
@@ -828,25 +1048,110 @@ pub fn ensure_admin_private_dir(path: &Path, always_harden_subtree: bool) -> Res
     Ok(())
 }
 
-const WEBVIEW_MODIFY_NO_ACL_HEX: &str = "0x001301ff";
 const WEBVIEW_PARENT_DIR_SDDL: &str =
-    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;AC)(A;;FX;;;S-1-15-2-2)";
-const WEBVIEW_FORBIDDEN_NONPRIV_MASK: u32 = 0x0004_0000 // WRITE_DAC
-    | 0x0008_0000 // WRITE_OWNER
-    | 0x1000_0000; // GENERIC_ALL
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;FX;;;AC)(A;;FX;;;S-1-15-2-2)S:(ML;OICI;NW;;;ME)";
+const WEBVIEW_PROFILE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;ME)";
+const WEBVIEW_PROFILE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)S:(ML;;NW;;;ME)";
 
-fn is_allowed_webview_nonpriv_sid(sid: &str) -> bool {
-    // Strictly permit sandboxed Edge WebView2 AppContainer SIDs only (`AC` / `S-1-15-2-2`).
-    // Elevated desktop processes hold `BA` (`S-1-5-32-544`) or `SY` (`S-1-5-18`) in their token,
-    // so granting `{user_sid}` is unnecessary and would expose the elevated profile to Medium-IL
-    // same-user tampering.
-    sid == "S-1-15-2-1" || sid == "S-1-15-2-2"
+unsafe fn verify_mandatory_integrity_label_sacl(sacl: *mut ACL, path: &Path) -> Result<(), String> {
+    if sacl.is_null() {
+        return Err(format!(
+            "{} is missing Mandatory Integrity Label SACL (Medium+ NO_WRITE_UP required)",
+            path.display()
+        ));
+    }
+    let mut size_info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if GetAclInformation(
+        sacl,
+        &mut size_info as *mut _ as *mut _,
+        std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+        AclSizeInformation,
+    ) == 0
+    {
+        return Err(format!(
+            "GetAclInformation(SACL, {}) failed",
+            path.display()
+        ));
+    }
+    let mut found_effective_label = false;
+    for i in 0..size_info.AceCount {
+        let mut ace_ptr = null_mut();
+        if GetAce(sacl, i, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+            return Err(format!(
+                "GetAce(SACL, {}) on {} failed (fail-closed)",
+                i,
+                path.display()
+            ));
+        }
+        let header = &*(ace_ptr as *const ACE_HEADER);
+        if header.AceType as u32 != SYSTEM_MANDATORY_LABEL_ACE_TYPE {
+            continue;
+        }
+        if (header.AceSize as usize) < std::mem::size_of::<SYSTEM_MANDATORY_LABEL_ACE>() {
+            return Err(format!(
+                "malformed short Mandatory Label ACE {} on {}",
+                i,
+                path.display()
+            ));
+        }
+        let ace = &*(ace_ptr as *const SYSTEM_MANDATORY_LABEL_ACE);
+        let sid_ptr = &ace.SidStart as *const u32 as *mut std::ffi::c_void;
+        let sid_str = sid_to_string(sid_ptr).ok_or_else(|| {
+            format!(
+                "unable to decode Mandatory Label SID {} on {}",
+                i,
+                path.display()
+            )
+        })?;
+        let rid = sid_str
+            .strip_prefix("S-1-16-")
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "{} has unexpected Mandatory Label SID {}",
+                    path.display(),
+                    sid_str
+                )
+            })?;
+        if rid < SECURITY_MANDATORY_MEDIUM_RID {
+            return Err(format!(
+                "{} has weak Mandatory Integrity Label {} (RID 0x{:x} < Medium 0x{:x})",
+                path.display(),
+                sid_str,
+                rid,
+                SECURITY_MANDATORY_MEDIUM_RID
+            ));
+        }
+        if (ace.Mask & SYSTEM_MANDATORY_LABEL_NO_WRITE_UP) == 0 {
+            return Err(format!(
+                "{} Mandatory Integrity Label {} is missing NO_WRITE_UP (mask 0x{:x})",
+                path.display(),
+                sid_str,
+                ace.Mask
+            ));
+        }
+        if (header.AceFlags & INHERIT_ONLY_ACE) == 0 {
+            found_effective_label = true;
+        }
+    }
+    if !found_effective_label {
+        return Err(format!(
+            "{} has no effective Medium+ NO_WRITE_UP Mandatory Integrity Label",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 unsafe fn verify_elevated_webview_security_descriptor(
     sd: PSECURITY_DESCRIPTOR,
     owner_sid: *mut std::ffi::c_void,
     dacl: *mut ACL,
+    sacl: *mut ACL,
     path: &Path,
 ) -> Result<(), String> {
     let mut ctrl = 0u16;
@@ -913,22 +1218,12 @@ unsafe fn verify_elevated_webview_security_descriptor(
                 let sid_str = sid_to_string(sid_ptr).ok_or_else(|| {
                     format!("unable to decode ACE {} SID on {}", i, path.display())
                 })?;
-                if is_privileged_sid(&sid_str) {
-                    continue;
-                }
-                if !is_allowed_webview_nonpriv_sid(&sid_str) {
+                if !is_privileged_sid(&sid_str) {
                     return Err(format!(
-                        "{} grants WebView2 access to unauthorized SID {}",
+                        "{} grants WebView2 profile access to non-privileged SID {} (mask 0x{:x})",
                         path.display(),
-                        sid_str
-                    ));
-                }
-                if (ace.Mask & WEBVIEW_FORBIDDEN_NONPRIV_MASK) != 0 {
-                    return Err(format!(
-                        "{} grants forbidden ACL-control mask 0x{:x} to non-privileged SID {}",
-                        path.display(),
-                        ace.Mask,
-                        sid_str
+                        sid_str,
+                        ace.Mask
                     ));
                 }
             }
@@ -944,14 +1239,15 @@ unsafe fn verify_elevated_webview_security_descriptor(
             _ => {}
         }
     }
+    verify_mandatory_integrity_label_sacl(sacl, path)?;
     Ok(())
 }
 
 /// Verifies that an elevated WebView2 profile directory is owned by `SY`/`BA`, has
-/// `SE_DACL_PROTECTED`, grants zero `WRITE_DAC`/`WRITE_OWNER`/`GENERIC_ALL` rights to
-/// non-privileged entries, contains zero unauthorized SIDs (only `SY`/`BA` + AppContainer
-/// `AC`/`S-1-15-2-2`), and sits under strictly write-protected `NetworkHelper*` owned ancestors
-/// and non-hijackable OS ancestors.
+/// `SE_DACL_PROTECTED`, grants DACL access strictly to privileged `SY`/`BA` SIDs (rejecting
+/// wildcard AppContainer `AC`/`S-1-15-2-2` and user SIDs), carries an effective Medium+
+/// `NO_WRITE_UP` Mandatory Integrity Label (`LABEL_SECURITY_INFORMATION`), and sits under strictly
+/// write-protected `NetworkHelper*` owned ancestors and non-hijackable OS ancestors.
 pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
     validate_local_disk_path(path)?;
     verify_no_reparse_ancestors(path)?;
@@ -961,16 +1257,17 @@ pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
         open_verified_handle(path, READ_CONTROL | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
     let mut owner_sid = null_mut();
     let mut dacl: *mut ACL = null_mut();
+    let mut sacl: *mut ACL = null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let rc = unsafe {
         GetSecurityInfo(
             handle.0,
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             &mut owner_sid,
             null_mut(),
             &mut dacl,
-            null_mut(),
+            &mut sacl,
             &mut sd,
         )
     };
@@ -981,7 +1278,8 @@ pub fn verify_elevated_webview_acl(path: &Path) -> Result<(), String> {
             rc
         ));
     }
-    let res = unsafe { verify_elevated_webview_security_descriptor(sd, owner_sid, dacl, path) };
+    let res =
+        unsafe { verify_elevated_webview_security_descriptor(sd, owner_sid, dacl, sacl, path) };
     unsafe { LocalFree(sd as HLOCAL) };
     res?;
 
@@ -1078,10 +1376,12 @@ fn harden_webview_subtree_recursive(root: &Path, apply_acl: bool) -> Result<(), 
 /// (`C:\ProgramData\NetworkHelper-WebView\<user_sid>`) exists when Desktop is explicitly launched
 /// elevated on Windows:
 /// - Hardens parent `C:\ProgramData\NetworkHelper-WebView` parent-before-child with `SY`/`BA` full
-///   control and non-inheriting AppContainer traverse (`FX`) only (zero write/delete for non-admins).
-/// - Hardens the per-user profile dir with `FA` strictly for `SYSTEM`/`Administrators` and
-///   Modify/RWXD WITHOUT `WRITE_DAC`/`WRITE_OWNER` (`0x001301ff`) strictly for WebView2's sandboxed
-///   AppContainer SIDs (`AC` / `S-1-15-2-2`), omitting Medium-IL `{user_sid}` completely.
+///   control, non-inheriting AppContainer traverse (`FX`) only, and Medium-IL `NO_WRITE_UP` SACL.
+/// - Hardens the per-user profile dir with `FA` strictly for `SYSTEM`/`Administrators` plus an
+///   explicit Medium-IL `NO_WRITE_UP` Mandatory Integrity Label (`S:(ML;OICI;NW;;;ME)`), omitting
+///   wildcard AppContainer (`AC` / `S-1-15-2-2`) and Medium-IL `{user_sid}` completely.
+/// - Atomically creates missing owned segments via `CreateDirectoryW` + protected `SECURITY_ATTRIBUTES`
+///   and quarantines non-privileged squatted directories after verifying exclusive `dwShareMode = 0`.
 /// - ALWAYS validates the profile subtree against symlinks, NTFS reparse points / junctions, and
 ///   hardlinks — even on the fast path when root ACL verification already passes on relaunch!
 pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
@@ -1090,7 +1390,7 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
 
     let elevated = is_process_elevated();
 
-    // Fast path when directory already exists and passes strict WebView2 ACL verification:
+    // Fast path when directory already exists and passes strict WebView2 ACL + label verification:
     // skip mutating ACLs on actively locked browser files, but ALWAYS run a fast non-mutating
     // subtree walk rejecting any symlinks, junctions, reparse points, or hardlinks.
     if elevated {
@@ -1114,6 +1414,26 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
                 inside_owned_tree = true;
             }
         }
+        let is_leaf = current == path;
+        if elevated {
+            if is_leaf {
+                ensure_owned_dir_component_elevated(
+                    &current,
+                    WEBVIEW_PROFILE_DIR_SDDL,
+                    WEBVIEW_PROFILE_FILE_SDDL,
+                    "WebView2",
+                )?;
+                continue;
+            } else if inside_owned_tree {
+                ensure_owned_dir_component_elevated(
+                    &current,
+                    WEBVIEW_PARENT_DIR_SDDL,
+                    ADMIN_PRIVATE_FILE_SDDL,
+                    "WebView2 parent",
+                )?;
+                continue;
+            }
+        }
         let mut created_now = false;
         match std::fs::symlink_metadata(&current) {
             Ok(meta) => {
@@ -1134,13 +1454,8 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
             }
             Err(e) => return Err(format!("stat dir {}: {}", current.display(), e)),
         }
-        let is_leaf = current == path;
-        if elevated {
-            if is_leaf {
-                apply_elevated_webview_acl(&current)?;
-            } else if inside_owned_tree || created_now {
-                apply_webview_parent_acl(&current)?;
-            }
+        if elevated && created_now {
+            apply_webview_parent_acl(&current)?;
         }
     }
 
@@ -1160,12 +1475,11 @@ pub fn ensure_elevated_webview_dir(path: &Path) -> Result<(), String> {
 }
 
 fn build_elevated_webview_sddl(is_dir: bool) -> String {
-    let flags = if is_dir { "OICI" } else { "" };
-    format!(
-        "D:P(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)(A;{flags};{mask};;;AC)(A;{flags};{mask};;;S-1-15-2-2)",
-        flags = flags,
-        mask = WEBVIEW_MODIFY_NO_ACL_HEX
-    )
+    if is_dir {
+        WEBVIEW_PROFILE_DIR_SDDL.to_string()
+    } else {
+        WEBVIEW_PROFILE_FILE_SDDL.to_string()
+    }
 }
 
 fn apply_custom_protected_sddl(
@@ -1202,18 +1516,23 @@ fn apply_custom_protected_sddl(
             Ok((handle, info)) => {
                 let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 let sddl = if is_dir { dir_sddl } else { file_sddl };
-                let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
+                let (sd, dacl, sacl) =
+                    parse_sddl_security_descriptor(&path.display().to_string(), sddl)?;
+                let mut info_flags = OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION;
+                if !sacl.is_null() {
+                    info_flags |= LABEL_SECURITY_INFORMATION;
+                }
                 let rc = unsafe {
                     SetSecurityInfo(
                         handle.0,
                         SE_FILE_OBJECT,
-                        OWNER_SECURITY_INFORMATION
-                            | DACL_SECURITY_INFORMATION
-                            | PROTECTED_DACL_SECURITY_INFORMATION,
+                        info_flags,
                         owner_psid,
                         null_mut(),
                         dacl,
-                        null_mut(),
+                        sacl,
                     )
                 };
                 unsafe { LocalFree(sd as HLOCAL) };
@@ -1230,7 +1549,7 @@ fn apply_custom_protected_sddl(
 
         // Two-step fallback for squatted directories where an unprivileged user stripped
         // WRITE_DAC/READ_CONTROL from Administrators: reclaim ownership first, then verify
-        // NTFS volume + file ID on reopen before applying the protected DACL.
+        // NTFS volume + file ID on reopen before applying the protected DACL (+ label SACL).
         let (owner_handle, info1) =
             open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
         let rc_owner = unsafe {
@@ -1256,7 +1575,7 @@ fn apply_custom_protected_sddl(
 
         let (dacl_handle, info2) = open_verified_handle(
             path,
-            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
             SHARE_ALL,
             true,
         )?;
@@ -1272,16 +1591,20 @@ fn apply_custom_protected_sddl(
         }
         let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let sddl = if is_dir { dir_sddl } else { file_sddl };
-        let (sd, dacl) = parse_sddl_dacl(&path.display().to_string(), sddl)?;
+        let (sd, dacl, sacl) = parse_sddl_security_descriptor(&path.display().to_string(), sddl)?;
+        let mut info_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        if !sacl.is_null() {
+            info_flags |= LABEL_SECURITY_INFORMATION;
+        }
         let rc_dacl = unsafe {
             SetSecurityInfo(
                 dacl_handle.0,
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                info_flags,
                 null_mut(),
                 null_mut(),
                 dacl,
-                null_mut(),
+                sacl,
             )
         };
         unsafe { LocalFree(sd as HLOCAL) };
@@ -1439,7 +1762,8 @@ mod tests {
                 true,
             )
             .expect("open handle with READ_CONTROL | WRITE_DAC");
-            let (sd, dacl) = parse_sddl_dacl(&target.display().to_string(), sddl).unwrap();
+            let (sd, dacl, _sacl) =
+                parse_sddl_security_descriptor(&target.display().to_string(), sddl).unwrap();
             let rc = unsafe {
                 SetSecurityInfo(
                     handle.0,
@@ -1517,10 +1841,19 @@ mod tests {
             if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
                 return Err("dacl failed".into());
             }
+            let mut sacl_present = 0i32;
+            let mut sacl: *mut ACL = null_mut();
+            let got_sacl =
+                GetSecurityDescriptorSacl(sd, &mut sacl_present, &mut sacl, &mut defaulted);
             verify_elevated_webview_security_descriptor(
                 sd,
                 owner_sid,
                 if present != 0 { dacl } else { null_mut() },
+                if got_sacl != 0 && sacl_present != 0 {
+                    sacl
+                } else {
+                    null_mut()
+                },
                 Path::new(r"C:\ProgramData\NetworkHelper-WebView\S-1-5-21-1-2-3-1001"),
             )
         };
@@ -1529,71 +1862,197 @@ mod tests {
     }
 
     #[test]
-    fn elevated_webview_sddl_omits_user_sid_and_denies_write_dac_write_owner_to_non_privileged_sids(
+    fn elevated_webview_sddl_restricts_profile_to_privileged_sids_and_enforces_medium_integrity_label(
     ) {
         let user_sid = "S-1-5-21-3623811015-3361044348-30300820-1001";
         let dir_sddl = build_elevated_webview_sddl(true);
+        assert_eq!(dir_sddl, WEBVIEW_PROFILE_DIR_SDDL);
         assert!(dir_sddl.starts_with("D:P"));
         assert!(dir_sddl.contains("(A;OICI;FA;;;SY)"));
         assert!(dir_sddl.contains("(A;OICI;FA;;;BA)"));
-        assert!(dir_sddl.contains("(A;OICI;0x001301ff;;;AC)"));
-        assert!(dir_sddl.contains("(A;OICI;0x001301ff;;;S-1-15-2-2)"));
-        assert!(!dir_sddl.contains("FA;;;AC"));
-        assert!(!dir_sddl.contains("FA;;;S-1-15-2-2"));
+        assert!(dir_sddl.ends_with("S:(ML;OICI;NW;;;ME)"));
+        assert!(!dir_sddl.contains(";;;AC)"));
+        assert!(!dir_sddl.contains("S-1-15-2-2"));
+        assert!(!dir_sddl.contains("0x001301ff"));
         assert!(!dir_sddl.contains("S-1-5-21-"));
 
         let file_sddl = build_elevated_webview_sddl(false);
+        assert_eq!(file_sddl, WEBVIEW_PROFILE_FILE_SDDL);
         assert!(file_sddl.contains("(A;;FA;;;SY)"));
         assert!(file_sddl.contains("(A;;FA;;;BA)"));
-        assert!(file_sddl.contains("(A;;0x001301ff;;;AC)"));
-        assert!(file_sddl.contains("(A;;0x001301ff;;;S-1-15-2-2)"));
-        assert!(!file_sddl.contains("S-1-5-21-"));
+        assert!(file_sddl.ends_with("S:(ML;;NW;;;ME)"));
+        assert!(!file_sddl.contains(";;;AC)"));
+        assert!(!file_sddl.contains("S-1-15-2-2"));
 
-        // Verify leaf and parent SDDLs parse cleanly via Win32 and pass ACL verifiers.
-        let (sd, dacl) = parse_sddl_dacl("<test>", &dir_sddl).expect("valid WebView2 dir SDDL");
+        // Verify leaf and parent SDDLs parse cleanly via Win32 with both DACL and SACL.
+        let (sd, dacl, sacl) =
+            parse_sddl_security_descriptor("<test>", &dir_sddl).expect("valid WebView2 dir SDDL");
         assert!(!dacl.is_null());
+        assert!(!sacl.is_null());
         unsafe { LocalFree(sd as HLOCAL) };
-        let (fsd, fdacl) = parse_sddl_dacl("<test>", &file_sddl).expect("valid WebView2 file SDDL");
+        let (fsd, fdacl, fsacl) =
+            parse_sddl_security_descriptor("<test>", &file_sddl).expect("valid WebView2 file SDDL");
         assert!(!fdacl.is_null());
+        assert!(!fsacl.is_null());
         unsafe { LocalFree(fsd as HLOCAL) };
-        let (psd, pdacl) =
-            parse_sddl_dacl("<test>", WEBVIEW_PARENT_DIR_SDDL).expect("valid WebView2 parent SDDL");
+        let (psd, pdacl, psacl) = parse_sddl_security_descriptor("<test>", WEBVIEW_PARENT_DIR_SDDL)
+            .expect("valid WebView2 parent SDDL");
         assert!(!pdacl.is_null());
+        assert!(!psacl.is_null());
         unsafe { LocalFree(psd as HLOCAL) };
 
         assert!(verify_webview_sddl(&format!("O:BA{}", dir_sddl)).is_ok());
         assert!(verify_webview_sddl(&format!("O:SY{}", file_sddl)).is_ok());
+        // High-IL and System-IL NO_WRITE_UP labels also satisfy >= Medium.
+        assert!(
+            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;HI)")
+                .is_ok()
+        );
+        assert!(
+            verify_webview_sddl("O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;SI)")
+                .is_ok()
+        );
         // Parent SDDL must pass strict write-protection verification (zero non-priv write/delete bits).
         assert!(verify_sddl(&format!("O:BA{}", WEBVIEW_PARENT_DIR_SDDL), true).is_ok());
 
-        // Reject Medium-IL user SID even with Modify-only rights!
+        // Reject wildcard AppContainer AC / S-1-15-2-2 ACEs on the profile root!
+        assert!(verify_webview_sddl(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)S:(ML;OICI;NW;;;ME)"
+        )
+        .is_err());
+        assert!(verify_webview_sddl(
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;S-1-15-2-2)S:(ML;OICI;NW;;;ME)"
+        )
+        .is_err());
+        // Reject missing Mandatory Integrity Label SACL!
+        assert!(verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)").is_err());
+        // Reject Low-IL Mandatory Integrity Label (pre-planted Low-IL SACL)!
+        assert!(
+            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;LW)")
+                .is_err()
+        );
+        // Reject Medium-IL label missing NO_WRITE_UP (`NR` only)!
+        assert!(
+            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NR;;;ME)")
+                .is_err()
+        );
+        // Reject inherit-only label that doesn't protect the directory itself!
+        assert!(
+            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;IO;NW;;;ME)")
+                .is_err()
+        );
+        // Reject Medium-IL user SID, missing SE_DACL_PROTECTED, non-privileged owner, or WD!
         assert!(verify_webview_sddl(&format!(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)(A;OICI;0x001301ff;;;{})",
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;{})S:(ML;OICI;NW;;;ME)",
             user_sid
         ))
         .is_err());
-        // Reject FA (includes WRITE_DAC | WRITE_OWNER) on AC or S-1-15-2-2.
         assert!(
-            verify_webview_sddl("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AC)").is_err()
+            verify_webview_sddl("O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;ME)")
+                .is_err()
         );
-        // Reject explicit WRITE_DAC (0x40000) or WRITE_OWNER (0x80000) bits on AC.
+        assert!(
+            verify_webview_sddl("O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;ME)")
+                .is_err()
+        );
         assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001701ff;;;AC)"
+            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;WD)S:(ML;OICI;NW;;;ME)"
         )
         .is_err());
-        // Reject missing SE_DACL_PROTECTED, non-privileged owner, or unauthorized SIDs (WD/BU/other user).
-        assert!(verify_webview_sddl(
-            "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)"
+    }
+
+    #[test]
+    fn create_dir_with_sddl_and_exclusive_open_defeat_directory_squatting_open_handles() {
+        let sid = current_user_sid_string().expect("current user SID");
+        let root = temp_dir("anti-squat");
+
+        // 1. Atomic CreateDirectoryW with protected DACL + Medium-IL SACL creates cleanly and
+        //    returns Ok(false) when the directory already exists.
+        let atomic_dir = root.join("NetworkHelper-Atomic");
+        let user_sddl = format!(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})S:(ML;OICI;NW;;;ME)",
+            sid
+        );
+        assert!(create_dir_with_sddl(&atomic_dir, &user_sddl).unwrap());
+        assert!(!create_dir_with_sddl(&atomic_dir, &user_sddl).unwrap());
+
+        // Verify the created directory actually received the Medium-IL NO_WRITE_UP label.
+        let (handle, _info) = open_verified_handle(
+            &atomic_dir,
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            true,
         )
-        .is_err());
-        assert!(verify_webview_sddl(
-            "O:BUD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;AC)"
+        .expect("open atomic dir");
+        let mut sacl: *mut ACL = null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                SE_FILE_OBJECT,
+                LABEL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sacl,
+                &mut sd,
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS);
+        let label_res = unsafe { verify_mandatory_integrity_label_sacl(sacl, &atomic_dir) };
+        unsafe { LocalFree(sd as HLOCAL) };
+        assert!(
+            label_res.is_ok(),
+            "CreateDirectoryW must apply Medium-IL NO_WRITE_UP SACL atomically: {:?}",
+            label_res
+        );
+        drop(handle);
+
+        // 2. Active open write handle on a squatted directory MUST fail exclusive open with
+        //    ERROR_SHARING_VIOLATION (fail-closed) and succeed once closed, allowing quarantine rename.
+        let squatted = root.join("NetworkHelper-Squatted");
+        std::fs::create_dir(&squatted).unwrap();
+        let wide_sq = to_wide_null(squatted.as_os_str());
+        let attacker_raw = unsafe {
+            CreateFileW(
+                wide_sq.as_ptr(),
+                FILE_ADD_FILE | FILE_LIST_DIRECTORY,
+                SHARE_ALL,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+        };
+        assert_ne!(attacker_raw, INVALID_HANDLE_VALUE);
+        let attacker_handle = OwnedHandle(attacker_raw);
+
+        let excl_err = open_exclusive_dir_handle(
+            &squatted,
+            DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | READ_CONTROL | FILE_READ_ATTRIBUTES,
         )
-        .is_err());
-        assert!(verify_webview_sddl(
-            "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x001301ff;;;WD)"
+        .err()
+        .expect("exclusive open must fail while attacker holds open dir handle");
+        assert_eq!(
+            excl_err.0, ERROR_SHARING_VIOLATION,
+            "expected ERROR_SHARING_VIOLATION (32), got {:?}",
+            excl_err
+        );
+
+        drop(attacker_handle);
+
+        let (excl, _info) = open_exclusive_dir_handle(
+            &squatted,
+            DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | READ_CONTROL | FILE_READ_ATTRIBUTES,
         )
-        .is_err());
+        .expect("exclusive open succeeds once competing handle closes");
+        drop(excl);
+
+        let quarantined = rename_dir_to_quarantine(&squatted).expect("quarantine rename succeeds");
+        assert!(!squatted.exists());
+        assert!(quarantined.is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

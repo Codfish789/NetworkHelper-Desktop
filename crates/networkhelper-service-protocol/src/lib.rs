@@ -89,66 +89,113 @@ pub fn default_core_ipc_path() -> Option<String> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn is_strict_local_windows_disk_path(trimmed: &str, p: &Path) -> bool {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir))
+        || trimmed.split(['\\', '/']).any(|seg| seg == "..");
+    if has_parent_dir {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::path::Prefix;
+        if !p.is_absolute() {
+            return false;
+        }
+        let mut comps = p.components();
+        match comps.next() {
+            Some(Component::Prefix(pref)) => {
+                matches!(pref.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                    && matches!(comps.next(), Some(Component::RootDir))
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if trimmed.starts_with("//") {
+            return false;
+        }
+        if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            return rest.len() >= 3
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':'
+                && matches!(rest.as_bytes()[2], b'\\' | b'/');
+        }
+        if trimmed.starts_with(r"\\") {
+            return false;
+        }
+        trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/')
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn resolve_windows_base_dir(val: Option<&std::ffi::OsStr>, fallback: &str) -> PathBuf {
     if let Some(raw) = val {
         let trimmed = raw.to_string_lossy();
         let trimmed = trimmed.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let has_parent_dir = p
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-                || trimmed.split(['\\', '/']).any(|seg| seg == "..");
-            let is_win_abs = p.is_absolute()
-                || (trimmed.len() >= 3
-                    && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                    && trimmed.as_bytes()[1] == b':'
-                    && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
-            if is_win_abs && !has_parent_dir {
-                return p;
-            }
+        let p = PathBuf::from(trimmed);
+        if is_strict_local_windows_disk_path(trimmed, &p) {
+            return p;
         }
     }
     PathBuf::from(fallback)
 }
 
-/// Resolves the native 64-bit `%ProgramFiles%` directory dynamically on Windows.
-/// Prefers `%ProgramW6432%` first so 64-bit binaries spawned by 32-bit WOW64 installers
-/// (such as Tauri's x86 NSIS stub, where `%ProgramFiles%` is `C:\Program Files (x86)`)
-/// still target `C:\Program Files` consistently.
-#[cfg(any(target_os = "windows", test))]
-fn resolve_windows_program_files_dir(
-    program_w6432: Option<&std::ffi::OsStr>,
-    program_files: Option<&std::ffi::OsStr>,
-) -> PathBuf {
-    #[cfg(target_pointer_width = "64")]
-    if let Some(raw) = program_w6432 {
-        let resolved = resolve_windows_base_dir(Some(raw), "");
-        if !resolved.as_os_str().is_empty() {
-            return resolved;
+#[cfg(target_os = "windows")]
+fn query_windows_known_folder(folder_id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let hr =
+        unsafe { SHGetKnownFolderPath(folder_id as *const _, KF_FLAG_DEFAULT as u32, 0, &mut raw) };
+    if hr != 0 || raw.is_null() {
+        if !raw.is_null() {
+            unsafe { CoTaskMemFree(raw as *const _) };
         }
+        return None;
     }
-    #[cfg(not(target_pointer_width = "64"))]
-    let _ = program_w6432;
-    resolve_windows_base_dir(program_files, r"C:\Program Files")
+    let wide_str = unsafe {
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let s = OsString::from_wide(std::slice::from_raw_parts(raw, len));
+        CoTaskMemFree(raw as *const _);
+        s
+    };
+    let resolved = resolve_windows_base_dir(Some(wide_str.as_os_str()), "");
+    if resolved.as_os_str().is_empty() {
+        None
+    } else {
+        Some(resolved)
+    }
 }
 
-/// Resolves `%ProgramFiles%` dynamically on Windows with a safe fallback to `C:\Program Files`.
+/// Resolves the native 64-bit Program Files directory via Win32 `SHGetKnownFolderPath`
+/// (`FOLDERID_ProgramFiles`) instead of trusting mutable environment variables,
+/// falling back to `C:\Program Files` only if the Shell API fails.
 #[cfg(target_os = "windows")]
 pub fn windows_program_files_dir() -> PathBuf {
-    resolve_windows_program_files_dir(
-        std::env::var_os("ProgramW6432").as_deref(),
-        std::env::var_os("ProgramFiles").as_deref(),
-    )
+    query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
 }
 
-/// Resolves `%ProgramData%` dynamically on Windows with a safe fallback to `C:\ProgramData`.
+/// Resolves ProgramData via Win32 `SHGetKnownFolderPath` (`FOLDERID_ProgramData`)
+/// instead of trusting mutable `%ProgramData%`, falling back to `C:\ProgramData` only if the
+/// Shell API fails.
 #[cfg(target_os = "windows")]
 pub fn windows_program_data_dir() -> PathBuf {
-    resolve_windows_base_dir(
-        std::env::var_os("ProgramData").as_deref(),
-        r"C:\ProgramData",
-    )
+    query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
 /// Root/Administrator-owned read-only installation directory for pinned service & core binaries.
@@ -350,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_windows_base_dir_honors_valid_env_and_rejects_traversal() {
+    fn resolve_windows_base_dir_accepts_local_disks_and_rejects_unc_device_and_traversal() {
         assert_eq!(
             resolve_windows_base_dir(
                 Some(std::ffi::OsStr::new(r"D:\Program Files")),
@@ -360,10 +407,10 @@ mod tests {
         );
         assert_eq!(
             resolve_windows_base_dir(
-                Some(std::ffi::OsStr::new(r"D:\ProgramData")),
+                Some(std::ffi::OsStr::new(r"\\?\D:\ProgramData")),
                 r"C:\ProgramData"
             ),
-            PathBuf::from(r"D:\ProgramData")
+            PathBuf::from(r"\\?\D:\ProgramData")
         );
         assert_eq!(
             resolve_windows_base_dir(None, r"C:\ProgramData"),
@@ -387,34 +434,40 @@ mod tests {
             ),
             PathBuf::from(r"C:\ProgramData")
         );
-    }
-
-    #[test]
-    fn windows_program_files_prefers_program_w6432_over_wow64_x86_env() {
-        #[cfg(target_pointer_width = "64")]
-        {
+        // Strictly reject UNC, VerbatimUNC, DeviceNS, and drive-relative paths.
+        for bad in [
+            r"\\attacker\share\ProgramData",
+            r"//attacker/share/ProgramData",
+            r"\\?\UNC\attacker\share\ProgramData",
+            r"\\.\C:\ProgramData",
+            r"C:ProgramData",
+        ] {
             assert_eq!(
-                resolve_windows_program_files_dir(
-                    Some(std::ffi::OsStr::new(r"C:\Program Files")),
-                    Some(std::ffi::OsStr::new(r"C:\Program Files (x86)")),
-                ),
-                PathBuf::from(r"C:\Program Files")
-            );
-            assert_eq!(
-                resolve_windows_program_files_dir(
-                    None,
-                    Some(std::ffi::OsStr::new(r"D:\Program Files")),
-                ),
-                PathBuf::from(r"D:\Program Files")
-            );
-            assert_eq!(
-                resolve_windows_program_files_dir(
-                    Some(std::ffi::OsStr::new(r"C:\Program Files\..\Evil")),
-                    Some(std::ffi::OsStr::new(r"D:\Program Files")),
-                ),
-                PathBuf::from(r"D:\Program Files")
+                resolve_windows_base_dir(Some(std::ffi::OsStr::new(bad)), r"C:\ProgramData"),
+                PathBuf::from(r"C:\ProgramData"),
+                "must reject unsafe Windows base dir '{}'",
+                bad
             );
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_known_folder_paths_resolve_to_valid_local_disk_directories() {
+        let pf = windows_program_files_dir();
+        let pd = windows_program_data_dir();
+        assert!(
+            win_hardening::validate_local_disk_path(&pf).is_ok(),
+            "ProgramFiles must be a local disk path: {}",
+            pf.display()
+        );
+        assert!(
+            win_hardening::validate_local_disk_path(&pd).is_ok(),
+            "ProgramData must be a local disk path: {}",
+            pd.display()
+        );
+        assert!(pf.is_dir(), "ProgramFiles must exist: {}", pf.display());
+        assert!(pd.is_dir(), "ProgramData must exist: {}", pd.display());
     }
 
     #[test]

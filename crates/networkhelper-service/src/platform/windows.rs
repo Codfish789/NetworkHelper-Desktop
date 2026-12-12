@@ -37,9 +37,39 @@ fn format_scm_error(err: &windows_service::Error) -> String {
     }
 }
 
+fn resolve_windows_system32_dir() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = vec![0u16; 512];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        let cand = PathBuf::from(OsString::from_wide(&buf[..len]));
+        if networkhelper_service_protocol::win_hardening::validate_local_disk_path(&cand).is_ok()
+            && networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(&cand)
+                .is_ok()
+        {
+            return cand;
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
 fn check_conflicting_tui_task() -> Result<(), String> {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let schtasks = PathBuf::from(root).join("System32").join("schtasks.exe");
+    let schtasks = resolve_windows_system32_dir().join("schtasks.exe");
+    if networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(&schtasks)
+        .is_err()
+        || networkhelper_service_protocol::win_hardening::is_reparse_point_if_exists(&schtasks)
+            .unwrap_or(true)
+    {
+        return Ok(());
+    }
+    if !std::fs::symlink_metadata(&schtasks)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
     if let Ok(out) = Command::new(schtasks)
         .args(["/Query", "/TN", "NetworkHelper-Core"])
         .output()
@@ -164,6 +194,18 @@ pub fn install_service(
     stop_existing_service(&manager)?;
 
     let (installed_svc, _manifest) = install_pinned_binaries(core_src, allowed_sid, allowed_uid)?;
+
+    networkhelper_service_protocol::win_hardening::verify_admin_write_protected(
+        &installed_svc,
+        true,
+    )
+    .map_err(|e| {
+        format!(
+            "refusing to register Windows service binary {}: {}",
+            installed_svc.display(),
+            e
+        )
+    })?;
 
     let svc_info = WinServiceInfo {
         name: OsString::from(SERVICE_NAME),
@@ -385,5 +427,18 @@ mod tests {
         let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
         assert!(is_service_marked_for_delete_error(&marked));
         assert!(!is_service_marked_for_delete_error(&denied));
+    }
+
+    #[test]
+    fn system32_dir_resolves_via_os_api_to_local_non_reparse_directory() {
+        let sys32 = resolve_windows_system32_dir();
+        assert!(
+            networkhelper_service_protocol::win_hardening::validate_local_disk_path(&sys32).is_ok()
+        );
+        assert!(
+            networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(&sys32)
+                .is_ok()
+        );
+        assert!(sys32.is_dir());
     }
 }

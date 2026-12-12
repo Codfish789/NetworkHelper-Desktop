@@ -861,7 +861,8 @@ pub async fn download_and_install_update(
         let svc_clone = state.service.clone();
         let core_clone = state.core.clone();
         tauri::async_runtime::spawn(async move {
-            // Keep UPDATE_IN_PROGRESS asserted through the delayed shutdown window until exit.
+            // Keep UPDATE_IN_PROGRESS and the read-locked verified installer handle alive
+            // through the delayed shutdown window until Desktop exits.
             let _busy_until_exit = exit_guard;
             tokio::time::sleep(Duration::from_millis(900)).await;
             let _ = svc_clone.stop_user_sidecar_graceful(&core_clone).await;

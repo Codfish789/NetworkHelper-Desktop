@@ -798,7 +798,59 @@ fn resolve_allowed_client_uid(
     }
 }
 
+fn is_safe_uninstall_file(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if networkhelper_service_protocol::win_hardening::validate_local_disk_path(path).is_err() {
+            return false;
+        }
+        if networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(path).is_err()
+        {
+            return false;
+        }
+        matches!(
+            networkhelper_service_protocol::win_hardening::verify_non_reparse_no_hardlink(path),
+            Ok(false)
+        )
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for anc in path.ancestors().skip(1) {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            let Ok(ameta) = std::fs::symlink_metadata(anc) else {
+                return false;
+            };
+            if ameta.file_type().is_symlink() {
+                let allowed_macos_root_link = cfg!(target_os = "macos") && ameta.uid() == 0;
+                if !allowed_macos_root_link {
+                    return false;
+                }
+            }
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        !meta.file_type().is_symlink() && meta.is_file() && meta.nlink() == 1
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    }
+}
+
 fn cleanup_stale_delayed_delete_files(install_dir: &Path) {
+    #[cfg(target_os = "windows")]
+    if networkhelper_service_protocol::win_hardening::validate_local_disk_path(install_dir).is_err()
+        || networkhelper_service_protocol::win_hardening::verify_no_reparse_ancestors(install_dir)
+            .is_err()
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(install_dir) else {
         return;
     };
@@ -806,7 +858,10 @@ fn cleanup_stale_delayed_delete_files(install_dir: &Path) {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.contains(".del.") {
-            let _ = std::fs::remove_file(entry.path());
+            let candidate = entry.path();
+            if is_safe_uninstall_file(&candidate) {
+                let _ = std::fs::remove_file(candidate);
+            }
         }
     }
 }
@@ -814,7 +869,9 @@ fn cleanup_stale_delayed_delete_files(install_dir: &Path) {
 /// Removes installed service manifest and pinned binaries on uninstall while preserving user `data_dir`.
 pub fn cleanup_installed_artifacts() {
     let mp = manifest_path();
-    let _ = std::fs::remove_file(&mp);
+    if is_safe_uninstall_file(&mp) {
+        let _ = std::fs::remove_file(&mp);
+    }
 
     let install_dir = default_install_bin_dir();
     let core_name = if cfg!(target_os = "windows") {
@@ -827,11 +884,14 @@ pub fn cleanup_installed_artifacts() {
     } else {
         "networkhelper-service"
     };
-    let _ = std::fs::remove_file(install_dir.join(core_name));
+    let core_path = install_dir.join(core_name);
+    if is_safe_uninstall_file(&core_path) {
+        let _ = std::fs::remove_file(&core_path);
+    }
     let svc_path = install_dir.join(svc_name);
-    if std::fs::remove_file(&svc_path).is_err() {
+    if is_safe_uninstall_file(&svc_path) && std::fs::remove_file(&svc_path).is_err() {
         #[cfg(target_os = "windows")]
-        if svc_path.exists() {
+        if is_safe_uninstall_file(&svc_path) {
             // Rename the running binary to a unique `.del.<pid>` sibling BEFORE scheduling
             // reboot deletion so reinstalling before reboot is never bricked on next boot.
             let _ = crate::security::win::rename_and_schedule_delete_on_reboot(&svc_path);
@@ -1039,5 +1099,36 @@ mod tests {
         assert!(fail_res.is_err());
         assert_eq!(fail_attempts.get(), 2);
         assert_eq!(std::fs::read(&dst).unwrap(), b"new-binary");
+    }
+
+    #[test]
+    fn is_safe_uninstall_file_accepts_regular_files_and_rejects_hardlinks_and_dirs() {
+        let dir = std::env::temp_dir().join(format!(
+            "nh-manifest-uninstall-safety-{}",
+            std::process::id()
+        ));
+        let _guard = TempDirCleanup(dir.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("networkhelper-core.exe");
+        std::fs::write(&regular, b"bin").unwrap();
+        assert!(is_safe_uninstall_file(&regular));
+        assert!(!is_safe_uninstall_file(&dir));
+
+        let victim = dir.join("victim.dat");
+        let hardlink = dir.join("networkhelper-service.exe.del.1");
+        std::fs::write(&victim, b"important").unwrap();
+        if std::fs::hard_link(&victim, &hardlink).is_ok() {
+            assert!(
+                !is_safe_uninstall_file(&hardlink),
+                "hardlinked artifact must be refused before deletion"
+            );
+            cleanup_stale_delayed_delete_files(&dir);
+            assert!(
+                hardlink.exists(),
+                "cleanup_stale_delayed_delete_files must NOT delete hardlinked files"
+            );
+        }
     }
 }
