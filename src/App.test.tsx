@@ -246,13 +246,13 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByText("Not Enabled")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Start" }));
 
-    expect(screen.getByText("Activated")).toBeInTheDocument();
+    expect(await screen.findByText("Activated")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Stop" }));
-    expect(screen.getByText("Not Enabled")).toBeInTheDocument();
+    expect(await screen.findByText("Not Enabled")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
   });
 
@@ -297,18 +297,22 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     // Switch to Hosts Optimize so SNI Proxy can be stopped, then remove cert trust
-    await user.click(screen.getByRole("tab", { name: "Hosts Optimize" }));
+    const hostsOptTab = screen.getByRole("tab", { name: "Hosts Optimize" });
+    await user.click(hostsOptTab);
+    await vi.waitFor(() => expect(hostsOptTab).toHaveAttribute("aria-selected", "true"));
     await user.click(screen.getByRole("button", { name: "Proxy" }));
     await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
-    expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
-      "aria-checked",
-      "false",
+    await vi.waitFor(() =>
+      expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
+        "aria-checked",
+        "false",
+      ),
     );
 
     await user.click(screen.getByRole("button", { name: "Remove" }));
     const removeDialog = screen.getByRole("dialog");
     await user.click(within(removeDialog).getByRole("button", { name: "Remove" }));
-    expect(screen.getByText("Not Trusted")).toBeInTheDocument();
+    expect(await screen.findByText("Not Trusted")).toBeInTheDocument();
 
     // Turning SNI Proxy on without trusted cert opens the certificate prompt
     await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
@@ -326,7 +330,7 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
     const confirmCertDialog = screen.getByRole("dialog");
     await user.click(within(confirmCertDialog).getByRole("button", { name: "Install & Enable" }));
-    expect(screen.getByText("Trusted")).toBeInTheDocument();
+    expect(await screen.findByText("Trusted")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
       "aria-checked",
       "true",
@@ -383,7 +387,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Toggling Persist to Disk updates demo state to Disk logging disabled
     await user.click(screen.getByRole("switch", { name: "Persist to Disk" }));
-    expect(screen.getByText("Disk logging disabled")).toBeInTheDocument();
+    expect(await screen.findByText("Disk logging disabled")).toBeInTheDocument();
 
     // Switch Log Source to Desktop -> displays desktop diagnostics and hides Core verbosity/Clear
     const sourceTabs = screen.getByRole("tablist", { name: "Log Source" });
@@ -627,7 +631,7 @@ describe("NetworkHelper Desktop UI", () => {
     await user.clear(portInput);
     await user.type(portInput, "8443");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
 
     // 2. CopyButton disabled when empty and does NOT claim "Copied" on clipboard write failure
     const failingClipboard = {
