@@ -13,7 +13,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_STYLES: Record<ButtonVariant, string> = {
   primary:
-    "nh-btn-sheen bg-[var(--primary)] text-[var(--primary-fg)] hover:bg-[var(--primary-hover)] hover:-translate-y-[0.5px] shadow-[0_2px_6px_rgba(37,99,235,0.22)] hover:shadow-[0_4px_12px_rgba(37,99,235,0.3)] disabled:bg-[var(--surface-active)] disabled:text-[var(--muted)] disabled:shadow-none disabled:translate-y-0 disabled:opacity-100",
+    "nh-btn-sheen bg-[var(--primary)] text-[var(--primary-fg)] hover:bg-[var(--primary-hover)] hover:-translate-y-[0.5px] shadow-[0_2px_6px_var(--primary-shadow)] hover:shadow-[0_4px_12px_var(--primary-shadow)] disabled:bg-[var(--surface-active)] disabled:text-[var(--muted)] disabled:shadow-none disabled:translate-y-0 disabled:opacity-100",
   secondary:
     "bg-[var(--surface)] text-[var(--text)] border border-[var(--border)] hover:bg-[var(--surface-hover)] hover:border-[var(--border-strong)]",
   ghost: "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]",

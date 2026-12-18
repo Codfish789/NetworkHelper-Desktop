@@ -1,13 +1,36 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowDownToLine, Loader2, Play, RefreshCw, Square, Zap } from "lucide-react";
-import type {
-  AccentPreset,
-  CoreSnapshot,
-  ThemePreference,
-  UpdateCheckResult,
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ChevronDown,
+  ChevronRight,
+  Loader2,
+  Play,
+  RefreshCw,
+  Square,
+  Undo2,
+  Zap,
+} from "lucide-react";
+import {
+  DEFAULT_DESKTOP_PREFERENCES,
+  type AccentPreset,
+  type CoreSnapshot,
+  type DesktopLogLevel,
+  type DesktopPreferences,
+  type PreferFamily,
+  type ThemePreference,
+  type UpdateCheckResult,
 } from "../types/api";
 import { SUPPORTED_LOCALES, useI18n, type LocaleCode, type TranslationKey } from "../i18n";
-import { Badge, Button, Card, SegmentedControl, SettingRow, Switch } from "../components/ui";
+import {
+  Badge,
+  Button,
+  Card,
+  CopyButton,
+  SegmentedControl,
+  SettingRow,
+  Switch,
+} from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import {
   formatShortTime,
@@ -18,17 +41,26 @@ import {
   IP_UPDATE_MIN_ATTEMPTS,
   IP_UPDATE_MIN_BACKOFF_SEC,
   IP_UPDATE_MIN_INTERVAL_SEC,
+  LOG_MAX_BACKUPS,
+  LOG_MAX_FILE_MB,
+  LOG_MIN_BACKUPS,
+  LOG_MIN_FILE_MB,
+  PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC,
+  PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC,
   SCHEDULER_MAX_INTERVAL_SEC,
   SPEED_TEST_MAX_INTERVAL_SEC,
   SPEED_TEST_MIN_INTERVAL_SEC,
+  validateAdvancedSettingsDraft,
   validateIpAutoUpdateDraft,
   validateSchedulerDraft,
   validateSpeedTestDraft,
 } from "../utils/validation";
 import {
+  extractAdvancedSettings,
   extractIpAutoUpdateSettings,
   extractSchedulerSettings,
   extractSpeedTestSettings,
+  type AdvancedSettingsValues,
   type ConfigGroupSubmission,
   type ConfigSaveResult,
   type IpAutoUpdateSettingsValues,
@@ -56,7 +88,14 @@ interface SettingsPageProps {
   onSaveIpUpdate: (
     submission: ConfigGroupSubmission<IpAutoUpdateSettingsValues>,
   ) => Promise<ConfigSaveResult<IpAutoUpdateSettingsValues> | void>;
+  onToggleIpUpdateRuntime?: (start: boolean) => Promise<void>;
   onRunIpUpdateNow: () => Promise<void>;
+  onSaveAdvanced?: (
+    submission: ConfigGroupSubmission<AdvancedSettingsValues>,
+  ) => Promise<ConfigSaveResult<AdvancedSettingsValues> | void>;
+  desktopPrefs?: DesktopPreferences;
+  onChangeDesktopPrefs?: (next: DesktopPreferences) => Promise<void>;
+  onChangeDesktopLogLevel?: (level: DesktopLogLevel) => Promise<void>;
   appVersion: string;
   updateChecking: boolean;
   updateInstalling: boolean;
@@ -65,6 +104,7 @@ interface SettingsPageProps {
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
   onCheckUpdates: () => void;
   onOpenUpdateDownload: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const ACCENT_SWATCHES: { id: AccentPreset; color: string; labelKey: TranslationKey }[] = [
@@ -95,6 +135,18 @@ const IP_FIELD_LABELS: Record<keyof IpAutoUpdateSettingsValues, TranslationKey> 
   applyOnUpdate: "settings.ipUpdateApply",
 };
 
+const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
+  refreshOnStartup: "settings.advRefreshOnStartup",
+  refreshCloudflarePool: "settings.advRefreshCloudflarePool",
+  customFeedUrls: "settings.advCustomFeedUrls",
+  preferFamily: "settings.advPreferFamily",
+  logMaxFileMB: "settings.advLogMaxFileMB",
+  logMaxBackups: "settings.advLogMaxBackups",
+  proxyResponseHeaderTimeoutSec: "settings.advResponseHeaderTimeout",
+  dnsServerEnabled: "settings.advDnsServerTitle",
+  dnsServerListen: "settings.advDnsServerListen",
+};
+
 export function SettingsPage({
   snapshot,
   jobBusy = false,
@@ -109,7 +161,12 @@ export function SettingsPage({
   onSaveSpeedTest,
   onRunSpeedTestNow,
   onSaveIpUpdate,
+  onToggleIpUpdateRuntime,
   onRunIpUpdateNow,
+  onSaveAdvanced,
+  desktopPrefs = DEFAULT_DESKTOP_PREFERENCES,
+  onChangeDesktopPrefs,
+  onChangeDesktopLogLevel,
   appVersion,
   updateChecking,
   updateInstalling,
@@ -118,6 +175,7 @@ export function SettingsPage({
   onChangeAutoInstallUpdates,
   onCheckUpdates,
   onOpenUpdateDownload,
+  onDirtyChange,
 }: SettingsPageProps) {
   const { t } = useI18n();
 
@@ -175,11 +233,40 @@ export function SettingsPage({
   const [ipApply, setIpApply] = useState(() => ipBaseValues.applyOnUpdate);
   const [ipDirty, setIpDirty] = useState(false);
   const [savingIp, setSavingIp] = useState(false);
+  const [togglingIpRuntime, setTogglingIpRuntime] = useState(false);
   const [runningIp, setRunningIp] = useState(false);
   const [ipError, setIpError] = useState<string | null>(null);
   const [ipConflictFields, setIpConflictFields] = useState<(keyof IpAutoUpdateSettingsValues)[]>(
     [],
   );
+
+  // Collapsible Advanced Settings draft state
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [aboutPathsOpen, setAboutPathsOpen] = useState(false);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [advBaseVersion, setAdvBaseVersion] = useState(snapshot.configVersion);
+  const [advBaseValues, setAdvBaseValues] = useState<AdvancedSettingsValues>(() =>
+    extractAdvancedSettings(snapshot),
+  );
+  const [advRefreshStartup, setAdvRefreshStartup] = useState(() => advBaseValues.refreshOnStartup);
+  const [advRefreshCf, setAdvRefreshCf] = useState(() => advBaseValues.refreshCloudflarePool);
+  const [advFeedUrlsText, setAdvFeedUrlsText] = useState(() =>
+    advBaseValues.customFeedUrls.join("\n"),
+  );
+  const [advPreferFamily, setAdvPreferFamily] = useState<PreferFamily>(
+    () => advBaseValues.preferFamily,
+  );
+  const [advLogMaxMB, setAdvLogMaxMB] = useState(() => String(advBaseValues.logMaxFileMB));
+  const [advLogBackups, setAdvLogBackups] = useState(() => String(advBaseValues.logMaxBackups));
+  const [advHeaderTimeout, setAdvHeaderTimeout] = useState(() =>
+    String(advBaseValues.proxyResponseHeaderTimeoutSec),
+  );
+  const [advDnsEnabled, setAdvDnsEnabled] = useState(() => advBaseValues.dnsServerEnabled);
+  const [advDnsListen, setAdvDnsListen] = useState(() => advBaseValues.dnsServerListen);
+  const [advDirty, setAdvDirty] = useState(false);
+  const [savingAdv, setSavingAdv] = useState(false);
+  const [advError, setAdvError] = useState<string | null>(null);
+  const [advConflictFields, setAdvConflictFields] = useState<(keyof AdvancedSettingsValues)[]>([]);
 
   useEffect(() => {
     if (!schedDirty) {
@@ -223,14 +310,41 @@ export function SettingsPage({
     }
   }, [ipDirty, snapshot]);
 
+  useEffect(() => {
+    if (!advDirty) {
+      const next = extractAdvancedSettings(snapshot);
+      setAdvBaseVersion(snapshot.configVersion);
+      setAdvBaseValues(next);
+      setAdvRefreshStartup(next.refreshOnStartup);
+      setAdvRefreshCf(next.refreshCloudflarePool);
+      setAdvFeedUrlsText(next.customFeedUrls.join("\n"));
+      setAdvPreferFamily(next.preferFamily);
+      setAdvLogMaxMB(String(next.logMaxFileMB));
+      setAdvLogBackups(String(next.logMaxBackups));
+      setAdvHeaderTimeout(String(next.proxyResponseHeaderTimeoutSec));
+      setAdvDnsEnabled(next.dnsServerEnabled);
+      setAdvDnsListen(next.dnsServerListen);
+      setAdvError(null);
+      setAdvConflictFields([]);
+    }
+  }, [advDirty, snapshot]);
+
+  const anyDirty = schedDirty || speedDirty || ipDirty || advDirty;
+  useEffect(() => {
+    onDirtyChange?.(anyDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [anyDirty, onDirtyChange]);
+
   const currentSavedSched = extractSchedulerSettings(snapshot);
   const hasSchedRuntimeOverride =
     snapshot.scheduler.running &&
     (snapshot.scheduler.refreshIntervalSec !== currentSavedSched.refreshIntervalSec ||
       snapshot.scheduler.healthCheckSec !== currentSavedSched.healthCheckSec);
 
-  const speedLastRun = formatShortTime(speedCfg?.lastRunAt);
-  const speedNextRun = formatShortTime(speedCfg?.nextRunAt);
+  const speedLastRun = formatShortTime(speedCfg?.lastRunAt, locale);
+  const speedNextRun = formatShortTime(speedCfg?.nextRunAt, locale);
   const hasSpeedMetrics =
     (typeof speedCfg?.lastAvgKBps === "number" && speedCfg.lastAvgKBps > 0) ||
     (typeof speedCfg?.lastMaxKBps === "number" && speedCfg.lastMaxKBps > 0);
@@ -309,6 +423,117 @@ export function SettingsPage({
         </Card>
       </section>
 
+      {/* Desktop Preferences */}
+      <section className="space-y-2">
+        <h2 className="px-1 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+          {t("settings.sectionDesktop")}
+        </h2>
+        <Card className="overflow-hidden">
+          <SettingRow
+            title={t("settings.prefAutostart")}
+            description={t("settings.prefAutostartDesc")}
+          >
+            <Switch
+              checked={desktopPrefs.autostart}
+              disabled={savingPrefs || !onChangeDesktopPrefs}
+              label={t("settings.prefAutostart")}
+              onChange={async (checked) => {
+                if (!onChangeDesktopPrefs) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopPrefs({ ...desktopPrefs, autostart: checked });
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t("settings.prefStartMinimized")}
+            description={t("settings.prefStartMinimizedDesc")}
+          >
+            <Switch
+              checked={desktopPrefs.startMinimized}
+              disabled={savingPrefs || !onChangeDesktopPrefs}
+              label={t("settings.prefStartMinimized")}
+              onChange={async (checked) => {
+                if (!onChangeDesktopPrefs) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopPrefs({ ...desktopPrefs, startMinimized: checked });
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t("settings.prefCloseToTray")}
+            description={t("settings.prefCloseToTrayDesc")}
+          >
+            <Switch
+              checked={desktopPrefs.closeToTray}
+              disabled={savingPrefs || !onChangeDesktopPrefs}
+              label={t("settings.prefCloseToTray")}
+              onChange={async (checked) => {
+                if (!onChangeDesktopPrefs) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopPrefs({ ...desktopPrefs, closeToTray: checked });
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t("settings.prefAutoCheckUpdates")}
+            description={t("settings.prefAutoCheckUpdatesDesc")}
+          >
+            <Switch
+              checked={desktopPrefs.autoCheckUpdates}
+              disabled={savingPrefs || !onChangeDesktopPrefs}
+              label={t("settings.prefAutoCheckUpdates")}
+              onChange={async (checked) => {
+                if (!onChangeDesktopPrefs) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopPrefs({ ...desktopPrefs, autoCheckUpdates: checked });
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t("settings.prefLogLevel")}
+            description={t("settings.prefLogLevelDesc")}
+          >
+            <select
+              aria-label={t("settings.prefLogLevel")}
+              disabled={savingPrefs || !onChangeDesktopLogLevel}
+              value={desktopPrefs.logLevel}
+              onChange={async (e) => {
+                if (!onChangeDesktopLogLevel) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopLogLevel(e.target.value as DesktopLogLevel);
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+              className="px-3 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] cursor-pointer disabled:opacity-50"
+            >
+              {(["error", "warn", "info", "debug", "trace"] as const).map((lv) => (
+                <option key={lv} value={lv}>
+                  {lv.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </SettingRow>
+        </Card>
+      </section>
+
       {/* Automation */}
       <section className="space-y-2">
         <h2 className="px-1 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--muted)]">
@@ -362,7 +587,7 @@ export function SettingsPage({
               <span>{t("settings.schedAutoStart")}</span>
               <Switch
                 checked={schedAutoStart}
-                label={t("settings.schedTitle")}
+                label={t("settings.schedAutoStart")}
                 onChange={(v) => {
                   setSchedAutoStart(v);
                   setSchedDirty(true);
@@ -411,9 +636,20 @@ export function SettingsPage({
 
               <div className="flex items-center gap-2">
                 {schedDirty && (
-                  <Badge tone="warn" className="nh-chip-in">
-                    {t("settings.unsavedChanges")}
-                  </Badge>
+                  <>
+                    <Badge tone="warn" className="nh-chip-in">
+                      {t("settings.unsavedChanges")}
+                    </Badge>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<Undo2 className="w-3.5 h-3.5" />}
+                      disabled={savingSched}
+                      onClick={() => setSchedDirty(false)}
+                    >
+                      {t("common.discard")}
+                    </Button>
+                  </>
                 )}
                 <Button
                   variant="primary"
@@ -495,7 +731,7 @@ export function SettingsPage({
             {schedError && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">{schedError}</span>
@@ -505,7 +741,7 @@ export function SettingsPage({
             {schedConflictFields.length > 0 && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">
@@ -608,7 +844,7 @@ export function SettingsPage({
                 {speedCfg?.lastError && (
                   <div
                     role="alert"
-                    className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+                    className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
                   >
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                     <span className="leading-snug break-words">{speedCfg.lastError}</span>
@@ -620,7 +856,7 @@ export function SettingsPage({
             {speedError && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">{speedError}</span>
@@ -630,7 +866,7 @@ export function SettingsPage({
             {speedConflictFields.length > 0 && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">
@@ -643,9 +879,20 @@ export function SettingsPage({
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
               {speedDirty && (
-                <Badge tone="warn" className="nh-chip-in">
-                  {t("settings.unsavedChanges")}
-                </Badge>
+                <>
+                  <Badge tone="warn" className="nh-chip-in">
+                    {t("settings.unsavedChanges")}
+                  </Badge>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Undo2 className="w-3.5 h-3.5" />}
+                    disabled={savingSpeed}
+                    onClick={() => setSpeedDirty(false)}
+                  >
+                    {t("common.discard")}
+                  </Button>
+                </>
               )}
               <Button
                 variant="primary"
@@ -717,6 +964,39 @@ export function SettingsPage({
         {/* IP Auto-Update */}
         <Card className="overflow-hidden">
           <SettingRow title={t("settings.ipUpdateTitle")} description={t("settings.ipUpdateDesc")}>
+            <Badge tone={snapshot.ipAutoUpdate?.running ? "success" : "neutral"} dot>
+              {snapshot.ipAutoUpdate?.running ? t("common.active") : t("common.paused")}
+            </Badge>
+            {onToggleIpUpdateRuntime && (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={`${t("settings.ipUpdateTitle")} ${
+                  snapshot.ipAutoUpdate?.running ? t("settings.schedStop") : t("settings.schedStart")
+                }`}
+                icon={
+                  snapshot.ipAutoUpdate?.running ? (
+                    <Square className="w-3 h-3" />
+                  ) : (
+                    <Play className="w-3 h-3" />
+                  )
+                }
+                loading={togglingIpRuntime}
+                disabled={savingIp}
+                onClick={async () => {
+                  setTogglingIpRuntime(true);
+                  try {
+                    await onToggleIpUpdateRuntime(!snapshot.ipAutoUpdate?.running);
+                  } catch {
+                    // toast shown by controller
+                  } finally {
+                    setTogglingIpRuntime(false);
+                  }
+                }}
+              >
+                {snapshot.ipAutoUpdate?.running ? t("settings.schedStop") : t("settings.schedStart")}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -829,7 +1109,7 @@ export function SettingsPage({
             {ipError && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">{ipError}</span>
@@ -839,7 +1119,7 @@ export function SettingsPage({
             {ipConflictFields.length > 0 && (
               <div
                 role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+                className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">
@@ -852,9 +1132,20 @@ export function SettingsPage({
 
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
               {ipDirty && (
-                <Badge tone="warn" className="nh-chip-in">
-                  {t("settings.unsavedChanges")}
-                </Badge>
+                <>
+                  <Badge tone="warn" className="nh-chip-in">
+                    {t("settings.unsavedChanges")}
+                  </Badge>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<Undo2 className="w-3.5 h-3.5" />}
+                    disabled={savingIp}
+                    onClick={() => setIpDirty(false)}
+                  >
+                    {t("common.discard")}
+                  </Button>
+                </>
               )}
               <Button
                 variant="primary"
@@ -936,6 +1227,318 @@ export function SettingsPage({
         </Card>
       </section>
 
+      {/* Collapsible Advanced Settings */}
+      {onSaveAdvanced && (
+        <section className="space-y-2">
+          <Card className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+            >
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text)]">
+                  {t("settings.sectionAdvanced")}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                  {t("settings.sectionAdvancedDesc")}
+                </div>
+              </div>
+              {advancedOpen ? (
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              )}
+            </button>
+
+            {advancedOpen && (
+              <div className="border-t border-[var(--divider)]">
+                <SettingRow
+                  title={t("settings.advRefreshOnStartup")}
+                  description={t("settings.advRefreshOnStartupDesc")}
+                >
+                  <Switch
+                    checked={advRefreshStartup}
+                    label={t("settings.advRefreshOnStartup")}
+                    onChange={(v) => {
+                      setAdvRefreshStartup(v);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title={t("settings.advRefreshCloudflarePool")}
+                  description={t("settings.advRefreshCloudflarePoolDesc")}
+                >
+                  <Switch
+                    checked={advRefreshCf}
+                    label={t("settings.advRefreshCloudflarePool")}
+                    onChange={(v) => {
+                      setAdvRefreshCf(v);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title={t("settings.advPreferFamily")}
+                  description={t("settings.advPreferFamilyDesc")}
+                >
+                  <select
+                    aria-label={t("settings.advPreferFamily")}
+                    value={advPreferFamily}
+                    onChange={(e) => {
+                      setAdvPreferFamily(e.target.value as PreferFamily);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] cursor-pointer"
+                  >
+                    <option value="dual">{t("settings.familyDual")}</option>
+                    <option value="ipv4">{t("settings.familyIpv4")}</option>
+                    <option value="ipv6">{t("settings.familyIpv6")}</option>
+                    <option value="ipv4_only">{t("settings.familyIpv4Only")}</option>
+                    <option value="ipv6_only">{t("settings.familyIpv6Only")}</option>
+                  </select>
+                </SettingRow>
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] space-y-2">
+                  <label className="block space-y-1">
+                    <span className="text-[12.5px] font-medium text-[var(--text)]">
+                      {t("settings.advCustomFeedUrls")}
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={advFeedUrlsText}
+                      onChange={(e) => {
+                        setAdvFeedUrlsText(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder="https://example.com/ips.txt"
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] resize-y"
+                    />
+                  </label>
+                </div>
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] flex flex-wrap items-center gap-x-5 gap-y-2.5 text-[12px] text-[var(--text-secondary)]">
+                  <label className="flex items-center gap-2">
+                    <span>{t("settings.advLogMaxFileMB")}</span>
+                    <input
+                      type="number"
+                      min={LOG_MIN_FILE_MB}
+                      max={LOG_MAX_FILE_MB}
+                      step={1}
+                      value={advLogMaxMB}
+                      onChange={(e) => {
+                        setAdvLogMaxMB(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      className={inputClass}
+                    />
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <span>{t("settings.advLogMaxBackups")}</span>
+                    <input
+                      type="number"
+                      min={LOG_MIN_BACKUPS}
+                      max={LOG_MAX_BACKUPS}
+                      step={1}
+                      value={advLogBackups}
+                      onChange={(e) => {
+                        setAdvLogBackups(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      className={inputClass}
+                    />
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <span>{t("settings.advResponseHeaderTimeout")}</span>
+                    <input
+                      type="number"
+                      min={PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC}
+                      max={PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC}
+                      step={1}
+                      value={advHeaderTimeout}
+                      onChange={(e) => {
+                        setAdvHeaderTimeout(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      className={inputClass}
+                    />
+                  </label>
+                </div>
+                <SettingRow
+                  title={t("settings.advDnsServerTitle")}
+                  description={t("settings.advDnsServerDesc")}
+                >
+                  <Switch
+                    checked={advDnsEnabled}
+                    label={t("settings.advDnsServerTitle")}
+                    onChange={(v) => {
+                      setAdvDnsEnabled(v);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                  />
+                </SettingRow>
+                <div className="px-5 py-3 bg-[var(--surface-subtle)] border-b border-[var(--divider)] space-y-2">
+                  <label className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
+                    <span>{t("settings.advDnsServerListen")}</span>
+                    <input
+                      value={advDnsListen}
+                      onChange={(e) => {
+                        setAdvDnsListen(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder="127.0.0.1:53"
+                      className="w-44 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)]"
+                    />
+                  </label>
+                  {snapshot.dnsServer && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)] tabular-nums select-text">
+                      <Badge tone={snapshot.dnsServer.running ? "success" : "neutral"} dot>
+                        {snapshot.dnsServer.running ? t("common.active") : t("common.off")}
+                      </Badge>
+                      <span className="font-mono">{snapshot.dnsServer.listen}</span>
+                      <span>
+                        {t("settings.advDnsServerStats", {
+                          queries: snapshot.dnsServer.queries,
+                          hits: snapshot.dnsServer.ruleHits,
+                        })}
+                      </span>
+                      {snapshot.dnsServer.lastError && (
+                        <span role="alert" className="text-[var(--danger)] break-words">
+                          {snapshot.dnsServer.lastError}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="px-5 py-3 bg-[var(--surface-subtle)] space-y-2.5">
+                  {advError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2 select-text"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="leading-snug break-words">{advError}</span>
+                    </div>
+                  )}
+                  {advConflictFields.length > 0 && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="leading-snug break-words">
+                        {t("settings.conflictWarning", {
+                          fields: formatFieldList(advConflictFields, ADV_FIELD_LABELS),
+                        })}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    {advDirty && (
+                      <>
+                        <Badge tone="warn" className="nh-chip-in">
+                          {t("settings.unsavedChanges")}
+                        </Badge>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon={<Undo2 className="w-3.5 h-3.5" />}
+                          disabled={savingAdv}
+                          onClick={() => setAdvDirty(false)}
+                        >
+                          {t("common.discard")}
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!advDirty}
+                      loading={savingAdv}
+                      onClick={async () => {
+                        const validated = validateAdvancedSettingsDraft({
+                          logMaxFileMBDraft: advLogMaxMB,
+                          logMaxBackupsDraft: advLogBackups,
+                          responseHeaderTimeoutSecDraft: advHeaderTimeout,
+                          dnsServerEnabled: advDnsEnabled,
+                          dnsServerListen: advDnsListen,
+                          customFeedUrlsText: advFeedUrlsText,
+                        });
+                        if (!validated.ok) {
+                          setAdvError(t(validated.errorKey));
+                          return;
+                        }
+                        setAdvError(null);
+                        setSavingAdv(true);
+                        try {
+                          const result = await onSaveAdvanced({
+                            baseVersion: advBaseVersion,
+                            baseValues: advBaseValues,
+                            draftValues: {
+                              refreshOnStartup: advRefreshStartup,
+                              refreshCloudflarePool: advRefreshCf,
+                              customFeedUrls: validated.values.customFeedUrls,
+                              preferFamily: advPreferFamily,
+                              logMaxFileMB: validated.values.logMaxFileMB,
+                              logMaxBackups: validated.values.logMaxBackups,
+                              proxyResponseHeaderTimeoutSec:
+                                validated.values.proxyResponseHeaderTimeoutSec,
+                              dnsServerEnabled: advDnsEnabled,
+                              dnsServerListen: validated.values.dnsServerListen,
+                            },
+                          });
+                          if (result?.status === "conflict") {
+                            setAdvBaseVersion(result.baseVersion);
+                            setAdvBaseValues(result.baseValues);
+                            setAdvRefreshStartup(result.mergedDraft.refreshOnStartup);
+                            setAdvRefreshCf(result.mergedDraft.refreshCloudflarePool);
+                            setAdvFeedUrlsText(result.mergedDraft.customFeedUrls.join("\n"));
+                            setAdvPreferFamily(result.mergedDraft.preferFamily);
+                            setAdvLogMaxMB(String(result.mergedDraft.logMaxFileMB));
+                            setAdvLogBackups(String(result.mergedDraft.logMaxBackups));
+                            setAdvHeaderTimeout(
+                              String(result.mergedDraft.proxyResponseHeaderTimeoutSec),
+                            );
+                            setAdvDnsEnabled(result.mergedDraft.dnsServerEnabled);
+                            setAdvDnsListen(result.mergedDraft.dnsServerListen);
+                            setAdvConflictFields(result.conflictingFields);
+                            setAdvDirty(true);
+                          } else if (result?.status === "saved") {
+                            setAdvBaseVersion(result.version);
+                            setAdvBaseValues(result.values);
+                            setAdvConflictFields([]);
+                            setAdvDirty(false);
+                          } else {
+                            setAdvConflictFields([]);
+                            setAdvDirty(false);
+                          }
+                        } catch {
+                          // retain dirty state
+                        } finally {
+                          setSavingAdv(false);
+                        }
+                      }}
+                    >
+                      {t("common.save")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Card>
+        </section>
+      )}
+
       {/* Software Updates */}
       <section className="space-y-2">
         <h2 className="px-1 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--muted)]">
@@ -946,8 +1549,14 @@ export function SettingsPage({
             title={`NetworkHelper Desktop v${appVersion}`}
             description={
               updateInfo?.checkedAt
-                ? `${t("update.lastChecked", { time: formatShortTime(updateInfo.checkedAt) })} · ${t("update.autoCheckHint")}`
-                : t("update.autoCheckHint")
+                ? `${t("update.lastChecked", { time: formatShortTime(updateInfo.checkedAt, locale) })} · ${
+                    desktopPrefs.autoCheckUpdates
+                      ? t("update.autoCheckHint")
+                      : t("update.autoCheckPausedHint")
+                  }`
+                : desktopPrefs.autoCheckUpdates
+                  ? t("update.autoCheckHint")
+                  : t("update.autoCheckPausedHint")
             }
           >
             {updateChecking ? (
@@ -1008,26 +1617,85 @@ export function SettingsPage({
         <h2 className="px-1 text-[11.5px] font-semibold uppercase tracking-wider text-[var(--muted)]">
           {t("settings.sectionAbout")}
         </h2>
-        <Card className="p-5 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-center gap-3.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shrink-0 transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] hover:scale-105 hover:rotate-3">
-              <Zap className="w-5 h-5" strokeWidth={2.2} />
+        <Card className="overflow-hidden">
+          <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shrink-0 transition-transform duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] hover:scale-105 hover:rotate-3">
+                <Zap className="w-5 h-5" strokeWidth={2.2} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[14px] font-semibold text-[var(--text)]">
+                  NetworkHelper Desktop
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                  {t("settings.aboutDesc")}
+                </div>
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="text-[14px] font-semibold text-[var(--text)]">
-                NetworkHelper Desktop
-              </div>
-              <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
-                {t("settings.aboutDesc")}
-              </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Badge tone="neutral">
+                {t("settings.versionLabel")} v{appVersion}
+              </Badge>
+              {snapshot.info?.version && (
+                <Badge tone="neutral">
+                  {t("settings.coreVersionLabel")} v{snapshot.info.version}
+                </Badge>
+              )}
+              {snapshot.info?.mode && <Badge tone="neutral">{snapshot.info.mode}</Badge>}
+              <Badge tone="primary">{t("settings.licenseLabel")}: GPLv3</Badge>
             </div>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <Badge tone="neutral">
-              {t("settings.versionLabel")} v{appVersion}
-            </Badge>
-            <Badge tone="primary">{t("settings.licenseLabel")}: GPLv3</Badge>
-          </div>
+          {snapshot.info?.paths && (
+            <div className="border-t border-[var(--divider)] bg-[var(--surface-subtle)] px-5 py-3 space-y-2">
+              <button
+                type="button"
+                aria-expanded={aboutPathsOpen}
+                onClick={() => setAboutPathsOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
+              >
+                {aboutPathsOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                {t("settings.aboutPathsToggle")}
+              </button>
+              {aboutPathsOpen && (
+                <div className="space-y-1.5 text-[11.5px] select-text">
+                  {(
+                    [
+                      ["Data", snapshot.info.paths.dataDir],
+                      ["Config", snapshot.info.paths.configFile],
+                      ["Rules", snapshot.info.paths.rulesFile],
+                      ["State", snapshot.info.paths.stateFile],
+                      ["CA", snapshot.info.paths.caDir],
+                      ["Hosts", snapshot.info.paths.hostsFile],
+                      ["IPC", snapshot.info.paths.ipcAddress],
+                    ] as const
+                  )
+                    .filter(([, val]) => Boolean(val))
+                    .map(([label, val]) => (
+                      <div
+                        key={label}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1 rounded bg-[var(--bg)] border border-[var(--divider)]"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span className="text-[var(--muted)] w-12 shrink-0">{label}</span>
+                          <span className="font-mono text-[11px] text-[var(--text)] truncate" title={val}>
+                            {val}
+                          </span>
+                        </div>
+                        <CopyButton
+                          text={val!}
+                          label={t("common.copy")}
+                          copiedLabel={t("common.copied")}
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
         </Card>
       </section>
     </PageShell>

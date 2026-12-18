@@ -11,13 +11,37 @@ case "${1:-remove}" in
     ;;
 esac
 
-PINNED_SVC="/usr/libexec/networkhelper/networkhelper-service"
-FALLBACK_SVC="/usr/bin/networkhelper-service"
+SVC_BIN=""
+for candidate in \
+  /usr/libexec/networkhelper/networkhelper-service \
+  /usr/bin/networkhelper-service \
+  /usr/lib/networkhelper-desktop/networkhelper-service
+do
+  if [ -f "$candidate" ] && [ ! -L "$candidate" ] && [ -x "$candidate" ]; then
+    SVC_BIN="$candidate"
+    break
+  fi
+done
 
-if [ -f "$PINNED_SVC" ] && [ ! -L "$PINNED_SVC" ]; then
-  "$PINNED_SVC" uninstall || true
-elif [ -f "$FALLBACK_SVC" ] && [ ! -L "$FALLBACK_SVC" ]; then
-  "$FALLBACK_SVC" uninstall || true
+UNIT_FILE="/etc/systemd/system/networkhelper-service.service"
+if [ -n "$SVC_BIN" ]; then
+  "$SVC_BIN" uninstall || true
+elif [ -e "$UNIT_FILE" ] || [ -L "$UNIT_FILE" ]; then
+  SYSTEMCTL=""
+  if [ -x /usr/bin/systemctl ]; then
+    SYSTEMCTL="/usr/bin/systemctl"
+  elif [ -x /bin/systemctl ]; then
+    SYSTEMCTL="/bin/systemctl"
+  fi
+  if [ -d /run/systemd/system ] && [ -n "$SYSTEMCTL" ]; then
+    "$SYSTEMCTL" disable --now networkhelper-service.service || true
+  fi
+  if [ -f "$UNIT_FILE" ] && [ ! -L "$UNIT_FILE" ]; then
+    rm -f "$UNIT_FILE" || true
+  fi
+  if [ -d /run/systemd/system ] && [ -n "$SYSTEMCTL" ]; then
+    "$SYSTEMCTL" daemon-reload || true
+  fi
 fi
 
 exit 0

@@ -57,11 +57,25 @@ fn is_ipc_permission_denied_io_error(err: &std::io::Error) -> bool {
     false
 }
 
+fn format_service_access_denied_detail_for(os: &str, raw_err: &str) -> String {
+    match os {
+        "linux" => format!(
+            "NetworkHelperService (networkhelper-service.service) is installed on this machine, but denied IPC access to the current user account. Re-install the package via sudo/pkexec as this user or run 'sudo /usr/libexec/networkhelper/networkhelper-service install --allowed-uid \"$(id -u)\"' to authorize access. ({})",
+            raw_err
+        ),
+        "macos" => format!(
+            "NetworkHelperService (org.networkhelper.service) is installed on this machine, but denied IPC access to the current user account. Run 'sudo \"/Applications/NetworkHelper Desktop.app/Contents/MacOS/networkhelper-service\" install --allowed-uid \"$(id -u)\"' to authorize access. ({})",
+            raw_err
+        ),
+        _ => format!(
+            "NetworkHelperService is installed on this machine, but denied IPC access to the current user account. Re-run the installer as this user or launch NetworkHelper Desktop as Administrator to authorize access. ({})",
+            raw_err
+        ),
+    }
+}
+
 fn format_service_access_denied_detail(raw_err: &str) -> String {
-    format!(
-        "NetworkHelperService is installed on this machine, but denied IPC access to the current user account. Re-run the installer as this user or launch NetworkHelper Desktop as Administrator to authorize access. ({})",
-        raw_err
-    )
+    format_service_access_denied_detail_for(std::env::consts::OS, raw_err)
 }
 
 #[derive(Debug, Clone)]
@@ -136,10 +150,196 @@ fn assign_handle_to_kill_on_close_job(raw_handle: *mut std::ffi::c_void) -> Opti
     Some(job)
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_WATCHDOG_ARG: &str = "--internal-sidecar-watchdog";
+
+#[cfg(target_os = "macos")]
+struct MacosWatchdogGuard {
+    child: Child,
+    _pipe_write: std::os::unix::io::OwnedFd,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosWatchdogGuard {
+    fn drop(&mut self) {
+        // Kill and reap the watchdog BEFORE `_pipe_write` closes and before the parent reaps the
+        // sidecar child so the watchdog never fires on clean shutdown or on a reused PID.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_sidecar_watchdog(child_pid: u32) -> Option<MacosWatchdogGuard> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    if child_pid <= 1 || child_pid > i32::MAX as u32 {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let parent_pid = unsafe { libc::getpid() };
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    unsafe {
+        libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let child = Command::new(exe)
+        .arg(MACOS_WATCHDOG_ARG)
+        .arg(parent_pid.to_string())
+        .arg(child_pid.to_string())
+        .stdin(Stdio::from(read_fd))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    Some(MacosWatchdogGuard {
+        child,
+        _pipe_write: write_fd,
+    })
+}
+
+/// Entry point invoked at the start of `main()` on macOS when the executable is spawned as an
+/// internal parent-death watchdog (before AppKit/Tauri initialization, with no shell wrapper).
+/// Uses `kqueue` (`EVFILT_PROC` `NOTE_EXIT`) and stdin pipe EOF to terminate the user sidecar
+/// (`SIGTERM`, then `SIGKILL` after 1.5s) if Desktop exits unexpectedly (including `SIGKILL`).
+#[cfg(target_os = "macos")]
+pub fn maybe_run_macos_sidecar_watchdog() -> bool {
+    let mut args = std::env::args_os();
+    let _ = args.next();
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(MACOS_WATCHDOG_ARG)) {
+        return false;
+    }
+    let parse_pid = |val: Option<std::ffi::OsString>| -> Option<libc::pid_t> {
+        let s = val?.into_string().ok()?;
+        let pid = s.parse::<i32>().ok()?;
+        if pid > 1 {
+            Some(pid as libc::pid_t)
+        } else {
+            None
+        }
+    };
+    let (Some(parent_pid), Some(child_pid)) = (parse_pid(args.next()), parse_pid(args.next()))
+    else {
+        return true;
+    };
+    // Verify stdin is a pipe (passed by Desktop) and our parent matches (or already reparented to 1).
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(0, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return true;
+    }
+    let actual_ppid = unsafe { libc::getppid() };
+    if actual_ppid != parent_pid && actual_ppid != 1 {
+        return true;
+    }
+    let kq = unsafe { libc::kqueue() };
+    if kq < 0 {
+        return true;
+    }
+    let mk_ev = |ident: usize, filter: i16, fflags: u32| -> libc::kevent {
+        let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+        ev.ident = ident;
+        ev.filter = filter;
+        ev.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        ev.fflags = fflags;
+        ev
+    };
+    let changes = [
+        mk_ev(parent_pid as usize, libc::EVFILT_PROC, libc::NOTE_EXIT),
+        mk_ev(child_pid as usize, libc::EVFILT_PROC, libc::NOTE_EXIT),
+        mk_ev(0, libc::EVFILT_READ, 0),
+    ];
+    let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+    let mut registered = false;
+    let parent_died = loop {
+        if actual_ppid == 1 {
+            break true;
+        }
+        let (chg_ptr, chg_len) = if !registered {
+            registered = true;
+            (changes.as_ptr(), changes.len() as libc::c_int)
+        } else {
+            (std::ptr::null(), 0)
+        };
+        let rc = unsafe { libc::kevent(kq, chg_ptr, chg_len, &mut out, 1, std::ptr::null()) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break false;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if out.filter == libc::EVFILT_PROC && out.ident == child_pid as usize {
+            break false;
+        }
+        if out.filter == libc::EVFILT_PROC && out.ident == parent_pid as usize {
+            break true;
+        }
+        if out.filter == libc::EVFILT_READ
+            && out.ident == 0
+            && ((out.flags & libc::EV_EOF) != 0 || out.data == 0)
+        {
+            break true;
+        }
+    };
+    if parent_died {
+        unsafe {
+            libc::kill(child_pid, libc::SIGTERM);
+        }
+        let wait_child = [mk_ev(
+            child_pid as usize,
+            libc::EVFILT_PROC,
+            libc::NOTE_EXIT,
+        )];
+        let timeout = libc::timespec {
+            tv_sec: 1,
+            tv_nsec: 500_000_000,
+        };
+        let mut child_out: libc::kevent = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::kevent(kq, wait_child.as_ptr(), 1, &mut child_out, 1, &timeout) };
+        if rc == 0 {
+            unsafe {
+                libc::kill(child_pid, libc::SIGKILL);
+            }
+        }
+    }
+    unsafe {
+        libc::close(kq);
+    }
+    true
+}
+
+#[cfg(unix)]
+fn is_unix_root() -> bool {
+    networkhelper_service_protocol::unix_hardening::is_root()
+}
+
 struct ManagedSidecar {
     child: Child,
     #[cfg(target_os = "windows")]
     _job: Option<WinJobGuard>,
+    #[cfg(target_os = "macos")]
+    watchdog: Option<MacosWatchdogGuard>,
+}
+
+impl Drop for ManagedSidecar {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.watchdog.take();
+        }
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 /// Manages OS-authenticated local IPC communication with `networkhelper-service`
@@ -286,7 +486,9 @@ impl ServiceBridge {
     }
 
     /// Locates bundled companion binaries strictly relative to current_exe() in release builds.
-    /// Development sibling workspace paths are enabled only under `cfg(debug_assertions)`.
+    /// Development sibling workspace paths are enabled only under `cfg(debug_assertions)` when
+    /// running unprivileged. When running as root on Unix, strictly confines search to root-owned
+    /// system directories and rejects non-root or group/world-writable paths.
     pub fn locate_binary(base_name: &str) -> Option<PathBuf> {
         let exe_name = if cfg!(target_os = "windows") {
             format!("{}.exe", base_name)
@@ -294,7 +496,26 @@ impl ServiceBridge {
             base_name.to_string()
         };
 
+        #[cfg(unix)]
+        let unix_root = is_unix_root();
+        #[cfg(not(unix))]
+        let unix_root = false;
+
         let mut search: Vec<PathBuf> = Vec::new();
+        #[cfg(unix)]
+        if unix_root {
+            search.push(networkhelper_service_protocol::default_install_bin_dir().join(&exe_name));
+            #[cfg(target_os = "macos")]
+            search.push(
+                PathBuf::from("/Applications/NetworkHelper Desktop.app/Contents/MacOS")
+                    .join(&exe_name),
+            );
+            #[cfg(not(target_os = "macos"))]
+            {
+                search.push(PathBuf::from("/usr/bin").join(&exe_name));
+                search.push(PathBuf::from("/usr/lib/networkhelper-desktop").join(&exe_name));
+            }
+        }
         if let Ok(cur) = std::env::current_exe() {
             if let Some(dir) = cur.parent() {
                 search.push(dir.join(&exe_name));
@@ -310,7 +531,7 @@ impl ServiceBridge {
                     );
                 }
                 #[cfg(debug_assertions)]
-                {
+                if !unix_root {
                     search.push(
                         dir.join("..")
                             .join("..")
@@ -324,17 +545,20 @@ impl ServiceBridge {
             }
         }
         #[cfg(debug_assertions)]
-        if let Ok(cwd) = std::env::current_dir() {
-            search.push(
-                cwd.join("..")
-                    .join("NetworkHelper-Core")
-                    .join("bin")
-                    .join(&exe_name),
-            );
-            search.push(cwd.join("target").join("release").join(&exe_name));
-            search.push(cwd.join("target").join("debug").join(&exe_name));
+        if !unix_root {
+            if let Ok(cwd) = std::env::current_dir() {
+                search.push(
+                    cwd.join("..")
+                        .join("NetworkHelper-Core")
+                        .join("bin")
+                        .join(&exe_name),
+                );
+                search.push(cwd.join("target").join("release").join(&exe_name));
+                search.push(cwd.join("target").join("debug").join(&exe_name));
+            }
         }
 
+        let _ = unix_root;
         for cand in search {
             if let Ok(meta) = std::fs::symlink_metadata(&cand) {
                 if meta.file_type().is_symlink() {
@@ -347,7 +571,25 @@ impl ServiceBridge {
             {
                 continue;
             }
+            #[cfg(unix)]
+            if unix_root
+                && networkhelper_service_protocol::unix_hardening::verify_root_write_protected(
+                    &cand,
+                )
+                .is_err()
+            {
+                continue;
+            }
             if let Ok(canon) = cand.canonicalize() {
+                #[cfg(unix)]
+                if unix_root
+                    && networkhelper_service_protocol::unix_hardening::verify_root_write_protected(
+                        &canon,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
                 if canon.is_file() {
                     return Some(canon);
                 }
@@ -402,14 +644,81 @@ impl ServiceBridge {
             .map_err(ServiceIpcError::into_string)
     }
 
+    fn is_system_service_active_or_pending() -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            const SERVICE_START_PENDING: u32 = 2;
+            const SERVICE_RUNNING: u32 = 4;
+            const SERVICE_CONTINUE_PENDING: u32 = 5;
+            matches!(
+                query_windows_service_state_scm(networkhelper_service_protocol::SERVICE_NAME),
+                Some(SERVICE_START_PENDING | SERVICE_RUNNING | SERVICE_CONTINUE_PENDING)
+            )
+        }
+        #[cfg(unix)]
+        {
+            if Path::new(&default_service_ipc_endpoint()).exists() {
+                return true;
+            }
+            if let Some(core_ipc) = networkhelper_service_protocol::default_core_ipc_path() {
+                if Path::new(&core_ipc).exists() {
+                    return true;
+                }
+            }
+            false
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            false
+        }
+    }
+
+    async fn probe_service_status_with_startup_grace(&self) -> Result<Value, ServiceIpcError> {
+        let first = self
+            .service_request_detailed("GET", "/service/v1/status", None, 2)
+            .await;
+        match first {
+            Ok(info) => Ok(info),
+            Err(ServiceIpcError::AccessDenied(reason)) => {
+                Err(ServiceIpcError::AccessDenied(reason))
+            }
+            Err(err) => {
+                if !Self::is_system_service_active_or_pending() {
+                    return Err(err);
+                }
+                let mut last_err = err;
+                for _ in 0..16 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    match self
+                        .service_request_detailed("GET", "/service/v1/status", None, 2)
+                        .await
+                    {
+                        Ok(info) => return Ok(info),
+                        Err(ServiceIpcError::AccessDenied(reason)) => {
+                            return Err(ServiceIpcError::AccessDenied(reason));
+                        }
+                        Err(next_err) => {
+                            last_err = next_err;
+                            if !Self::is_system_service_active_or_pending() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(last_err)
+            }
+        }
+    }
+
     /// Seamlessly ensures a working NetworkHelper-Core engine is connected and healthy:
     /// 1. If a manual endpoint override is active and healthy, keep using it.
     /// 2. Otherwise, prefer the built-in SYSTEM service over OS-authenticated local IPC FIRST
     ///    (connecting or starting Core via the service) so an unprivileged `%APPDATA%` Core never
-    ///    shadows the privileged SYSTEM service after installation.
+    ///    shadows the privileged SYSTEM service after installation. While the system service is
+    ///    reachable or starting up, never spawn a duplicate user-mode sidecar.
     /// 3. If the SYSTEM service is unavailable, reuse any already reachable user/external Core.
     /// 4. Cleanly fall back to launching the bundled sidecar (confined to `--mode service` against
-    ///    non-reparse `ProgramData` if Desktop is ever launched elevated on Windows).
+    ///    non-reparse `ProgramData` / root-owned system dir if Desktop runs privileged).
     pub async fn ensure_engine_ready(&self, core_client: &CoreClient) -> EnsureEngineReadyResult {
         let _guard = self.engine_ready_mu.lock().await;
         let bundled_version = Self::bundled_version();
@@ -435,16 +744,12 @@ impl ServiceBridge {
         }
 
         // 1. Prefer built-in SYSTEM service over OS-authenticated local IPC FIRST (when not manually overridden).
-        let mut service_reachable = false;
-        let mut service_upgrade_needed = false;
+        let service_reachable = false;
+        let service_upgrade_needed = false;
         if !manual_override {
-            match self
-                .service_request_detailed("GET", "/service/v1/status", None, 2)
-                .await
-            {
+            match self.probe_service_status_with_startup_grace().await {
                 Ok(svc_info) => {
-                    service_reachable = true;
-                    service_upgrade_needed = detect_service_upgrade_needed(
+                    let service_upgrade_needed = detect_service_upgrade_needed(
                         Some(&svc_info),
                         &bundled_version,
                         bundled_core_sha256.as_deref(),
@@ -470,7 +775,7 @@ impl ServiceBridge {
 
                     match self.start_core_via_service(core_client).await {
                         Ok(_) => {
-                            for _ in 0..8 {
+                            for _ in 0..32 {
                                 if is_core_healthy(core_client, Duration::from_millis(1000)).await {
                                     return EnsureEngineReadyResult {
                                         ready: true,
@@ -483,17 +788,39 @@ impl ServiceBridge {
                                                 .to_string(),
                                     };
                                 }
+                                if let Some(ep) = Self::query_service_core_endpoint().await {
+                                    let _ = core_client.set_endpoint(ep, false).await;
+                                }
                                 tokio::time::sleep(Duration::from_millis(250)).await;
                             }
                             warn!(
-                                "Built-in SYSTEM service accepted start request, but authenticated /api/v1/info did not respond in time; falling back to existing endpoint or sidecar"
+                                "Built-in system service accepted start request, but authenticated /api/v1/info did not respond in time; skipping duplicate user sidecar"
                             );
+                            return EnsureEngineReadyResult {
+                                ready: false,
+                                mode: "service".to_string(),
+                                action_taken: "failed".to_string(),
+                                service_reachable: true,
+                                service_upgrade_needed,
+                                detail: "NetworkHelperService started Core, but Core did not respond in time. Retry shortly or check service logs.".to_string(),
+                            };
                         }
                         Err(err) => {
                             warn!(
                                 error = %err,
-                                "Built-in SYSTEM service could not start Core; falling back to existing endpoint or sidecar"
+                                "Built-in system service is reachable but could not start Core; skipping duplicate user sidecar"
                             );
+                            return EnsureEngineReadyResult {
+                                ready: false,
+                                mode: "service".to_string(),
+                                action_taken: "failed".to_string(),
+                                service_reachable: true,
+                                service_upgrade_needed,
+                                detail: format!(
+                                    "NetworkHelperService is reachable but could not start Core: {}",
+                                    err
+                                ),
+                            };
                         }
                     }
                 }
@@ -525,6 +852,22 @@ impl ServiceBridge {
                 service_reachable,
                 service_upgrade_needed,
                 detail: "Connected to active NetworkHelper-Core engine".to_string(),
+            };
+        }
+
+        // Do not spawn a duplicate user-mode sidecar if the system service is still starting up
+        // or its IPC socket is actively present.
+        if !manual_override && Self::is_system_service_active_or_pending() {
+            warn!(
+                "NetworkHelperService is active or starting up; refusing to spawn a duplicate user-mode sidecar"
+            );
+            return EnsureEngineReadyResult {
+                ready: false,
+                mode: "service".to_string(),
+                action_taken: "failed".to_string(),
+                service_reachable,
+                service_upgrade_needed,
+                detail: "NetworkHelperService is active or starting up; skipping duplicate user sidecar launch. Please retry shortly.".to_string(),
             };
         }
 
@@ -581,6 +924,29 @@ impl ServiceBridge {
         core_client: &CoreClient,
         explicit_core_bin: Option<String>,
     ) -> Result<String, String> {
+        #[cfg(unix)]
+        if is_unix_root()
+            && explicit_core_bin
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(
+                "custom sidecar binary paths are disabled when running as root; a root-owned system binary is required"
+                    .into(),
+            );
+        }
+
+        // Guard against spawning a duplicate user sidecar if the system service just came online.
+        if !core_client.is_manual_override().await {
+            if let Some(svc_ep) = Self::query_service_core_endpoint().await {
+                if core_client.set_endpoint(svc_ep, false).await.is_ok()
+                    && is_core_healthy(core_client, Duration::from_millis(800)).await
+                {
+                    return Ok("Connected to active system service Core".into());
+                }
+            }
+        }
+
         let bin = match explicit_core_bin.filter(|s| !s.trim().is_empty()) {
             Some(p) => {
                 #[cfg(not(debug_assertions))]
@@ -632,17 +998,28 @@ impl ServiceBridge {
         }
 
         #[cfg(target_os = "windows")]
-        let elevated = is_process_elevated();
-        #[cfg(not(target_os = "windows"))]
-        let elevated = false;
+        let privileged = is_process_elevated();
+        #[cfg(unix)]
+        let privileged = is_unix_root();
+        #[cfg(not(any(target_os = "windows", unix)))]
+        let privileged = false;
 
-        let sidecar_args = if elevated {
+        let sidecar_args = if privileged {
             let service_data_dir = default_service_data_dir();
             #[cfg(target_os = "windows")]
             verify_safe_elevated_data_dir(&service_data_dir)?;
+            #[cfg(unix)]
+            {
+                networkhelper_service_protocol::unix_hardening::verify_root_write_protected(&bin)?;
+                if service_data_dir.exists() {
+                    networkhelper_service_protocol::unix_hardening::verify_root_write_protected(
+                        &service_data_dir,
+                    )?;
+                }
+            }
             warn!(
                 data_dir = %service_data_dir.display(),
-                "Desktop process is elevated on Windows; confining fallback sidecar to --mode service against ProgramData instead of user %APPDATA%"
+                "Desktop process is running privileged; confining fallback sidecar to --mode service against system data directory"
             );
             build_sidecar_args(true, Some(&service_data_dir))?
         } else {
@@ -668,7 +1045,7 @@ impl ServiceBridge {
 
         let mut guard = self.sidecar_child.lock().await;
         #[cfg(target_os = "windows")]
-        let _pinned_elevated_bin = if elevated {
+        let _pinned_elevated_bin = if privileged {
             Some(verify_and_pin_elevated_sidecar_binary(&bin)?)
         } else {
             None
@@ -699,6 +1076,17 @@ impl ServiceBridge {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn user sidecar {}: {}", bin.display(), e))?;
@@ -712,6 +1100,14 @@ impl ServiceBridge {
             guard
         };
         let pid = child.id();
+        #[cfg(target_os = "macos")]
+        let watchdog = {
+            let wd = spawn_macos_sidecar_watchdog(pid);
+            if wd.is_none() {
+                warn!("Failed to spawn macOS kqueue parent-death watchdog for fallback sidecar");
+            }
+            wd
+        };
         let stderr_buf: Arc<std::sync::Mutex<String>> =
             Arc::new(std::sync::Mutex::new(String::new()));
         if let Some(mut stderr_pipe) = child.stderr.take() {
@@ -739,6 +1135,8 @@ impl ServiceBridge {
             child,
             #[cfg(target_os = "windows")]
             _job: job_guard,
+            #[cfg(target_os = "macos")]
+            watchdog,
         });
         drop(guard);
 
@@ -793,6 +1191,8 @@ impl ServiceBridge {
         };
         if let Some(mut managed) = child_opt {
             let _ = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                managed.watchdog.take();
                 if matches!(managed.child.try_wait(), Ok(None)) {
                     let _ = managed.child.kill();
                     let _ = managed.child.wait();
@@ -976,10 +1376,17 @@ pub fn format_sidecar_exit_detail(pid: u32, status: &str, stderr: &str) -> Strin
         || lower.contains("permission denied"))
         && lower.contains("networkhelper-core");
     if is_appdata_acl_lock {
-        format!(
-            "User sidecar (PID {}) exited immediately with {}: {} (Hint: existing files in %APPDATA%\\networkhelper-core are locked by an earlier Administrator run. Install via setup to use the SYSTEM service, or reset permissions on that folder.)",
-            pid, status, summary
-        )
+        if lower.contains("access is denied") || cfg!(target_os = "windows") {
+            format!(
+                "User sidecar (PID {}) exited immediately with {}: {} (Hint: existing files in %APPDATA%\\networkhelper-core are locked by an earlier Administrator run. Install via setup to use the SYSTEM service, or reset permissions on that folder.)",
+                pid, status, summary
+            )
+        } else {
+            format!(
+                "User sidecar (PID {}) exited immediately with {}: {} (Hint: existing files in your networkhelper-core data directory are owned by another account such as root. Install the system service or fix directory ownership with chown.)",
+                pid, status, summary
+            )
+        }
     } else {
         format!(
             "User sidecar (PID {}) exited immediately with {}: {}",
@@ -1514,7 +1921,9 @@ fn probe_windows_pipe_server_process(server_pid: u32) -> WindowsPipeServerProces
 }
 
 #[cfg(target_os = "windows")]
-fn query_windows_service_pid_scm(service_name: &str) -> Option<u32> {
+fn query_windows_service_status_scm(
+    service_name: &str,
+) -> Option<windows_sys::Win32::System::Services::SERVICE_STATUS_PROCESS> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
@@ -1548,12 +1957,27 @@ fn query_windows_service_pid_scm(service_name: &str) -> Option<u32> {
         );
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
-        if ok != 0 && status.dwProcessId != 0 {
-            Some(status.dwProcessId)
+        if ok != 0 {
+            Some(status)
         } else {
             None
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_service_pid_scm(service_name: &str) -> Option<u32> {
+    let status = query_windows_service_status_scm(service_name)?;
+    if status.dwProcessId != 0 {
+        Some(status.dwProcessId)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_service_state_scm(service_name: &str) -> Option<u32> {
+    query_windows_service_status_scm(service_name).map(|s| s.dwCurrentState)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2055,7 +2479,10 @@ fn parse_http1_response(raw: &[u8]) -> Result<RawIpcResponse, String> {
     }
     let body_bytes = &raw[sep + 4..];
     let decoded = if is_chunked {
-        decode_chunked(body_bytes)?
+        networkhelper_service_protocol::http_util::decode_chunked(
+            body_bytes,
+            MAX_IPC_RESPONSE_BYTES,
+        )?
     } else {
         if let Some(expected) = content_length {
             if body_bytes.len() < expected {
@@ -2070,40 +2497,6 @@ fn parse_http1_response(raw: &[u8]) -> Result<RawIpcResponse, String> {
         status,
         body: String::from_utf8_lossy(&decoded).to_string(),
     })
-}
-
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut saw_terminator = false;
-    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
-        let size_str = std::str::from_utf8(&data[..crlf])
-            .map_err(|_| "invalid chunk size")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16).map_err(|_| "invalid hex chunk size")?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            saw_terminator = true;
-            break;
-        }
-        let needed = size
-            .checked_add(2)
-            .ok_or_else(|| "chunk size overflow".to_string())?;
-        if data.len() < needed {
-            return Err("truncated chunked IPC response".into());
-        }
-        if &data[size..needed] != b"\r\n" {
-            return Err("malformed chunk terminator in IPC response".into());
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[needed..];
-    }
-    if !saw_terminator {
-        return Err("missing terminating 0-length chunk in IPC response".into());
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
@@ -2327,6 +2720,20 @@ mod tests {
         let msg = format_service_access_denied_detail("os error 5");
         assert!(msg.contains("NetworkHelperService"));
         assert!(msg.contains("os error 5"));
+
+        let win_msg = format_service_access_denied_detail_for("windows", "os error 5");
+        assert!(win_msg.contains("Administrator"));
+        assert!(!win_msg.contains("sudo"));
+
+        let linux_msg = format_service_access_denied_detail_for("linux", "EACCES");
+        assert!(linux_msg.contains("networkhelper-service.service"));
+        assert!(linux_msg.contains("sudo"));
+        assert!(!linux_msg.contains("Administrator"));
+
+        let mac_msg = format_service_access_denied_detail_for("macos", "EACCES");
+        assert!(mac_msg.contains("org.networkhelper.service"));
+        assert!(mac_msg.contains("sudo"));
+        assert!(!mac_msg.contains("Administrator"));
     }
 
     #[tokio::test]

@@ -11,13 +11,20 @@ const VERIFY_SCRIPT = path.join(REPO_ROOT, "scripts", "verify-release-assets.mjs
 
 function makeCompleteChecksums(): Record<string, string> {
   return {
-    // Include GitHub space-to-dot asset name normalization for Windows installer.
+    // Include GitHub space-to-dot asset name normalization for Windows installers.
     "SHA256SUMS-x86_64-pc-windows-msvc.txt": `${"a".repeat(64)}  NetworkHelper Desktop_1.5.7_x64-setup.exe\n`,
+    "SHA256SUMS-aarch64-pc-windows-msvc.txt": `${"1".repeat(64)}  NetworkHelper Desktop_1.5.7_arm64-setup.exe\n`,
     "SHA256SUMS-aarch64-apple-darwin.txt": `${"b".repeat(64)} *./NetworkHelper.Desktop_1.5.7_aarch64.dmg\n`,
+    "SHA256SUMS-x86_64-apple-darwin.txt": `${"2".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.dmg\n`,
     "SHA256SUMS-x86_64-unknown-linux-gnu.txt": [
       `${"c".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.AppImage`,
       `${"d".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.deb`,
       `${"e".repeat(64)}  NetworkHelper.Desktop_1.5.7-1.x86_64.rpm`,
+    ].join("\n"),
+    "SHA256SUMS-aarch64-unknown-linux-gnu.txt": [
+      `${"3".repeat(64)}  NetworkHelper.Desktop_1.5.7_aarch64.AppImage`,
+      `${"4".repeat(64)}  NetworkHelper.Desktop_1.5.7_arm64.deb`,
+      `${"5".repeat(64)}  NetworkHelper.Desktop_1.5.7-1.aarch64.rpm`,
     ].join("\n"),
   };
 }
@@ -29,46 +36,54 @@ function makeCompleteRelease(tag = "v1.5.7") {
     assets: [
       { name: "NetworkHelper.Desktop_1.5.7_x64-setup.exe", size: 18_500_000 },
       { name: "SHA256SUMS-x86_64-pc-windows-msvc.txt", size: 120 },
+      { name: "NetworkHelper.Desktop_1.5.7_arm64-setup.exe", size: 17_800_000 },
+      { name: "SHA256SUMS-aarch64-pc-windows-msvc.txt", size: 122 },
       { name: "NetworkHelper.Desktop_1.5.7_aarch64.dmg", size: 17_200_000 },
       { name: "SHA256SUMS-aarch64-apple-darwin.txt", size: 118 },
+      { name: "NetworkHelper.Desktop_1.5.7_x64.dmg", size: 17_600_000 },
+      { name: "SHA256SUMS-x86_64-apple-darwin.txt", size: 116 },
       { name: "NetworkHelper.Desktop_1.5.7_amd64.AppImage", size: 22_100_000 },
       { name: "NetworkHelper.Desktop_1.5.7_amd64.deb", size: 14_300_000 },
       { name: "NetworkHelper.Desktop_1.5.7-1.x86_64.rpm", size: 14_400_000 },
       { name: "SHA256SUMS-x86_64-unknown-linux-gnu.txt", size: 340 },
+      { name: "NetworkHelper.Desktop_1.5.7_aarch64.AppImage", size: 21_900_000 },
+      { name: "NetworkHelper.Desktop_1.5.7_arm64.deb", size: 14_100_000 },
+      { name: "NetworkHelper.Desktop_1.5.7-1.aarch64.rpm", size: 14_200_000 },
+      { name: "SHA256SUMS-aarch64-unknown-linux-gnu.txt", size: 344 },
     ],
   };
 }
 
 describe("release workflow pre-publish verification", () => {
-  it("accepts a complete draft release containing installers and checksums for all three platforms", () => {
+  it("accepts a complete draft release containing installers and checksums for all six targets", () => {
     const result = verifyDraftReleaseAssets(makeCompleteRelease("v1.5.7"), "v1.5.7");
     expect(result.ok).toBe(true);
     expect(result.errors).toEqual([]);
     expect(result.missing).toEqual([]);
-    expect(Object.keys(result.matched)).toHaveLength(8);
+    expect(Object.keys(result.matched)).toHaveLength(16);
   });
 
   it("rejects releases with missing platform artifacts, missing checksums, zero-byte files, non-draft state, or tag mismatch", () => {
     const missingWinAndMacSums = makeCompleteRelease("v1.5.7");
     missingWinAndMacSums.assets = missingWinAndMacSums.assets.filter(
       (a) =>
-        !a.name.endsWith(".exe") &&
+        a.name !== "NetworkHelper.Desktop_1.5.7_x64-setup.exe" &&
         a.name !== "SHA256SUMS-aarch64-apple-darwin.txt" &&
-        !a.name.endsWith(".rpm"),
+        a.name !== "NetworkHelper.Desktop_1.5.7-1.x86_64.rpm",
     );
     const missingRes = verifyDraftReleaseAssets(missingWinAndMacSums, "v1.5.7");
     expect(missingRes.ok).toBe(false);
     expect(missingRes.missing).toEqual([
-      "Windows installer (*.exe)",
+      "Windows x64 installer (*_x64-setup.exe)",
       "SHA256SUMS-aarch64-apple-darwin.txt",
-      "Linux RPM package (*.rpm)",
+      "Linux x64 RPM package (*.x86_64.rpm)",
     ]);
 
     const emptyAsset = makeCompleteRelease("v1.5.7");
     emptyAsset.assets[0].size = 0;
     const emptyRes = verifyDraftReleaseAssets(emptyAsset, "v1.5.7");
     expect(emptyRes.ok).toBe(false);
-    expect(emptyRes.missing).toContain("Windows installer (*.exe)");
+    expect(emptyRes.missing).toContain("Windows x64 installer (*_x64-setup.exe)");
 
     const published = { ...makeCompleteRelease("v1.5.7"), isDraft: false };
     const pubRes = verifyDraftReleaseAssets(published, "v1.5.7");
@@ -101,6 +116,19 @@ describe("release workflow pre-publish verification", () => {
       'node scripts/verify-release-assets.mjs "$RELEASE_TAG" --checksums-dir "$SUMS_DIR"',
     );
     expect(publishJob).toContain('gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false');
+    expect(publishJob).toContain('["openssl", "pkeyutl", "-sign", "-rawin"');
+    expect(publishJob).toContain("RELEASE_SIGNING_KEY");
+    expect(workflow).toContain("NH_UPDATE_PUBKEY");
+    for (const triple of [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc",
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+    ]) {
+      expect(workflow).toContain(`triple: ${triple}`);
+    }
 
     // Run --self-test dry-run check.
     const selfOut = execFileSync(process.execPath, [VERIFY_SCRIPT, "--self-test"], {
@@ -126,7 +154,7 @@ describe("release workflow pre-publish verification", () => {
         },
       );
       expect(okOut).toContain("Verified draft release v1.5.7");
-      expect(okOut).toContain("5 SHA-256 checksummed installers");
+      expect(okOut).toContain("10 SHA-256 checksummed installers");
 
       // Drop RPM entry from Linux SHA256SUMS -> must fail before un-drafting.
       fs.writeFileSync(
@@ -213,5 +241,32 @@ describe("release workflow pre-publish verification", () => {
     expect(scriptSrc).toContain("--core-dir");
     expect(scriptSrc).toContain("--core-bin");
     expect(scriptSrc).toContain("available:");
+    expect(scriptSrc).toContain("release-assets.githubusercontent.com");
+
+    const stageScriptUrl = new URL(
+      `file:///${path.join(REPO_ROOT, "scripts", "stage-sidecars.mjs").replace(/\\/g, "/")}`,
+    ).href;
+    const probeCode = `
+      import assert from "node:assert/strict";
+      import { assertAllowedGithubHttpsUrl, parseStrictSha256Sum } from ${JSON.stringify(stageScriptUrl)};
+      assertAllowedGithubHttpsUrl("https://api.github.com/repos/a/b/releases/latest");
+      assertAllowedGithubHttpsUrl("https://github.com/a/b/releases/download/v1.0.0/bin");
+      assertAllowedGithubHttpsUrl("https://objects.githubusercontent.com/x");
+      assertAllowedGithubHttpsUrl("https://release-assets.githubusercontent.com/x");
+      assert.throws(() => assertAllowedGithubHttpsUrl("http://github.com/a/b"));
+      assert.throws(() => assertAllowedGithubHttpsUrl("https://evil.github.com.attacker.com/x"));
+      assert.throws(() => assertAllowedGithubHttpsUrl("https://user:pass@github.com/x"));
+      assert.throws(() => assertAllowedGithubHttpsUrl("https://github.com:8443/x"));
+      const upper = "A1B2C3D4".repeat(8);
+      assert.equal(parseStrictSha256Sum(upper + "  *./networkhelper-core-linux-amd64\\n", "networkhelper-core-linux-amd64"), upper.toLowerCase());
+      assert.equal(parseStrictSha256Sum(upper + "  bin\\n" + upper.toLowerCase() + "  bin\\n", "bin"), upper.toLowerCase());
+      assert.throws(() => parseStrictSha256Sum(upper + "  bin\\n" + "0".repeat(64) + "  bin\\n", "bin"));
+      console.log("stage-sidecars-ok");
+    `;
+    const probeOut = execFileSync(process.execPath, ["--input-type=module", "-e", probeCode], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(probeOut).toContain("stage-sidecars-ok");
   });
 });

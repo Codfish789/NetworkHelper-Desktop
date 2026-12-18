@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Download, FolderOpen, RefreshCw, Search, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDown,
+  Download,
+  FileDown,
+  FolderOpen,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
 import type {
   DesktopLogsSnapshot,
   LogEntry,
   LoggingStatus,
   LogQueryOptions,
 } from "../../types/api";
+import { useCoreLogEntries, type CoreLogStore } from "../../state/logStore";
 import { useI18n, type TranslationKey } from "../../i18n";
 import type {
   ConfigGroupSubmission,
@@ -16,6 +26,7 @@ import {
   Badge,
   Button,
   Card,
+  ConfirmDialog,
   CopyButton,
   EmptyState,
   SegmentedControl,
@@ -28,7 +39,8 @@ type LevelFilter = "all" | LogLevelSetting;
 
 interface LogsTabProps {
   isDesktop: boolean;
-  logs: LogEntry[];
+  logs?: LogEntry[];
+  logStore?: CoreLogStore;
   logging?: LoggingStatus;
   configVersion?: number;
   loggingConfig?: LoggingSettingsValues;
@@ -42,6 +54,9 @@ interface LogsTabProps {
   ) => Promise<ConfigSaveResult<LoggingSettingsValues> | void>;
   onOpenLogsFolder: (scope: LogSource) => Promise<void>;
   onExportReport: () => Promise<void>;
+  onSaveReportFile?: () => Promise<void>;
+  onSaveFilteredLogsFile?: (content: string, source: LogSource) => Promise<void>;
+  onDownloadCoreLogFile?: () => Promise<void>;
 }
 
 const LOGGING_FIELD_LABELS: Record<keyof LoggingSettingsValues, TranslationKey> = {
@@ -96,7 +111,8 @@ function formatTimestampShort(ts: string): string {
 
 export function LogsTab({
   isDesktop,
-  logs,
+  logs: logsProp,
+  logStore,
   logging,
   configVersion,
   loggingConfig,
@@ -108,15 +124,22 @@ export function LogsTab({
   onUpdateLogging,
   onOpenLogsFolder,
   onExportReport,
+  onSaveReportFile,
+  onSaveFilteredLogsFile,
+  onDownloadCoreLogFile,
 }: LogsTabProps) {
   const { t } = useI18n();
+  const storeLogs = useCoreLogEntries(logStore);
+  const logs = logStore ? storeLogs : (logsProp ?? []);
   const [source, setSource] = useState<LogSource>("core");
   const [level, setLevel] = useState<LevelFilter>("all");
   const [component, setComponent] = useState("");
   const [query, setQuery] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
+  const [scrollPaused, setScrollPaused] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [updatingConfig, setUpdatingConfig] = useState(false);
   const resolvedLoggingValues: LoggingSettingsValues = useMemo(
     () =>
@@ -129,7 +152,8 @@ export function LogsTab({
   const [logBaseVersion, setLogBaseVersion] = useState<number>(configVersion ?? 0);
   const [logBaseValues, setLogBaseValues] = useState<LoggingSettingsValues>(resolvedLoggingValues);
   const [logConflictFields, setLogConflictFields] = useState<(keyof LoggingSettingsValues)[]>([]);
-  const endRef = useRef<HTMLDivElement>(null);
+  const consoleRef = useRef<HTMLDivElement>(null);
+  const programmaticScrollRef = useRef(false);
 
   useEffect(() => {
     if (!updatingConfig) {
@@ -241,12 +265,38 @@ export function LogsTab({
 
   useEffect(() => {
     if (!autoScroll) return;
-    const reduceMotion =
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    endRef.current?.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth" });
+    const el = consoleRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    setScrollPaused(false);
+    programmaticScrollRef.current = false;
   }, [autoScroll, filtered.length, lastFilteredSeq]);
+
+  const handleConsoleScroll = () => {
+    if (programmaticScrollRef.current) return;
+    const el = consoleRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 24) {
+      if (autoScroll) setAutoScroll(false);
+      setScrollPaused(true);
+    } else if (scrollPaused) {
+      setScrollPaused(false);
+      setAutoScroll(true);
+    }
+  };
+
+  const handleResumeAutoScroll = () => {
+    setAutoScroll(true);
+    setScrollPaused(false);
+    const el = consoleRef.current;
+    if (el) {
+      programmaticScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      programmaticScrollRef.current = false;
+    }
+  };
 
   const plainText = useMemo(
     () =>
@@ -376,21 +426,33 @@ export function LogsTab({
           </div>
 
           {isDesktop && (
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<FolderOpen className="w-3.5 h-3.5" />}
-              onClick={() => void onOpenLogsFolder(source)}
-            >
-              {t("activity.logsOpenFolder")}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              {source === "core" && onDownloadCoreLogFile && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<FileDown className="w-3.5 h-3.5" />}
+                  onClick={() => void onDownloadCoreLogFile()}
+                >
+                  {t("activity.logsDownloadFile")}
+                </Button>
+              )}
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<FolderOpen className="w-3.5 h-3.5" />}
+                onClick={() => void onOpenLogsFolder(source)}
+              >
+                {t("activity.logsOpenFolder")}
+              </Button>
+            </div>
           )}
         </div>
 
         {source === "core" && logConflictFields.length > 0 && (
           <div
             role="alert"
-            className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+            className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
           >
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <span className="leading-snug break-words">
@@ -432,8 +494,15 @@ export function LogsTab({
               </Badge>
             )}
 
+            {source === "desktop" && (desktopLogs?.droppedCount ?? 0) > 0 && (
+              <Badge tone="warn" className="tabular-nums">
+                <AlertTriangle className="w-3 h-3 shrink-0" />
+                {t("activity.logsDroppedCount", { count: desktopLogs?.droppedCount ?? 0 })}
+              </Badge>
+            )}
+
             {metaLastError && (
-              <Badge tone="warn" className="max-w-full">
+              <Badge tone="warn" className="max-w-full select-text">
                 <AlertTriangle className="w-3 h-3 shrink-0" />
                 <span role="alert" className="truncate">
                   {metaLastError}
@@ -514,7 +583,14 @@ export function LogsTab({
             <span>{t("activity.logsAutoScroll")}</span>
             <Switch
               checked={autoScroll}
-              onChange={setAutoScroll}
+              onChange={(checked) => {
+                setAutoScroll(checked);
+                setScrollPaused(!checked);
+                if (checked) {
+                  const el = consoleRef.current;
+                  if (el) el.scrollTop = el.scrollHeight;
+                }
+              }}
               label={t("activity.logsAutoScroll")}
             />
           </div>
@@ -523,6 +599,17 @@ export function LogsTab({
             label={t("common.copy")}
             copiedLabel={t("common.copied")}
           />
+          {onSaveFilteredLogsFile && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<FileDown className="w-3.5 h-3.5" />}
+              disabled={filtered.length === 0}
+              onClick={() => void onSaveFilteredLogsFile(plainText, source)}
+            >
+              {t("activity.logsSaveFiltered")}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -549,14 +636,7 @@ export function LogsTab({
               size="sm"
               icon={<Trash2 className="w-3.5 h-3.5" />}
               loading={clearing}
-              onClick={async () => {
-                setClearing(true);
-                try {
-                  await onClearCore();
-                } finally {
-                  setClearing(false);
-                }
-              }}
+              onClick={() => setConfirmClearOpen(true)}
             >
               {t("activity.logsClear")}
             </Button>
@@ -569,15 +649,30 @@ export function LogsTab({
           >
             {t("activity.exportReport")}
           </Button>
+          {onSaveReportFile && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<FileDown className="w-3.5 h-3.5" />}
+              onClick={() => void onSaveReportFile()}
+            >
+              {t("activity.saveReportFile")}
+            </Button>
+          )}
         </div>
       </div>
 
       {/* Console */}
-      <Card className="overflow-hidden">
+      <Card className="overflow-hidden relative">
         {filtered.length === 0 ? (
           <EmptyState message={t("activity.logsEmpty")} />
         ) : (
-          <div className="bg-[var(--console-bg)] text-slate-200 font-mono text-[12px] leading-relaxed p-4 max-h-[460px] overflow-y-auto space-y-1.5">
+          <div
+            ref={consoleRef}
+            data-testid="logs-console"
+            onScroll={handleConsoleScroll}
+            className="bg-[var(--console-bg)] text-slate-200 font-mono text-[12px] leading-relaxed p-4 max-h-[460px] overflow-y-auto space-y-1.5 select-text"
+          >
             {filtered.map((entry, idx) => {
               const lv = normalizeLevel(entry?.level);
               const ts = String(entry?.timestamp ?? "");
@@ -622,10 +717,42 @@ export function LogsTab({
                 </div>
               );
             })}
-            <div ref={endRef} />
+          </div>
+        )}
+        {scrollPaused && filtered.length > 0 && (
+          <div className="absolute bottom-3 right-4">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<ArrowDown className="w-3.5 h-3.5" />}
+              onClick={handleResumeAutoScroll}
+            >
+              {t("activity.logsResumeAutoScroll")}
+            </Button>
           </div>
         )}
       </Card>
+
+      <ConfirmDialog
+        open={confirmClearOpen}
+        title={t("activity.logsClearTitle")}
+        description={t("activity.logsClearDesc")}
+        confirmLabel={t("activity.logsClear")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
+        danger
+        loading={clearing}
+        onClose={() => setConfirmClearOpen(false)}
+        onConfirm={async () => {
+          setClearing(true);
+          try {
+            await onClearCore();
+            setConfirmClearOpen(false);
+          } finally {
+            setClearing(false);
+          }
+        }}
+      />
     </div>
   );
 }

@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Cloud,
   Code2,
+  Copy,
   Download,
+  FileUp,
   Film,
   Gamepad2,
   Globe,
@@ -14,6 +16,7 @@ import {
   Play,
   Plus,
   Puzzle,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sparkles,
@@ -21,10 +24,11 @@ import {
   Trash2,
   Tv,
   Upload,
+  X,
 } from "lucide-react";
-import type { CoreSnapshot, JobSnapshot, Rule } from "../../types/api";
+import type { CoreSnapshot, JobSnapshot, Rule, RuleImportResponse } from "../../types/api";
 import type { RuleImportOptions } from "../../services/client";
-import { useI18n } from "../../i18n";
+import { useI18n, type TranslationKey } from "../../i18n";
 import {
   Badge,
   Button,
@@ -41,16 +45,52 @@ import { RuleEditorModal } from "../../components/modals/RuleEditorModal";
 interface RulesTabProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
-  onProbe: () => Promise<void>;
+  onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (id: string) => Promise<void>;
+  onResetRule?: (id: string) => Promise<void>;
+  onResetBuiltinRules?: () => Promise<void>;
   onToggleGroup: (group: string, enabled: boolean) => Promise<void>;
   onToggleAllRules: (enabled: boolean) => Promise<void>;
-  onImportRules: (opts: RuleImportOptions) => Promise<void>;
+  onImportRules: (opts: RuleImportOptions) => Promise<RuleImportResponse | void>;
   onExportRules: () => Promise<void>;
+  onSaveRulesFile?: () => Promise<void>;
 }
+
+type ScenePresetId = "dev" | "gaming" | "ai" | "all";
+
+const SCENE_PRESETS: { id: ScenePresetId; labelKey: TranslationKey; groups: ReadonlySet<string> }[] = [
+  {
+    id: "dev",
+    labelKey: "rules.presetDev",
+    groups: new Set([
+      "Development",
+      "Public CDN",
+      "Knowledge",
+      "Cloud Storage",
+      "Productivity",
+      "Developer",
+      "CDN",
+    ]),
+  },
+  {
+    id: "gaming",
+    labelKey: "rules.presetGaming",
+    groups: new Set(["Steam", "Steam CDN", "Gaming Platforms", "Consoles", "Mods", "Gaming"]),
+  },
+  {
+    id: "ai",
+    labelKey: "rules.presetAi",
+    groups: new Set(["AI"]),
+  },
+  {
+    id: "all",
+    labelKey: "rules.presetAll",
+    groups: new Set(["*"]),
+  },
+];
 
 interface GroupedRules {
   name: string;
@@ -81,10 +121,13 @@ export function RulesTab({
   onSaveRule,
   onToggleRule,
   onDeleteRule,
+  onResetRule,
+  onResetBuiltinRules,
   onToggleGroup,
   onToggleAllRules,
   onImportRules,
   onExportRules,
+  onSaveRulesFile,
 }: RulesTabProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -93,9 +136,11 @@ export function RulesTab({
   const [editingRule, setEditingRule] = useState<Rule | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Rule | null>(null);
+  const [confirmResetBuiltins, setConfirmResetBuiltins] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [importMode, setImportMode] = useState<"paste" | "url">("paste");
   const [importContent, setImportContent] = useState("");
+  const [importFileName, setImportFileName] = useState("");
   const [importUrl, setImportUrl] = useState("");
   const [importSha256, setImportSha256] = useState("");
   const [importEd25519Key, setImportEd25519Key] = useState("");
@@ -105,6 +150,10 @@ export function RulesTab({
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState(false);
   const [togglingAll, setTogglingAll] = useState(false);
+  const [applyingPreset, setApplyingPreset] = useState<ScenePresetId | null>(null);
+  const [resettingBuiltins, setResettingBuiltins] = useState(false);
+  const [resettingRuleId, setResettingRuleId] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const latencyByRule = useMemo(() => {
     const map = new Map<string, number>();
@@ -175,6 +224,47 @@ export function RulesTab({
 
   const searching = query.trim().length > 0;
   const allRulesEnabled = rules.length > 0 && rules.every((r) => r.enabled);
+  const hasBuiltins = rules.some((r) => r.builtin);
+
+  const handleApplyPreset = async (preset: (typeof SCENE_PRESETS)[number]) => {
+    if (applyingPreset || rules.length === 0) return;
+    setApplyingPreset(preset.id);
+    try {
+      if (preset.id === "all") {
+        await onToggleAllRules(true);
+        return;
+      }
+      const groupStates = new Map<string, { total: number; enabled: number }>();
+      for (const r of rules) {
+        const g = r.group || "Custom";
+        const st = groupStates.get(g) ?? { total: 0, enabled: 0 };
+        st.total += 1;
+        if (r.enabled) st.enabled += 1;
+        groupStates.set(g, st);
+      }
+      for (const [groupName, st] of groupStates.entries()) {
+        const want = preset.groups.has(groupName);
+        if (want && st.enabled < st.total) {
+          await onToggleGroup(groupName, true);
+        } else if (!want && st.enabled > 0) {
+          await onToggleGroup(groupName, false);
+        }
+      }
+    } catch {
+      // toast already displayed
+    } finally {
+      setApplyingPreset(null);
+    }
+  };
+
+  const handleImportFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    const text = await file.text();
+    setImportContent(text);
+    setImportFileName(file.name);
+  };
 
   const handleProbe = async () => {
     setProbing(true);
@@ -210,7 +300,14 @@ export function RulesTab({
                 {activeJob.message || t("home.runningJob", { kind: activeJob.kind })}
               </div>
               {activeJob.total > 0 && (
-                <div className="mt-1.5 h-1.5 w-48 rounded-full bg-[var(--bg)] overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-label={activeJob.message || t("home.runningJob", { kind: activeJob.kind })}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.min(100, Math.round((activeJob.done / activeJob.total) * 100))}
+                  className="mt-1.5 h-1.5 w-48 rounded-full bg-[var(--bg)] overflow-hidden"
+                >
                   <div
                     className="h-full bg-[var(--primary)] nh-progress-shimmer transition-all duration-300 ease-out"
                     style={{
@@ -241,8 +338,18 @@ export function RulesTab({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("rules.searchPlaceholder")}
-            className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[13px] text-[var(--text)] placeholder:text-[var(--muted)]"
+            className="w-full pl-8 pr-8 py-1.5 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[13px] text-[var(--text)] placeholder:text-[var(--muted)]"
           />
+          {query && (
+            <button
+              type="button"
+              aria-label={t("common.clearSearch")}
+              onClick={() => setQuery("")}
+              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -272,6 +379,17 @@ export function RulesTab({
           >
             {allRulesEnabled ? t("rules.disableAll") : t("rules.enableAll")}
           </Button>
+          {onResetBuiltinRules && hasBuiltins && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<RotateCcw className="w-3.5 h-3.5" />}
+              loading={resettingBuiltins}
+              onClick={() => setConfirmResetBuiltins(true)}
+            >
+              {t("rules.resetBuiltins")}
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -283,11 +401,21 @@ export function RulesTab({
           <Button
             variant="ghost"
             size="sm"
-            icon={<Download className="w-3.5 h-3.5" />}
+            icon={<Copy className="w-3.5 h-3.5" />}
             onClick={() => void onExportRules()}
           >
             {t("common.export")}
           </Button>
+          {onSaveRulesFile && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<Download className="w-3.5 h-3.5" />}
+              onClick={() => void onSaveRulesFile()}
+            >
+              {t("common.saveFile")}
+            </Button>
+          )}
           <Button
             variant="primary"
             size="sm"
@@ -301,6 +429,27 @@ export function RulesTab({
           </Button>
         </div>
       </div>
+
+      {/* Scene Presets */}
+      {rules.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
+          <span className="text-[var(--muted)] mr-1">{t("rules.presetsLabel")}</span>
+          {SCENE_PRESETS.map((preset) => (
+            <Button
+              key={preset.id}
+              variant="secondary"
+              size="sm"
+              className="!h-7 !px-2.5 !text-[11.5px]"
+              aria-label={`${t("rules.presetsLabel")}: ${t(preset.labelKey)}`}
+              loading={applyingPreset === preset.id}
+              disabled={Boolean(applyingPreset && applyingPreset !== preset.id)}
+              onClick={() => void handleApplyPreset(preset)}
+            >
+              {t(preset.labelKey)}
+            </Button>
+          ))}
+        </div>
+      )}
 
       {/* Collapsible Group Drawers */}
       {groupedSections.length === 0 ? (
@@ -401,6 +550,20 @@ export function RulesTab({
                             )}
                             <button
                               type="button"
+                              aria-label={`${t("common.probe")} ${rule.name}`}
+                              title={
+                                !rule.enabled
+                                  ? t("rules.probeDisabledHint")
+                                  : `${t("common.probe")} ${rule.name}`
+                              }
+                              disabled={Boolean(activeJob) || !rule.enabled}
+                              onClick={() => void onProbe([rule.id]).catch(() => {})}
+                              className="p-1 rounded-md text-[var(--muted)] hover:text-[var(--primary-text)] hover:bg-[var(--primary-soft)] cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
                               aria-label={`${t("common.edit")} ${rule.name}`}
                               onClick={() => {
                                 setEditingRule(rule);
@@ -410,6 +573,27 @@ export function RulesTab({
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
+                            {rule.builtin && onResetRule && (
+                              <button
+                                type="button"
+                                aria-label={`${t("rules.resetRule")} ${rule.name}`}
+                                title={t("rules.resetRule")}
+                                disabled={resettingRuleId === rule.id}
+                                onClick={async () => {
+                                  setResettingRuleId(rule.id);
+                                  try {
+                                    await onResetRule(rule.id);
+                                  } catch {
+                                    // toast already surfaced
+                                  } finally {
+                                    setResettingRuleId(null);
+                                  }
+                                }}
+                                className="p-1 rounded-md text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer shrink-0 disabled:opacity-40"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             {!rule.builtin && (
                               <button
                                 type="button"
@@ -464,6 +648,30 @@ export function RulesTab({
         }}
       />
 
+      <ConfirmDialog
+        open={confirmResetBuiltins}
+        title={t("rules.resetBuiltinsTitle")}
+        description={t("rules.resetBuiltinsDesc")}
+        confirmLabel={t("rules.resetBuiltins")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
+        danger
+        loading={resettingBuiltins}
+        onClose={() => setConfirmResetBuiltins(false)}
+        onConfirm={async () => {
+          if (!onResetBuiltinRules) return;
+          setResettingBuiltins(true);
+          try {
+            await onResetBuiltinRules();
+            setConfirmResetBuiltins(false);
+          } catch {
+            // keep dialog open on error
+          } finally {
+            setResettingBuiltins(false);
+          }
+        }}
+      />
+
       <Dialog
         open={importOpen}
         onClose={busy ? () => {} : () => setImportOpen(false)}
@@ -493,6 +701,7 @@ export function RulesTab({
                     allowOverwrite: importAllowOverwrite || undefined,
                   });
                   setImportContent("");
+                  setImportFileName("");
                   setImportUrl("");
                   setImportSha256("");
                   setImportEd25519Key("");
@@ -525,14 +734,38 @@ export function RulesTab({
           />
 
           {importMode === "paste" ? (
-            <textarea
-              aria-label={t("rules.importPlaceholder")}
-              rows={6}
-              value={importContent}
-              onChange={(e) => setImportContent(e.target.value)}
-              placeholder={t("rules.importPlaceholder")}
-              className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
-            />
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".yaml,.yml,.json,.txt"
+                  onChange={(e) => void handleImportFile(e)}
+                  className="hidden"
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<FileUp className="w-3.5 h-3.5" />}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {t("rules.importChooseFile")}
+                </Button>
+                {importFileName && (
+                  <span className="text-[11.5px] font-mono text-[var(--text-secondary)] truncate">
+                    {importFileName}
+                  </span>
+                )}
+              </div>
+              <textarea
+                aria-label={t("rules.importPlaceholder")}
+                rows={6}
+                value={importContent}
+                onChange={(e) => setImportContent(e.target.value)}
+                placeholder={t("rules.importPlaceholder")}
+                className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+              />
+            </div>
           ) : (
             <input
               aria-label={t("rules.importUrlPlaceholder")}
@@ -546,6 +779,7 @@ export function RulesTab({
           <div className="pt-0.5">
             <button
               type="button"
+              aria-expanded={showImportVerify}
               onClick={() => setShowImportVerify((v) => !v)}
               className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
             >

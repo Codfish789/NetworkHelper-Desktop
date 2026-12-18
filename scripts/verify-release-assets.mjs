@@ -14,61 +14,116 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const isX64 = (name) => /(?:^|[._-])(x86_64|x64|amd64)(?:[._-]|$)/i.test(name);
+const isArm64 = (name) => /(?:^|[._-])(aarch64|arm64)(?:[._-]|$)/i.test(name);
+
 export const REQUIRED_RELEASE_ASSETS = [
   {
-    id: "windows-installer",
-    label: "Windows installer (*.exe)",
-    test: (name) => /\.exe$/i.test(name),
+    id: "windows-x64-installer",
+    label: "Windows x64 installer (*_x64-setup.exe)",
+    test: (name) => /\.exe$/i.test(name) && isX64(name),
   },
   {
-    id: "windows-checksums",
+    id: "windows-x64-checksums",
     label: "SHA256SUMS-x86_64-pc-windows-msvc.txt",
     test: (name) => name === "SHA256SUMS-x86_64-pc-windows-msvc.txt",
   },
   {
-    id: "macos-installer",
-    label: "macOS installer (*.dmg)",
-    test: (name) => /\.dmg$/i.test(name),
+    id: "windows-arm64-installer",
+    label: "Windows ARM64 installer (*_arm64-setup.exe)",
+    test: (name) => /\.exe$/i.test(name) && isArm64(name),
   },
   {
-    id: "macos-checksums",
+    id: "windows-arm64-checksums",
+    label: "SHA256SUMS-aarch64-pc-windows-msvc.txt",
+    test: (name) => name === "SHA256SUMS-aarch64-pc-windows-msvc.txt",
+  },
+  {
+    id: "macos-arm64-installer",
+    label: "macOS Apple Silicon installer (*_aarch64.dmg)",
+    test: (name) => /\.dmg$/i.test(name) && isArm64(name),
+  },
+  {
+    id: "macos-arm64-checksums",
     label: "SHA256SUMS-aarch64-apple-darwin.txt",
     test: (name) => name === "SHA256SUMS-aarch64-apple-darwin.txt",
   },
   {
-    id: "linux-appimage",
-    label: "Linux AppImage (*.AppImage)",
-    test: (name) => /\.AppImage$/.test(name),
+    id: "macos-x64-installer",
+    label: "macOS Intel installer (*_x64.dmg)",
+    test: (name) => /\.dmg$/i.test(name) && isX64(name),
   },
   {
-    id: "linux-deb",
-    label: "Linux Debian package (*.deb)",
-    test: (name) => /\.deb$/i.test(name),
+    id: "macos-x64-checksums",
+    label: "SHA256SUMS-x86_64-apple-darwin.txt",
+    test: (name) => name === "SHA256SUMS-x86_64-apple-darwin.txt",
   },
   {
-    id: "linux-rpm",
-    label: "Linux RPM package (*.rpm)",
-    test: (name) => /\.rpm$/i.test(name),
+    id: "linux-x64-appimage",
+    label: "Linux x64 AppImage (*_amd64.AppImage)",
+    test: (name) => /\.AppImage$/.test(name) && isX64(name),
   },
   {
-    id: "linux-checksums",
+    id: "linux-x64-deb",
+    label: "Linux x64 Debian package (*_amd64.deb)",
+    test: (name) => /\.deb$/i.test(name) && isX64(name),
+  },
+  {
+    id: "linux-x64-rpm",
+    label: "Linux x64 RPM package (*.x86_64.rpm)",
+    test: (name) => /\.rpm$/i.test(name) && isX64(name),
+  },
+  {
+    id: "linux-x64-checksums",
     label: "SHA256SUMS-x86_64-unknown-linux-gnu.txt",
     test: (name) => name === "SHA256SUMS-x86_64-unknown-linux-gnu.txt",
+  },
+  {
+    id: "linux-arm64-appimage",
+    label: "Linux ARM64 AppImage (*_aarch64.AppImage)",
+    test: (name) => /\.AppImage$/.test(name) && isArm64(name),
+  },
+  {
+    id: "linux-arm64-deb",
+    label: "Linux ARM64 Debian package (*_arm64.deb)",
+    test: (name) => /\.deb$/i.test(name) && isArm64(name),
+  },
+  {
+    id: "linux-arm64-rpm",
+    label: "Linux ARM64 RPM package (*.aarch64.rpm)",
+    test: (name) => /\.rpm$/i.test(name) && isArm64(name),
+  },
+  {
+    id: "linux-arm64-checksums",
+    label: "SHA256SUMS-aarch64-unknown-linux-gnu.txt",
+    test: (name) => name === "SHA256SUMS-aarch64-unknown-linux-gnu.txt",
   },
 ];
 
 export const PLATFORM_CHECKSUM_GROUPS = [
   {
     manifest: "SHA256SUMS-x86_64-pc-windows-msvc.txt",
-    matchesInstaller: (name) => /\.exe$/i.test(name),
+    matchesInstaller: (name) => /\.exe$/i.test(name) && isX64(name),
+  },
+  {
+    manifest: "SHA256SUMS-aarch64-pc-windows-msvc.txt",
+    matchesInstaller: (name) => /\.exe$/i.test(name) && isArm64(name),
   },
   {
     manifest: "SHA256SUMS-aarch64-apple-darwin.txt",
-    matchesInstaller: (name) => /\.dmg$/i.test(name),
+    matchesInstaller: (name) => /\.dmg$/i.test(name) && isArm64(name),
+  },
+  {
+    manifest: "SHA256SUMS-x86_64-apple-darwin.txt",
+    matchesInstaller: (name) => /\.dmg$/i.test(name) && isX64(name),
   },
   {
     manifest: "SHA256SUMS-x86_64-unknown-linux-gnu.txt",
-    matchesInstaller: (name) => /\.AppImage$|\.(deb|rpm)$/i.test(name),
+    matchesInstaller: (name) => (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isX64(name),
+  },
+  {
+    manifest: "SHA256SUMS-aarch64-unknown-linux-gnu.txt",
+    matchesInstaller: (name) => (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isArm64(name),
   },
 ];
 
@@ -301,28 +356,43 @@ function runSelfTest() {
     assets: [
       { name: "NetworkHelper.Desktop_1.0.0_x64-setup.exe", size: 1000 },
       { name: "SHA256SUMS-x86_64-pc-windows-msvc.txt", size: 100 },
+      { name: "NetworkHelper.Desktop_1.0.0_arm64-setup.exe", size: 1000 },
+      { name: "SHA256SUMS-aarch64-pc-windows-msvc.txt", size: 100 },
       { name: "NetworkHelper.Desktop_1.0.0_aarch64.dmg", size: 1000 },
       { name: "SHA256SUMS-aarch64-apple-darwin.txt", size: 100 },
+      { name: "NetworkHelper.Desktop_1.0.0_x64.dmg", size: 1000 },
+      { name: "SHA256SUMS-x86_64-apple-darwin.txt", size: 100 },
       { name: "NetworkHelper.Desktop_1.0.0_amd64.AppImage", size: 1000 },
       { name: "NetworkHelper.Desktop_1.0.0_amd64.deb", size: 1000 },
       { name: "NetworkHelper.Desktop_1.0.0-1.x86_64.rpm", size: 1000 },
       { name: "SHA256SUMS-x86_64-unknown-linux-gnu.txt", size: 300 },
+      { name: "NetworkHelper.Desktop_1.0.0_aarch64.AppImage", size: 1000 },
+      { name: "NetworkHelper.Desktop_1.0.0_arm64.deb", size: 1000 },
+      { name: "NetworkHelper.Desktop_1.0.0-1.aarch64.rpm", size: 1000 },
+      { name: "SHA256SUMS-aarch64-unknown-linux-gnu.txt", size: 300 },
     ],
   };
   const validSums = {
     "SHA256SUMS-x86_64-pc-windows-msvc.txt": `${h("a")}  NetworkHelper Desktop_1.0.0_x64-setup.exe\n`,
+    "SHA256SUMS-aarch64-pc-windows-msvc.txt": `${h("1")}  NetworkHelper Desktop_1.0.0_arm64-setup.exe\n`,
     "SHA256SUMS-aarch64-apple-darwin.txt": `${h("b")} *./NetworkHelper.Desktop_1.0.0_aarch64.dmg\n`,
+    "SHA256SUMS-x86_64-apple-darwin.txt": `${h("2")}  NetworkHelper.Desktop_1.0.0_x64.dmg\n`,
     "SHA256SUMS-x86_64-unknown-linux-gnu.txt": [
       `${h("c")}  NetworkHelper.Desktop_1.0.0_amd64.AppImage`,
       `${h("d")}  NetworkHelper.Desktop_1.0.0_amd64.deb`,
       `${h("e")}  NetworkHelper.Desktop_1.0.0-1.x86_64.rpm`,
+    ].join("\n"),
+    "SHA256SUMS-aarch64-unknown-linux-gnu.txt": [
+      `${h("3")}  NetworkHelper.Desktop_1.0.0_aarch64.AppImage`,
+      `${h("4")}  NetworkHelper.Desktop_1.0.0_arm64.deb`,
+      `${h("5")}  NetworkHelper.Desktop_1.0.0-1.aarch64.rpm`,
     ].join("\n"),
   };
   const okRes = verifyDraftReleaseAssets(sampleRelease, "v1.0.0", {
     checksums: validSums,
     requireChecksums: true,
   });
-  if (!okRes.ok || Object.keys(okRes.verifiedInstallers).length !== 5) {
+  if (!okRes.ok || Object.keys(okRes.verifiedInstallers).length !== 10) {
     throw new Error(`self-test expected valid release to pass: ${JSON.stringify(okRes.errors)}`);
   }
   const badSums = {

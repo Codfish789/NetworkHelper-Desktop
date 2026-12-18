@@ -7,23 +7,28 @@ describe("applyOutcome classification", () => {
       action: "manual",
       success: false,
       hostsCommitted: false,
-      hostsError: "hosts file locked",
+      warnings: ["hosts file locked"],
     });
     expect(explicit).toEqual({
       status: "failed",
       hostsCommitted: false,
       detail: "hosts file locked",
+      skippedCount: 0,
+      skippedRules: [],
     });
 
-    const legacy = classifyApplyOutcome({
+    const uncommitted = classifyApplyOutcome({
       action: "apply",
       success: false,
-      hostsError: "hosts file is read-only",
+      hostsCommitted: false,
+      stateError: "hosts file is read-only",
     });
-    expect(legacy).toEqual({
+    expect(uncommitted).toEqual({
       status: "failed",
       hostsCommitted: false,
       detail: "hosts file is read-only",
+      skippedCount: 0,
+      skippedRules: [],
     });
   });
 
@@ -50,6 +55,8 @@ describe("applyOutcome classification", () => {
       status: "partial",
       hostsCommitted: true,
       detail: "dns responder unavailable",
+      skippedCount: 0,
+      skippedRules: [],
     });
 
     const warningsOnly = classifyApplyOutcome({
@@ -63,6 +70,26 @@ describe("applyOutcome classification", () => {
       status: "partial",
       hostsCommitted: true,
       detail: "DNS cache flush skipped",
+      skippedCount: 0,
+      skippedRules: [],
+    });
+
+    const skippedOnly = classifyApplyOutcome(
+      {
+        action: "apply",
+        success: true,
+        hostsCommitted: true,
+        skippedNoCandidate: 2,
+        skippedRules: ["rule-a", "rule-b"],
+      },
+      (count, rules) => `${count} skipped (${rules})`,
+    );
+    expect(skippedOnly).toEqual({
+      status: "partial",
+      hostsCommitted: true,
+      detail: "2 skipped (rule-a, rule-b)",
+      skippedCount: 2,
+      skippedRules: ["rule-a", "rule-b"],
     });
   });
 
@@ -78,6 +105,8 @@ describe("applyOutcome classification", () => {
       status: "success",
       hostsCommitted: true,
       detail: "",
+      skippedCount: 0,
+      skippedRules: [],
     });
 
     expect(

@@ -2,10 +2,12 @@
 use crate::service_bridge::connect_local_ipc;
 use crate::service_bridge::{ipc_http_exchange_with_headers, ServiceBridge};
 use futures_util::StreamExt;
+use networkhelper_service_protocol::http_util::ChunkedBodyDecoder;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -195,6 +197,72 @@ pub fn validate_ipc_path(raw: &str) -> Result<String, String> {
         }
     }
     Ok(trimmed.to_string())
+}
+
+/// Lock-free deduplicator for `core-connection` events so repeated reconnect ticks do not spam
+/// identical `{ "connected": false }` payloads to the WebView.
+#[derive(Clone, Default)]
+struct ConnectionStateEmitter {
+    /// `0` = never emitted, `1` = disconnected (`false`), `2` = connected (`true`).
+    state: Arc<AtomicU8>,
+}
+
+impl ConnectionStateEmitter {
+    fn should_emit(&self, connected: bool) -> bool {
+        let next = if connected { 2 } else { 1 };
+        self.state.swap(next, Ordering::AcqRel) != next
+    }
+
+    fn emit_if_changed(&self, app: &AppHandle, connected: bool) {
+        if self.should_emit(connected) {
+            let _ = app.emit(
+                "core-connection",
+                serde_json::json!({ "connected": connected }),
+            );
+        }
+    }
+}
+
+struct RequestError {
+    message: String,
+    is_transport: bool,
+}
+
+impl RequestError {
+    fn transport(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            is_transport: true,
+        }
+    }
+
+    fn other(msg: impl Into<String>) -> Self {
+        Self {
+            message: msg.into(),
+            is_transport: false,
+        }
+    }
+}
+
+fn endpoints_differ(a: &EndpointConfig, b: &EndpointConfig) -> bool {
+    a.http_url != b.http_url || a.ipc_path != b.ipc_path || a.secret != b.secret
+}
+
+fn ipc_fallback_endpoint(ep: &EndpointConfig) -> Option<EndpointConfig> {
+    if ep.http_url.trim().is_empty() {
+        return None;
+    }
+    let ipc = ep
+        .ipc_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(EndpointConfig {
+        http_url: String::new(),
+        ipc_path: Some(ipc.to_string()),
+        secret: ep.secret.clone(),
+        mode: ep.mode.clone(),
+    })
 }
 
 /// Async typed client for NetworkHelper-Core Control API v1.
@@ -434,16 +502,16 @@ impl CoreClient {
     }
 
     fn collect_endpoint_file_paths(
-        elevated_windows: bool,
+        privileged: bool,
         env_data_dir: Option<&str>,
         appdata: Option<&str>,
         fallback_user_dir: Option<&std::path::Path>,
     ) -> Vec<PathBuf> {
         let system_ep =
             networkhelper_service_protocol::default_system_data_dir().join("core-endpoint.json");
-        if elevated_windows {
-            // Elevated Windows processes MUST NEVER read Medium-IL user-writable %APPDATA% / %LOCALAPPDATA%
-            // endpoint descriptors; restrict discovery strictly to admin-private ProgramData.
+        if privileged {
+            // Privileged processes (elevated Windows or root on Unix) MUST NEVER read ambient
+            // user-writable endpoint descriptors; restrict discovery strictly to the system dir.
             return vec![system_ep];
         }
 
@@ -500,9 +568,11 @@ impl CoreClient {
 
     fn collect_endpoint_file_candidates() -> Vec<EndpointConfig> {
         #[cfg(target_os = "windows")]
-        let elevated_windows = crate::service_bridge::is_process_elevated();
-        #[cfg(not(target_os = "windows"))]
-        let elevated_windows = false;
+        let privileged = crate::service_bridge::is_process_elevated();
+        #[cfg(unix)]
+        let privileged = networkhelper_service_protocol::unix_hardening::is_root();
+        #[cfg(not(any(target_os = "windows", unix)))]
+        let privileged = false;
 
         let env_dir = std::env::var("NETWORKHELPER_DATA_DIR").ok();
         #[cfg(target_os = "windows")]
@@ -515,7 +585,7 @@ impl CoreClient {
         let fallback_dir: Option<PathBuf> = None;
 
         let paths = Self::collect_endpoint_file_paths(
-            elevated_windows,
+            privileged,
             env_dir.as_deref(),
             appdata.as_deref(),
             fallback_dir.as_deref(),
@@ -524,9 +594,18 @@ impl CoreClient {
         let mut out: Vec<EndpointConfig> = Vec::new();
         for path in paths {
             #[cfg(target_os = "windows")]
-            if elevated_windows
+            if privileged
                 && networkhelper_service_protocol::win_hardening::verify_admin_write_protected(
                     &path, true,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            #[cfg(unix)]
+            if privileged
+                && networkhelper_service_protocol::unix_hardening::verify_root_write_protected(
+                    &path,
                 )
                 .is_err()
             {
@@ -713,12 +792,14 @@ impl CoreClient {
         path: &str,
         body: Option<&Value>,
         timeout: Duration,
-    ) -> Result<(u16, String), String> {
+    ) -> Result<(u16, String), RequestError> {
         // If HTTP is disabled ("") and local IPC is configured, speak Control API over local Named Pipe / UDS.
         if ep.http_url.trim().is_empty() {
             if let Some(ref ipc) = ep.ipc_path {
                 let payload = match body {
-                    Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+                    Some(v) => {
+                        serde_json::to_vec(v).map_err(|e| RequestError::other(e.to_string()))?
+                    }
                     None => Vec::new(),
                 };
                 let mut headers: Vec<(&str, String)> = Vec::new();
@@ -747,8 +828,12 @@ impl CoreClient {
                 )
                 .await
                 .map_err(|_| {
-                    format!("Core IPC request timed out after {}s", timeout.as_secs())
-                })??;
+                    RequestError::transport(format!(
+                        "Core IPC request timed out after {}s",
+                        timeout.as_secs()
+                    ))
+                })?
+                .map_err(RequestError::transport)?;
                 return Ok((resp.status, resp.body));
             }
         }
@@ -774,11 +859,17 @@ impl CoreClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("Core unreachable ({}): {}", url, e))?;
+            .map_err(|e| RequestError::transport(format!("Core unreachable ({}): {}", url, e)))?;
         let status = resp.status().as_u16();
         let text = tokio::time::timeout(timeout, read_bounded_response_text(resp))
             .await
-            .map_err(|_| format!("Core response read timed out after {}s", timeout.as_secs()))??;
+            .map_err(|_| {
+                RequestError::other(format!(
+                    "Core response read timed out after {}s",
+                    timeout.as_secs()
+                ))
+            })?
+            .map_err(RequestError::other)?;
         Ok((status, text))
     }
 
@@ -792,6 +883,20 @@ impl CoreClient {
         self.request_with_timeout(method, path, body, timeout).await
     }
 
+    async fn resolve_transport_retry_target(
+        &self,
+        failed_ep: &EndpointConfig,
+    ) -> Option<EndpointConfig> {
+        if self.is_manual_override().await {
+            return None;
+        }
+        let refreshed = self.refresh_discovered_endpoint().await;
+        if endpoints_differ(failed_ep, &refreshed) {
+            return Some(refreshed);
+        }
+        ipc_fallback_endpoint(&refreshed)
+    }
+
     pub async fn request_with_timeout(
         &self,
         method: Method,
@@ -801,19 +906,31 @@ impl CoreClient {
     ) -> Result<Value, String> {
         let ep = self.get_endpoint().await;
         let loc = self.get_locale().await;
-        let (status, text) = self
+        let (status, text) = match self
             .execute_raw_request(&ep, &loc, &method, path, body.as_ref(), timeout)
-            .await?;
+            .await
+        {
+            Ok(ok) => ok,
+            Err(err) if err.is_transport && is_safe_retry_method(&method) => {
+                if let Some(retry_ep) = self.resolve_transport_retry_target(&ep).await {
+                    let (retry_status, retry_text) = self
+                        .execute_raw_request(&retry_ep, &loc, &method, path, body.as_ref(), timeout)
+                        .await
+                        .map_err(|e| e.message)?;
+                    return decode_core_json_response(retry_status, &retry_text);
+                }
+                return Err(err.message);
+            }
+            Err(err) => return Err(err.message),
+        };
 
         if status == 401 && !self.is_manual_override().await {
             let refreshed = self.refresh_discovered_endpoint().await;
-            let changed = refreshed.http_url != ep.http_url
-                || refreshed.ipc_path != ep.ipc_path
-                || refreshed.secret != ep.secret;
-            if changed && is_safe_retry_method(&method) {
+            if endpoints_differ(&ep, &refreshed) && is_safe_retry_method(&method) {
                 let (retry_status, retry_text) = self
                     .execute_raw_request(&refreshed, &loc, &method, path, body.as_ref(), timeout)
-                    .await?;
+                    .await
+                    .map_err(|e| e.message)?;
                 return decode_core_json_response(retry_status, &retry_text);
             }
         }
@@ -825,7 +942,7 @@ impl CoreClient {
         ep: &EndpointConfig,
         path: &str,
         timeout: Duration,
-    ) -> Result<(u16, String), String> {
+    ) -> Result<(u16, String), RequestError> {
         if ep.http_url.trim().is_empty() {
             if let Some(ref ipc) = ep.ipc_path {
                 let mut headers: Vec<(&str, String)> = Vec::new();
@@ -842,8 +959,12 @@ impl CoreClient {
                 )
                 .await
                 .map_err(|_| {
-                    format!("Core IPC request timed out after {}s", timeout.as_secs())
-                })??;
+                    RequestError::transport(format!(
+                        "Core IPC request timed out after {}s",
+                        timeout.as_secs()
+                    ))
+                })?
+                .map_err(RequestError::transport)?;
                 return Ok((resp.status, resp.body));
             }
         }
@@ -854,32 +975,56 @@ impl CoreClient {
                 req = req.bearer_auth(secret);
             }
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| RequestError::transport(format!("Core unreachable ({}): {}", url, e)))?;
         let status = resp.status().as_u16();
         let text = tokio::time::timeout(timeout, read_bounded_response_text(resp))
             .await
-            .map_err(|_| format!("Core response read timed out after {}s", timeout.as_secs()))??;
+            .map_err(|_| {
+                RequestError::other(format!(
+                    "Core response read timed out after {}s",
+                    timeout.as_secs()
+                ))
+            })?
+            .map_err(RequestError::other)?;
         Ok((status, text))
     }
 
     pub async fn get_text(&self, path: &str) -> Result<String, String> {
         let timeout = Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS);
         let ep = self.get_endpoint().await;
-        let (mut status, mut text) = self.execute_text_once(&ep, path, timeout).await?;
+        let (mut status, mut text) = match self.execute_text_once(&ep, path, timeout).await {
+            Ok(ok) => ok,
+            Err(err) if err.is_transport => {
+                if let Some(retry_ep) = self.resolve_transport_retry_target(&ep).await {
+                    let (retry_status, retry_text) = self
+                        .execute_text_once(&retry_ep, path, timeout)
+                        .await
+                        .map_err(|e| e.message)?;
+                    if !(200..300).contains(&retry_status) {
+                        return Err(format_core_http_error(retry_status, &retry_text));
+                    }
+                    return Ok(retry_text);
+                }
+                return Err(err.message);
+            }
+            Err(err) => return Err(err.message),
+        };
         if status == 401 && !self.is_manual_override().await {
             let refreshed = self.refresh_discovered_endpoint().await;
-            let changed = refreshed.http_url != ep.http_url
-                || refreshed.ipc_path != ep.ipc_path
-                || refreshed.secret != ep.secret;
-            if changed {
-                let (retry_status, retry_text) =
-                    self.execute_text_once(&refreshed, path, timeout).await?;
+            if endpoints_differ(&ep, &refreshed) {
+                let (retry_status, retry_text) = self
+                    .execute_text_once(&refreshed, path, timeout)
+                    .await
+                    .map_err(|e| e.message)?;
                 status = retry_status;
                 text = retry_text;
             }
         }
         if !(200..300).contains(&status) {
-            return Err(format!("HTTP {}", status));
+            return Err(format_core_http_error(status, &text));
         }
         Ok(text)
     }
@@ -903,6 +1048,7 @@ impl CoreClient {
             let mut reconnect_attempt: u64 = 0;
             let mut log_next_connect_info = true;
             let mut auth_warn_limiter = SseAuthWarnLimiter::default();
+            let conn_emitter = ConnectionStateEmitter::default();
 
             loop {
                 let ep = self.refresh_discovered_endpoint().await;
@@ -942,6 +1088,8 @@ impl CoreClient {
                             if let Some(Ok(Ok(stream))) = connect_res {
                                 let app_for_conn = app.clone();
                                 let app_for_ev = app.clone();
+                                let emitter_for_conn = conn_emitter.clone();
+                                let locale_for_ev = Arc::clone(&self.locale);
                                 let mut connected_at: Option<std::time::Instant> = None;
                                 let mut received_event = false;
                                 match stream_sse_over_http1(
@@ -959,13 +1107,19 @@ impl CoreClient {
                                         } else {
                                             debug!("Reconnected to NetworkHelper-Core SSE event stream via local IPC");
                                         }
-                                        let _ = app_for_conn.emit(
-                                            "core-connection",
-                                            serde_json::json!({ "connected": true }),
-                                        );
+                                        emitter_for_conn.emit_if_changed(&app_for_conn, true);
                                     },
                                     |val| {
                                         received_event = true;
+                                        let loc = locale_for_ev
+                                            .try_read()
+                                            .map(|l| crate::i18n::Locale::from_tag(&l))
+                                            .unwrap_or(crate::i18n::Locale::EnUS);
+                                        crate::tray::inspect_sse_event_for_tray(
+                                            &app_for_ev,
+                                            loc,
+                                            &val,
+                                        );
                                         let _ = app_for_ev.emit("core-event", val);
                                     },
                                 )
@@ -999,7 +1153,27 @@ impl CoreClient {
                                             debug!("Core IPC SSE stream closed by server");
                                         }
                                     }
-                                    Err(err) => {
+                                    Err(SseStreamError::HttpStatus(status)) => {
+                                        if is_sse_auth_rejection(status) {
+                                            match auth_warn_limiter
+                                                .on_rejection(std::time::Instant::now())
+                                            {
+                                                Some(suppressed) => warn!(
+                                                    status,
+                                                    transport = "ipc",
+                                                    suppressed_since_last_warn = suppressed,
+                                                    "Core IPC SSE request rejected (unauthorized); check the Core API secret"
+                                                ),
+                                                None => debug!(
+                                                    "Core IPC SSE returned HTTP {}",
+                                                    status
+                                                ),
+                                            }
+                                        } else {
+                                            debug!("Core IPC SSE returned HTTP {}", status);
+                                        }
+                                    }
+                                    Err(SseStreamError::Other(err)) => {
                                         if let Some(started) = connected_at {
                                             if started.elapsed() >= SSE_HEALTHY_MIN_DURATION {
                                                 backoff_secs = 1;
@@ -1017,7 +1191,7 @@ impl CoreClient {
                         }
                     }
 
-                    let _ = app.emit("core-connection", serde_json::json!({ "connected": false }));
+                    conn_emitter.emit_if_changed(&app, false);
                     if endpoint_changed {
                         continue;
                     }
@@ -1088,8 +1262,7 @@ impl CoreClient {
                             } else {
                                 debug!("Reconnected to NetworkHelper-Core SSE event stream");
                             }
-                            let _ = app
-                                .emit("core-connection", serde_json::json!({ "connected": true }));
+                            conn_emitter.emit_if_changed(&app, true);
                             let mut stream = resp.bytes_stream();
                             let mut raw_buf: Vec<u8> = Vec::with_capacity(8192);
 
@@ -1123,6 +1296,14 @@ impl CoreClient {
                                             &mut last_instance_id,
                                             |val| {
                                                 received_event = true;
+                                                let loc = self
+                                                    .locale
+                                                    .try_read()
+                                                    .map(|l| crate::i18n::Locale::from_tag(&l))
+                                                    .unwrap_or(crate::i18n::Locale::EnUS);
+                                                crate::tray::inspect_sse_event_for_tray(
+                                                    &app, loc, &val,
+                                                );
                                                 let _ = app.emit("core-event", val);
                                             },
                                         );
@@ -1190,7 +1371,7 @@ impl CoreClient {
                     }
                 }
 
-                let _ = app.emit("core-connection", serde_json::json!({ "connected": false }));
+                conn_emitter.emit_if_changed(&app, false);
                 if endpoint_changed {
                     continue;
                 }
@@ -1226,7 +1407,8 @@ pub(crate) fn default_timeout_for_path(path: &str) -> Duration {
     let is_slow = base == "/api/v1/ip-update/run"
         || base == "/api/v1/subscriptions/sync-all"
         || base == "/api/v1/cloudflare/refresh"
-        || (base.starts_with("/api/v1/subscriptions/") && base.ends_with("/sync"));
+        || (base.starts_with("/api/v1/subscriptions/")
+            && (base.ends_with("/sync") || base.ends_with("/preview")));
     if is_slow {
         Duration::from_secs(SLOW_REQUEST_TIMEOUT_SECS)
     } else {
@@ -1314,18 +1496,27 @@ async fn read_bounded_response_text(resp: reqwest::Response) -> Result<String, S
     String::from_utf8(buf).map_err(|e| format!("Core response is not valid UTF-8: {}", e))
 }
 
+fn format_core_http_error(status: u16, text: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<Value>(text) {
+        if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
+            let code = val
+                .pointer("/error/code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("CORE_ERROR");
+            return format!("[{}] {}", code, msg);
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("HTTP {}", status)
+    } else {
+        format!("HTTP {}: {}", status, trimmed)
+    }
+}
+
 fn decode_core_json_response(status: u16, text: &str) -> Result<Value, String> {
     if !(200..300).contains(&status) {
-        if let Ok(val) = serde_json::from_str::<Value>(text) {
-            if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
-                let code = val
-                    .pointer("/error/code")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("CORE_ERROR");
-                return Err(format!("[{}] {}", code, msg));
-            }
-        }
-        return Err(format!("HTTP {}: {}", status, text.trim()));
+        return Err(format_core_http_error(status, text));
     }
     if text.trim().is_empty() {
         return Ok(serde_json::json!({}));
@@ -1378,17 +1569,26 @@ fn parse_and_track_sse_frames<F>(
             continue;
         }
         let joined = data_lines.join("\n");
-        if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-            if let Some(inst) = val.get("instanceId").and_then(|s| s.as_str()) {
-                if last_instance_id.as_deref() != Some(inst) {
-                    *last_instance_id = Some(inst.to_string());
-                    *cursor = 0;
+        match serde_json::from_str::<Value>(&joined) {
+            Ok(val) => {
+                if let Some(inst) = val.get("instanceId").and_then(|s| s.as_str()) {
+                    if last_instance_id.as_deref() != Some(inst) {
+                        *last_instance_id = Some(inst.to_string());
+                        *cursor = 0;
+                    }
                 }
+                if let Some(seq) = val.get("seq").and_then(|s| s.as_i64()) {
+                    *cursor = seq;
+                }
+                on_event(val);
             }
-            if let Some(seq) = val.get("seq").and_then(|s| s.as_i64()) {
-                *cursor = seq;
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    bytes = joined.len(),
+                    "Ignoring malformed SSE JSON payload"
+                );
             }
-            on_event(val);
         }
     }
 }
@@ -1400,95 +1600,23 @@ enum SseStreamExit {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ChunkState {
-    SizeLine,
-    Data(usize),
-    Crlf,
-    Done,
+enum SseStreamError {
+    HttpStatus(u16),
+    Other(String),
 }
 
-/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` body decoder supporting arbitrary
-/// chunk/read-boundary splits for streaming SSE over local Named Pipes and Unix Domain Sockets.
-struct ChunkedBodyDecoder {
-    in_buf: Vec<u8>,
-    state: ChunkState,
-}
-
-impl ChunkedBodyDecoder {
-    fn new() -> Self {
-        Self {
-            in_buf: Vec::with_capacity(4096),
-            state: ChunkState::SizeLine,
+impl std::fmt::Display for SseStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus(status) => write!(f, "Core IPC SSE returned HTTP {}", status),
+            Self::Other(msg) => f.write_str(msg),
         }
     }
+}
 
-    /// Feeds raw bytes from the HTTP/1.1 transport into `out_buf`, returning `Ok(true)` once
-    /// the terminating `0\r\n` chunk has been consumed.
-    fn push(
-        &mut self,
-        bytes: &[u8],
-        out_buf: &mut Vec<u8>,
-        max_out: usize,
-    ) -> Result<bool, String> {
-        if self.in_buf.len().saturating_add(bytes.len()) > max_out {
-            return Err("IPC SSE chunked input buffer exceeded cap".into());
-        }
-        self.in_buf.extend_from_slice(bytes);
-        loop {
-            match self.state {
-                ChunkState::SizeLine => {
-                    let Some(crlf) = self.in_buf.windows(2).position(|w| w == b"\r\n") else {
-                        if self.in_buf.len() > 128 {
-                            return Err("HTTP chunk size line exceeded limit".into());
-                        }
-                        return Ok(false);
-                    };
-                    let size_str = std::str::from_utf8(&self.in_buf[..crlf])
-                        .map_err(|_| "invalid UTF-8 in HTTP chunk size")?
-                        .split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    let size = usize::from_str_radix(size_str, 16)
-                        .map_err(|_| format!("invalid HTTP chunk size '{}'", size_str))?;
-                    self.in_buf.drain(..crlf + 2);
-                    if size == 0 {
-                        self.state = ChunkState::Done;
-                        return Ok(true);
-                    }
-                    self.state = ChunkState::Data(size);
-                }
-                ChunkState::Data(remaining) => {
-                    if self.in_buf.is_empty() {
-                        return Ok(false);
-                    }
-                    let take = remaining.min(self.in_buf.len());
-                    if out_buf.len().saturating_add(take) > max_out {
-                        return Err("SSE frame exceeded 2 MiB cap".into());
-                    }
-                    out_buf.extend_from_slice(&self.in_buf[..take]);
-                    self.in_buf.drain(..take);
-                    let left = remaining - take;
-                    if left == 0 {
-                        self.state = ChunkState::Crlf;
-                    } else {
-                        self.state = ChunkState::Data(left);
-                        return Ok(false);
-                    }
-                }
-                ChunkState::Crlf => {
-                    if self.in_buf.len() < 2 {
-                        return Ok(false);
-                    }
-                    if &self.in_buf[..2] != b"\r\n" {
-                        return Err("malformed HTTP chunk terminator".into());
-                    }
-                    self.in_buf.drain(..2);
-                    self.state = ChunkState::SizeLine;
-                }
-                ChunkState::Done => return Ok(true),
-            }
-        }
+impl From<String> for SseStreamError {
+    fn from(msg: String) -> Self {
+        Self::Other(msg)
     }
 }
 
@@ -1502,7 +1630,7 @@ async fn stream_sse_over_http1<S, OnConnected, OnEvent>(
     last_instance_id: &mut Option<String>,
     on_connected: OnConnected,
     mut on_event: OnEvent,
-) -> Result<SseStreamExit, String>
+) -> Result<SseStreamExit, SseStreamError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     OnConnected: FnOnce(),
@@ -1544,10 +1672,14 @@ where
             .map_err(|_| "IPC SSE response header timed out".to_string())?
             .map_err(|e| format!("IPC SSE read header: {}", e))?;
         if n == 0 {
-            return Err("IPC SSE closed before response headers".into());
+            return Err(SseStreamError::Other(
+                "IPC SSE closed before response headers".into(),
+            ));
         }
         if header_buf.len() + n > MAX_SSE_HEADER_BYTES {
-            return Err("IPC SSE response headers exceeded 32 KiB cap".into());
+            return Err(SseStreamError::Other(
+                "IPC SSE response headers exceeded 32 KiB cap".into(),
+            ));
         }
         header_buf.extend_from_slice(&read_buf[..n]);
     };
@@ -1560,7 +1692,7 @@ where
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("invalid IPC SSE HTTP status line: {}", status_line))?;
     if !(200..300).contains(&status) {
-        return Err(format!("Core IPC SSE returned HTTP {}", status));
+        return Err(SseStreamError::HttpStatus(status));
     }
     let mut is_chunked = false;
     for line in head.lines().skip(1) {
@@ -1588,7 +1720,7 @@ where
             dec.push(initial_body, &mut sse_buf, MAX_SSE_BUFFER_BYTES)?
         } else {
             if initial_body.len() > MAX_SSE_BUFFER_BYTES {
-                return Err("SSE frame exceeded 2 MiB cap".into());
+                return Err(SseStreamError::Other("SSE frame exceeded 2 MiB cap".into()));
             }
             sse_buf.extend_from_slice(initial_body);
             false
@@ -1614,7 +1746,7 @@ where
                     dec.push(&read_buf[..n], &mut sse_buf, MAX_SSE_BUFFER_BYTES)?
                 } else {
                     if sse_buf.len() + n > MAX_SSE_BUFFER_BYTES {
-                        return Err("SSE frame exceeded 2 MiB cap".into());
+                        return Err(SseStreamError::Other("SSE frame exceeded 2 MiB cap".into()));
                     }
                     sse_buf.extend_from_slice(&read_buf[..n]);
                     false
@@ -1624,9 +1756,16 @@ where
                     return Ok(SseStreamExit::Closed);
                 }
             }
-            Ok(Err(e)) => return Err(format!("IPC SSE stream read error: {}", e)),
+            Ok(Err(e)) => {
+                return Err(SseStreamError::Other(format!(
+                    "IPC SSE stream read error: {}",
+                    e
+                )))
+            }
             Err(_) => {
-                return Err("Core IPC SSE stream timed out without heartbeat".into());
+                return Err(SseStreamError::Other(
+                    "Core IPC SSE stream timed out without heartbeat".into(),
+                ));
             }
         }
     }
@@ -1808,6 +1947,10 @@ mod tests {
         );
         assert_eq!(
             default_timeout_for_path("/api/v1/subscriptions/sub-1/sync"),
+            Duration::from_secs(SLOW_REQUEST_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            default_timeout_for_path("/api/v1/subscriptions/sub-1/preview"),
             Duration::from_secs(SLOW_REQUEST_TIMEOUT_SECS)
         );
         assert_eq!(
@@ -2094,5 +2237,68 @@ mod tests {
             limiter.on_rejection(t0 + SSE_AUTH_WARN_INTERVAL + Duration::from_secs(1)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn connection_state_emitter_deduplicates_identical_transitions() {
+        let emitter = ConnectionStateEmitter::default();
+        assert!(emitter.should_emit(false));
+        assert!(!emitter.should_emit(false));
+        assert!(emitter.should_emit(true));
+        assert!(!emitter.should_emit(true));
+        assert!(emitter.should_emit(false));
+    }
+
+    #[test]
+    fn format_core_http_error_and_ipc_fallback_behave_cleanly() {
+        assert_eq!(
+            format_core_http_error(
+                404,
+                r#"{"error":{"code":"NOT_FOUND","message":"log file not found"}}"#
+            ),
+            "[NOT_FOUND] log file not found"
+        );
+        assert_eq!(format_core_http_error(502, ""), "HTTP 502");
+
+        let dual = EndpointConfig {
+            http_url: "http://127.0.0.1:35566".into(),
+            ipc_path: Some(r"\\.\pipe\networkhelper-core".into()),
+            secret: Some("tok".into()),
+            mode: "service".into(),
+        };
+        let fb = ipc_fallback_endpoint(&dual).expect("ipc fallback");
+        assert!(fb.http_url.is_empty());
+        assert_eq!(fb.ipc_path.as_deref(), Some(r"\\.\pipe\networkhelper-core"));
+        assert!(ipc_fallback_endpoint(&fb).is_none());
+    }
+
+    #[tokio::test]
+    async fn ipc_http1_sse_reports_typed_http_status_for_401() {
+        let (client, mut server) = tokio::io::duplex(2048);
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1024];
+            let _ = server.read(&mut buf).await.unwrap();
+            server
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = server.shutdown().await;
+        });
+        let (_tx, mut rx) = watch::channel(0u64);
+        let mut cursor = 0i64;
+        let mut last_inst = None;
+        let err = stream_sse_over_http1(
+            client,
+            &mut cursor,
+            None,
+            &mut rx,
+            &mut last_inst,
+            || panic!("must not report connected on 401"),
+            |_| panic!("must not emit event on 401"),
+        )
+        .await
+        .unwrap_err();
+        server_task.await.unwrap();
+        assert_eq!(err, SseStreamError::HttpStatus(401));
     }
 }

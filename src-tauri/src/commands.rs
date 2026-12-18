@@ -2,23 +2,30 @@ use crate::core_client::{CoreClient, SLOW_REQUEST_TIMEOUT_SECS};
 use crate::i18n::Locale;
 use crate::logging::{
     desktop_logs_snapshot, export_and_open_core_logs_snapshot, is_path_under_system_core_dir,
-    is_unprivileged_desktop_process, open_known_logs_dir, DesktopLogsSnapshot,
+    is_unprivileged_desktop_process, normalize_log_level, open_known_logs_dir,
+    set_desktop_log_level, DesktopLogsSnapshot,
+};
+use crate::prefs::{
+    is_native_autostart_enabled, save_preferences, save_text_file_to_downloads,
+    set_native_autostart, DesktopPreferences,
 };
 use crate::service_bridge::{EnsureEngineReadyResult, ServiceBridge};
 use crate::tray::update_tray_locale;
 use crate::updater::{
-    check_desktop_update as run_check_desktop_update,
+    cancel_update_download, check_desktop_update as run_check_desktop_update,
     download_and_install_update as run_download_and_install_update, UpdateCheckResult,
     UpdateInstallResult,
 };
 use reqwest::Method;
 use serde_json::Value;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tauri::{AppHandle, State};
 
 pub struct AppState {
     pub core: CoreClient,
     pub service: ServiceBridge,
+    pub prefs: Arc<RwLock<DesktopPreferences>>,
 }
 
 fn require_non_empty_id<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
@@ -249,11 +256,88 @@ pub async fn core_support_bundle(state: State<'_, AppState>) -> Result<Value, St
         .await
 }
 
+fn build_download_log_file_path(file: Option<&str>) -> Result<String, String> {
+    match file.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let name = require_non_empty_id(raw, "file")?;
+            Ok(format!(
+                "/api/v1/logs/download?file={}",
+                encode_uri_component(name)
+            ))
+        }
+        None => Ok("/api/v1/logs/download".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn core_download_log_file(
+    state: State<'_, AppState>,
+    file: Option<String>,
+) -> Result<String, String> {
+    let path = build_download_log_file_path(file.as_deref())?;
+    state.core.get_text(&path).await
+}
+
+fn build_audit_path(limit: Option<u32>) -> String {
+    match limit {
+        Some(n) => format!("/api/v1/audit?limit={}", n.clamp(1, 2000)),
+        None => "/api/v1/audit".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn core_list_audit(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Value, String> {
+    let path = build_audit_path(limit);
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_list_jobs(state: State<'_, AppState>) -> Result<Value, String> {
+    state.core.request(Method::GET, "/api/v1/jobs", None).await
+}
+
+#[tauri::command]
+pub async fn core_reset_state(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/state/reset",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
 #[tauri::command]
 pub async fn core_hosts_backups(state: State<'_, AppState>) -> Result<Value, String> {
     state
         .core
         .request(Method::GET, "/api/v1/hosts/backups", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn core_get_hosts_backup(
+    state: State<'_, AppState>,
+    backup_id: String,
+) -> Result<Value, String> {
+    let id = require_non_empty_id(&backup_id, "backupId")?;
+    let path = format!("/api/v1/hosts/backups/{}", encode_uri_component(id));
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_flush_hosts(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/hosts/flush",
+            Some(serde_json::json!({})),
+        )
         .await
 }
 
@@ -307,24 +391,56 @@ pub async fn core_restore_backup(
         .await
 }
 
+fn build_probe_job_payload(
+    rule_ids: Option<Vec<String>>,
+    fresh: bool,
+    with_speed: bool,
+    force: Option<bool>,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "ruleIds".into(),
+        Value::Array(
+            rule_ids
+                .unwrap_or_default()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+    );
+    payload.insert("fresh".into(), Value::Bool(fresh));
+    payload.insert("withSpeed".into(), Value::Bool(with_speed));
+    // Only emit `force` when explicitly true so older Core releases using strict decoding remain compatible.
+    if force == Some(true) {
+        payload.insert("force".into(), Value::Bool(true));
+    }
+    payload.insert("source".into(), Value::String("desktop".into()));
+    Value::Object(payload)
+}
+
+fn build_restore_hosts_payload(from_backup: bool, restore_initial: Option<bool>) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("fromBackup".into(), Value::Bool(from_backup));
+    if restore_initial == Some(true) {
+        payload.insert("restoreInitial".into(), Value::Bool(true));
+    }
+    Value::Object(payload)
+}
+
 #[tauri::command]
 pub async fn core_start_probe(
     state: State<'_, AppState>,
     rule_ids: Option<Vec<String>>,
     fresh: bool,
     with_speed: bool,
+    force: Option<bool>,
 ) -> Result<Value, String> {
     state
         .core
         .request(
             Method::POST,
             "/api/v1/jobs/probe",
-            Some(serde_json::json!({
-                "ruleIds": rule_ids.unwrap_or_default(),
-                "fresh": fresh,
-                "withSpeed": with_speed,
-                "source": "desktop"
-            })),
+            Some(build_probe_job_payload(rule_ids, fresh, with_speed, force)),
         )
         .await
 }
@@ -335,18 +451,14 @@ pub async fn core_start_apply(
     rule_ids: Option<Vec<String>>,
     fresh: bool,
     with_speed: bool,
+    force: Option<bool>,
 ) -> Result<Value, String> {
     state
         .core
         .request(
             Method::POST,
             "/api/v1/hosts/apply",
-            Some(serde_json::json!({
-                "ruleIds": rule_ids.unwrap_or_default(),
-                "fresh": fresh,
-                "withSpeed": with_speed,
-                "source": "desktop"
-            })),
+            Some(build_probe_job_payload(rule_ids, fresh, with_speed, force)),
         )
         .await
 }
@@ -357,18 +469,14 @@ pub async fn core_start_preview(
     rule_ids: Option<Vec<String>>,
     fresh: bool,
     with_speed: bool,
+    force: Option<bool>,
 ) -> Result<Value, String> {
     state
         .core
         .request(
             Method::POST,
             "/api/v1/apply/previews",
-            Some(serde_json::json!({
-                "ruleIds": rule_ids.unwrap_or_default(),
-                "fresh": fresh,
-                "withSpeed": with_speed,
-                "source": "desktop"
-            })),
+            Some(build_probe_job_payload(rule_ids, fresh, with_speed, force)),
         )
         .await
 }
@@ -396,13 +504,14 @@ pub async fn core_commit_preview(
 pub async fn core_restore_hosts(
     state: State<'_, AppState>,
     from_backup: bool,
+    restore_initial: Option<bool>,
 ) -> Result<Value, String> {
     state
         .core
         .request(
             Method::POST,
             "/api/v1/hosts/restore",
-            Some(serde_json::json!({ "fromBackup": from_backup })),
+            Some(build_restore_hosts_payload(from_backup, restore_initial)),
         )
         .await
 }
@@ -484,6 +593,31 @@ pub async fn core_delete_rule(state: State<'_, AppState>, id: String) -> Result<
             Method::DELETE,
             &format!("/api/v1/rules/{}", encode_uri_component(rid)),
             None,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_reset_rule(state: State<'_, AppState>, id: String) -> Result<Value, String> {
+    let rid = require_non_empty_id(&id, "ruleId")?;
+    state
+        .core
+        .request(
+            Method::POST,
+            &format!("/api/v1/rules/{}/reset", encode_uri_component(rid)),
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_reset_builtin_rules(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/rules/reset-builtins",
+            Some(serde_json::json!({})),
         )
         .await
 }
@@ -580,6 +714,76 @@ pub async fn core_proxy_action(
         .core
         .request(Method::POST, path, Some(serde_json::json!({})))
         .await
+}
+
+#[tauri::command]
+pub async fn core_proxy_upstreams(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::GET, "/api/v1/proxy/upstreams", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn core_proxy_sni_cache(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::GET, "/api/v1/proxy/sni-cache", None)
+        .await
+}
+
+fn build_dns_resolve_path(domain: &str, fresh: Option<bool>) -> Result<String, String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("domain must be 1..255 characters".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return Err(
+            "domain contains forbidden whitespace, separator, or control characters".into(),
+        );
+    }
+    let mut path = format!(
+        "/api/v1/dns/resolve?domain={}",
+        encode_uri_component(trimmed)
+    );
+    if let Some(is_fresh) = fresh {
+        path.push_str(if is_fresh {
+            "&fresh=true"
+        } else {
+            "&fresh=false"
+        });
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+pub async fn core_resolve_dns(
+    state: State<'_, AppState>,
+    domain: String,
+    fresh: Option<bool>,
+) -> Result<Value, String> {
+    let path = build_dns_resolve_path(&domain, fresh)?;
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_clear_dns_cache(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/dns/cache/clear",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_download_ca_cert(state: State<'_, AppState>) -> Result<String, String> {
+    state.core.get_text("/api/v1/ca/cert").await
 }
 
 #[tauri::command]
@@ -730,13 +934,14 @@ pub async fn core_preview_subscription(
     let sid = require_non_empty_id(&id, "subscriptionId")?;
     state
         .core
-        .request(
+        .request_with_timeout(
             Method::POST,
             &format!(
                 "/api/v1/subscriptions/{}/preview",
                 encode_uri_component(sid)
             ),
             Some(serde_json::json!({})),
+            Duration::from_secs(SLOW_REQUEST_TIMEOUT_SECS),
         )
         .await
 }
@@ -747,13 +952,23 @@ pub async fn core_sync_subscription(
     id: String,
     force: Option<bool>,
     apply: Option<bool>,
+    async_job: Option<bool>,
 ) -> Result<Value, String> {
     let sid = require_non_empty_id(&id, "subscriptionId")?;
+    let suffix = if async_job == Some(true) {
+        "?async=true"
+    } else {
+        ""
+    };
     state
         .core
         .request_with_timeout(
             Method::POST,
-            &format!("/api/v1/subscriptions/{}/sync", encode_uri_component(sid)),
+            &format!(
+                "/api/v1/subscriptions/{}/sync{}",
+                encode_uri_component(sid),
+                suffix
+            ),
             Some(serde_json::json!({
                 "force": force.unwrap_or(false),
                 "apply": apply.unwrap_or(false),
@@ -768,12 +983,18 @@ pub async fn core_sync_all_subscriptions(
     state: State<'_, AppState>,
     force: Option<bool>,
     apply: Option<bool>,
+    async_job: Option<bool>,
 ) -> Result<Value, String> {
+    let path = if async_job == Some(true) {
+        "/api/v1/subscriptions/sync-all?async=true"
+    } else {
+        "/api/v1/subscriptions/sync-all"
+    };
     state
         .core
         .request_with_timeout(
             Method::POST,
-            "/api/v1/subscriptions/sync-all",
+            path,
             Some(serde_json::json!({
                 "force": force.unwrap_or(false),
                 "apply": apply.unwrap_or(false),
@@ -787,6 +1008,7 @@ pub async fn core_sync_all_subscriptions(
 pub async fn core_ip_update_action(
     state: State<'_, AppState>,
     action: String,
+    async_job: Option<bool>,
 ) -> Result<Value, String> {
     let (path, timeout) = match action.as_str() {
         "start" => (
@@ -798,7 +1020,11 @@ pub async fn core_ip_update_action(
             Duration::from_secs(crate::core_client::DEFAULT_REQUEST_TIMEOUT_SECS),
         ),
         "run" => (
-            "/api/v1/ip-update/run",
+            if async_job == Some(true) {
+                "/api/v1/ip-update/run?async=true"
+            } else {
+                "/api/v1/ip-update/run"
+            },
             Duration::from_secs(SLOW_REQUEST_TIMEOUT_SECS),
         ),
         _ => return Err(format!("invalid ip-update action: {}", action)),
@@ -822,12 +1048,98 @@ fn speed_test_action_path(action: &str) -> Result<&'static str, String> {
 pub async fn core_speed_test_action(
     state: State<'_, AppState>,
     action: String,
+    payload: Option<Value>,
 ) -> Result<Value, String> {
     let path = speed_test_action_path(action.as_str())?;
-    state
-        .core
-        .request(Method::POST, path, Some(serde_json::json!({})))
+    let body = if action == "run" {
+        payload.unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+    state.core.request(Method::POST, path, Some(body)).await
+}
+
+// --- Desktop shell preferences, autostart & safe export commands ---
+
+#[tauri::command]
+pub async fn desktop_save_text_file(
+    suggested_name: String,
+    content: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || save_text_file_to_downloads(&suggested_name, &content))
         .await
+        .map_err(|e| format!("save text file task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn desktop_get_preferences(
+    state: State<'_, AppState>,
+) -> Result<DesktopPreferences, String> {
+    let live_autostart = tokio::task::spawn_blocking(is_native_autostart_enabled)
+        .await
+        .map_err(|e| format!("read autostart state task failed: {}", e))?;
+    let mut guard = state.prefs.write().unwrap_or_else(|e| e.into_inner());
+    guard.autostart = live_autostart;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn desktop_set_preferences(
+    state: State<'_, AppState>,
+    mut prefs: DesktopPreferences,
+) -> Result<DesktopPreferences, String> {
+    prefs.log_level = normalize_log_level(&prefs.log_level)?.to_string();
+    let prev = state
+        .prefs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let autostart_changed = prefs.autostart != prev.autostart
+        || (prefs.autostart && prefs.start_minimized != prev.start_minimized);
+    let desired = prefs.clone();
+    let prev_autostart = prev.autostart;
+    let prev_start_minimized = prev.start_minimized;
+
+    let saved = tokio::task::spawn_blocking(move || -> Result<DesktopPreferences, String> {
+        if autostart_changed {
+            set_native_autostart(desired.autostart, desired.start_minimized)?;
+        }
+        match save_preferences(&desired) {
+            Ok(stored) => Ok(stored),
+            Err(err) => {
+                if autostart_changed {
+                    let _ = set_native_autostart(prev_autostart, prev_start_minimized);
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("save desktop preferences task failed: {}", e))??;
+
+    let _ = set_desktop_log_level(&saved.log_level);
+    *state.prefs.write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn desktop_set_log_level(
+    state: State<'_, AppState>,
+    level: String,
+) -> Result<String, String> {
+    let normalized = set_desktop_log_level(&level)?;
+    let mut next = state
+        .prefs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    next.log_level = normalized.clone();
+    let to_save = next.clone();
+    let saved = tokio::task::spawn_blocking(move || save_preferences(&to_save))
+        .await
+        .map_err(|e| format!("persist desktop log level task failed: {}", e))??;
+    *state.prefs.write().unwrap_or_else(|e| e.into_inner()) = saved;
+    Ok(normalized)
 }
 
 // --- SYSTEM Service Mode & User Sidecar commands ---
@@ -844,6 +1156,11 @@ pub async fn ensure_engine_ready(
 #[tauri::command]
 pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
     run_check_desktop_update().await
+}
+
+#[tauri::command]
+pub fn updater_cancel_download() -> bool {
+    cancel_update_download()
 }
 
 #[tauri::command]
@@ -866,6 +1183,7 @@ pub async fn download_and_install_update(
             let _busy_until_exit = exit_guard;
             tokio::time::sleep(Duration::from_millis(900)).await;
             let _ = svc_clone.stop_user_sidecar_graceful(&core_clone).await;
+            crate::logging::flush_desktop_logs();
             app_clone.exit(0);
         });
     }
@@ -950,6 +1268,64 @@ mod tests {
         assert_eq!(
             build_core_logs_path(Some(" "), None, Some(""), Some("  "), Some(0), Some(0)),
             "/api/v1/logs?limit=1"
+        );
+    }
+
+    #[test]
+    fn new_core_path_and_payload_builders_validate_and_encode() {
+        assert_eq!(
+            build_dns_resolve_path("store.steampowered.com", None).unwrap(),
+            "/api/v1/dns/resolve?domain=store.steampowered.com"
+        );
+        assert_eq!(
+            build_dns_resolve_path(" example.com ", Some(true)).unwrap(),
+            "/api/v1/dns/resolve?domain=example.com&fresh=true"
+        );
+        assert_eq!(
+            build_dns_resolve_path("example.com", Some(false)).unwrap(),
+            "/api/v1/dns/resolve?domain=example.com&fresh=false"
+        );
+        assert!(build_dns_resolve_path("  ", None).is_err());
+        assert!(build_dns_resolve_path("bad domain", None).is_err());
+        assert!(build_dns_resolve_path("a/b", None).is_err());
+        assert!(build_dns_resolve_path("a?fresh=true", None).is_err());
+        assert!(build_dns_resolve_path(&"a".repeat(256), None).is_err());
+
+        assert_eq!(
+            build_download_log_file_path(None).unwrap(),
+            "/api/v1/logs/download"
+        );
+        assert_eq!(
+            build_download_log_file_path(Some(" ")).unwrap(),
+            "/api/v1/logs/download"
+        );
+        assert_eq!(
+            build_download_log_file_path(Some("core.log.1")).unwrap(),
+            "/api/v1/logs/download?file=core.log.1"
+        );
+        assert!(build_download_log_file_path(Some("../secret.log")).is_err());
+
+        assert_eq!(build_audit_path(None), "/api/v1/audit");
+        assert_eq!(build_audit_path(Some(0)), "/api/v1/audit?limit=1");
+        assert_eq!(build_audit_path(Some(250)), "/api/v1/audit?limit=250");
+        assert_eq!(build_audit_path(Some(9999)), "/api/v1/audit?limit=2000");
+
+        let p_default = build_probe_job_payload(None, true, false, None);
+        assert!(p_default.get("force").is_none());
+        let p_false = build_probe_job_payload(Some(vec!["r1".into()]), false, true, Some(false));
+        assert!(p_false.get("force").is_none());
+        assert_eq!(p_false["ruleIds"], serde_json::json!(["r1"]));
+        let p_force = build_probe_job_payload(None, true, true, Some(true));
+        assert_eq!(p_force["force"], serde_json::json!(true));
+
+        let r_default = build_restore_hosts_payload(true, None);
+        assert_eq!(r_default, serde_json::json!({ "fromBackup": true }));
+        let r_false = build_restore_hosts_payload(false, Some(false));
+        assert!(r_false.get("restoreInitial").is_none());
+        let r_initial = build_restore_hosts_payload(true, Some(true));
+        assert_eq!(
+            r_initial,
+            serde_json::json!({ "fromBackup": true, "restoreInitial": true })
         );
     }
 }

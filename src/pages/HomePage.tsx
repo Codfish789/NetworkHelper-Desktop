@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpRight,
   Clock,
+  Eye,
   Globe,
   History,
   Plus,
@@ -10,6 +11,7 @@ import {
   Save,
   Shield,
   Square,
+  Undo2,
   Zap,
 } from "lucide-react";
 import type {
@@ -24,8 +26,14 @@ import type {
 import { useI18n } from "../i18n";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, SegmentedControl, Switch } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
-import { formatShortTime, isValidHostsDomain, isValidHostsIP } from "../utils/validation";
-import { classifyApplyOutcome } from "../utils/applyOutcome";
+import {
+  formatShortTime,
+  isValidHostsDomain,
+  isValidHostsIP,
+  pickEarliestNextTime,
+} from "../utils/validation";
+import { classifyWithLocale } from "../utils/applyOutcomeToast";
+import { useBusySet } from "../state/useBusySet";
 
 type ModeChoice = "hosts" | "sni" | "both";
 type BottomTab = "mappings" | "backups" | "editor";
@@ -37,13 +45,16 @@ interface HomePageProps {
   hostsCommitSeq?: number;
   onSetMode: (hostsOptimize: boolean, sniGuard: boolean) => Promise<void>;
   onOptimize: () => Promise<void>;
+  onPreview?: () => Promise<void>;
   onStop: () => Promise<void>;
   onRestoreBackup: (backupId: string) => Promise<void>;
+  onPreviewBackup?: (backupId: string) => Promise<void>;
   onLoadHostsRaw: () => Promise<HostsRawDocument>;
   onSaveHostsRaw: (opts: HostsRawWriteOptions) => Promise<ApplyOutcome | undefined>;
   onToggleProxy: (enable: boolean) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onNavigate: (page: NavPage) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function deriveMode(snapshot: CoreSnapshot): ModeChoice | "off" {
@@ -61,20 +72,21 @@ export function HomePage({
   hostsCommitSeq = 0,
   onSetMode,
   onOptimize,
+  onPreview,
   onStop,
   onRestoreBackup,
+  onPreviewBackup,
   onLoadHostsRaw,
   onSaveHostsRaw,
   onToggleProxy,
   onCancelJob,
   onNavigate,
+  onDirtyChange,
 }: HomePageProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [bottomTab, setBottomTab] = useState<BottomTab>("mappings");
   const [backupToRestore, setBackupToRestore] = useState<HostsBackupInfo | null>(null);
-  const [busyActions, setBusyActions] = useState<Set<string>>(() => new Set());
-  const isBusy = (key: string) => busyActions.has(key);
-  const anyBusy = busyActions.size > 0;
+  const { isBusy, anyBusy, runBusy: handleAction } = useBusySet();
 
   // Manual Hosts Editor state
   const [hostsDoc, setHostsDoc] = useState<HostsRawDocument | null>(null);
@@ -92,6 +104,13 @@ export function HomePage({
   const lastCommitSeqRef = useRef(hostsCommitSeq);
   const onLoadHostsRawRef = useRef(onLoadHostsRaw);
   onLoadHostsRawRef.current = onLoadHostsRaw;
+
+  useEffect(() => {
+    onDirtyChange?.(editorDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [editorDirty, onDirtyChange]);
 
   const loadHostsRaw = async () => {
     const reqId = ++loadReqSeqRef.current;
@@ -177,7 +196,7 @@ export function HomePage({
         createBackup: true,
         flushDns: true,
       });
-      const classified = classifyApplyOutcome(outcome);
+      const classified = classifyWithLocale(outcome, t);
       if (!classified.hostsCommitted) {
         setEditorError(classified.detail || "Save failed");
         return;
@@ -228,27 +247,6 @@ export function HomePage({
           ? t("home.modeDescSni")
           : t("home.modeDescOff");
 
-  const handleAction = async (key: string, fn: () => Promise<void>): Promise<boolean> => {
-    if (busyActions.has(key)) return false;
-    setBusyActions((prev) => {
-      const next = new Set(prev);
-      next.add(key);
-      return next;
-    });
-    try {
-      await fn();
-      return true;
-    } catch {
-      return false;
-    } finally {
-      setBusyActions((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  };
-
   const handleModeChange = async (next: ModeChoice) => {
     await handleAction("mode", () =>
       onSetMode(next === "hosts" || next === "both", next === "sni" || next === "both"),
@@ -260,14 +258,12 @@ export function HomePage({
       snapshot.ipAutoUpdate?.running ||
       snapshot.speedTestSchedule?.running,
   );
-  const nextAutoTimeRaw = snapshot.scheduler.running
-    ? snapshot.scheduler.nextRefreshAt ||
-      snapshot.ipAutoUpdate?.nextAttemptAt ||
-      snapshot.speedTestSchedule?.nextRunAt
-    : snapshot.ipAutoUpdate?.nextAttemptAt ||
-      snapshot.speedTestSchedule?.nextRunAt ||
-      snapshot.scheduler.nextRefreshAt;
-  const nextAutoTime = formatShortTime(nextAutoTimeRaw);
+  const nextAutoTimeRaw = pickEarliestNextTime([
+    { running: snapshot.scheduler.running, nextAt: snapshot.scheduler.nextRefreshAt },
+    { running: snapshot.ipAutoUpdate?.running, nextAt: snapshot.ipAutoUpdate?.nextAttemptAt },
+    { running: snapshot.speedTestSchedule?.running, nextAt: snapshot.speedTestSchedule?.nextRunAt },
+  ]);
+  const nextAutoTime = formatShortTime(nextAutoTimeRaw, locale);
   const hostEntries = Array.isArray(snapshot.hosts?.entries) ? snapshot.hosts.entries : [];
   const rules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
   const safeBackups = Array.isArray(backups) ? backups : [];
@@ -282,7 +278,7 @@ export function HomePage({
       {snapshot.hosts.writeError && (
         <Card
           role="alert"
-          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px]"
+          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px] select-text"
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span className="leading-snug break-words">{snapshot.hosts.writeError}</span>
@@ -299,7 +295,14 @@ export function HomePage({
                 {activeJob.message || t("home.runningJob", { kind: activeJob.kind })}
               </div>
               {activeJob.total > 0 && (
-                <div className="mt-1.5 h-1.5 w-48 rounded-full bg-[var(--bg)] overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-label={activeJob.message || t("home.runningJob", { kind: activeJob.kind })}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.min(100, Math.round((activeJob.done / activeJob.total) * 100))}
+                  className="mt-1.5 h-1.5 w-48 rounded-full bg-[var(--bg)] overflow-hidden"
+                >
                   <div
                     className="h-full bg-[var(--primary)] nh-progress-shimmer transition-all duration-300 ease-out"
                     style={{
@@ -361,10 +364,18 @@ export function HomePage({
             </p>
           </div>
 
-          <div
-            key={isActivated ? "active" : "idle"}
-            className="flex items-center gap-2 shrink-0 nh-action-pop"
-          >
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onPreview && (
+              <Button
+                variant="secondary"
+                icon={<Eye className="w-3.5 h-3.5" />}
+                loading={isBusy("preview")}
+                disabled={mode === "off" || hasActiveJob || isBusy("optimize") || isBusy("stop")}
+                onClick={() => void handleAction("preview", onPreview)}
+              >
+                {t("home.previewChanges")}
+              </Button>
+            )}
             {isActivated ? (
               <>
                 <Button
@@ -538,7 +549,7 @@ export function HomePage({
           hostEntries.length === 0 ? (
             <EmptyState icon={<Globe className="w-5 h-5" />} message={t("home.noHosts")} />
           ) : (
-            <div className="divide-y divide-[var(--divider)]">
+            <div className="divide-y divide-[var(--divider)] select-text">
               {hostEntries.map((entry) => (
                 <div
                   key={`${entry.domain}-${entry.ip}`}
@@ -571,20 +582,35 @@ export function HomePage({
                   key={b.id}
                   className="px-5 py-3 flex items-center justify-between gap-4 hover:bg-[var(--surface-hover)] transition-colors"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 select-text">
                     <div className="font-mono text-[12.5px] text-[var(--text)] truncate">{b.id}</div>
                     <div className="text-[11.5px] text-[var(--muted)] tabular-nums">
-                      {formatShortTime(b.createdAt)} · {t("home.entriesCount", { count: b.entryCount })}
+                      {formatShortTime(b.createdAt, locale)} · {t("home.entriesCount", { count: b.entryCount })}
                     </div>
                   </div>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={anyBusy}
-                    onClick={() => setBackupToRestore(b)}
-                  >
-                    {t("home.restoreAction")}
-                  </Button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {onPreviewBackup && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<Eye className="w-3.5 h-3.5" />}
+                        loading={isBusy(`previewBackup:${b.id}`)}
+                        onClick={() =>
+                          void handleAction(`previewBackup:${b.id}`, () => onPreviewBackup(b.id))
+                        }
+                      >
+                        {t("rules.subPreview")}
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={anyBusy}
+                      onClick={() => setBackupToRestore(b)}
+                    >
+                      {t("home.restoreAction")}
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -596,7 +622,7 @@ export function HomePage({
               <div className="flex items-center gap-2 min-w-0">
                 <span
                   title={editorPath}
-                  className="font-mono text-[12px] text-[var(--text-secondary)] truncate max-w-[320px]"
+                  className="font-mono text-[12px] text-[var(--text-secondary)] truncate max-w-[320px] select-text"
                 >
                   {editorPath || "—"}
                 </span>
@@ -606,9 +632,27 @@ export function HomePage({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 {editorDirty && (
-                  <Badge tone="warn" className="nh-chip-in">
-                    {t("settings.unsavedChanges")}
-                  </Badge>
+                  <>
+                    <Badge tone="warn" className="nh-chip-in">
+                      {t("settings.unsavedChanges")}
+                    </Badge>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      icon={<Undo2 className="w-3.5 h-3.5" />}
+                      disabled={savingHosts || loadingHosts || !hostsDoc}
+                      onClick={() => {
+                        if (!hostsDoc) return;
+                        setEditorContent(hostsDoc.content);
+                        setEditorDirty(false);
+                        setEditorError(null);
+                        setEditorWarning(null);
+                        setQuickError(null);
+                      }}
+                    >
+                      {t("common.discard")}
+                    </Button>
+                  </>
                 )}
                 <Button
                   variant="secondary"
@@ -692,7 +736,7 @@ export function HomePage({
             {editorWarning && (
               <div
                 role="status"
-                className="px-3.5 py-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2"
+                className="px-3.5 py-2.5 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">{editorWarning}</span>
@@ -702,7 +746,7 @@ export function HomePage({
             {editorError && (
               <div
                 role="alert"
-                className="px-3.5 py-2.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                className="px-3.5 py-2.5 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2 select-text"
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span className="leading-snug break-words">{editorError}</span>

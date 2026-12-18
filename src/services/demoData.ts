@@ -57,7 +57,20 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
   rulesVersion: 8,
   eventCursor: 42,
   config: {
-    proxy: { sniMode: "auto" },
+    proxy: {
+      sniMode: "auto",
+      listen: "127.0.0.1:443",
+      httpListen: "127.0.0.1:80",
+      responseHeaderTimeoutSec: 120,
+      allowedDomains: ["github.com", "store.steampowered.com"],
+    },
+    probe: {
+      preferFamily: "dual",
+    },
+    dnsServer: {
+      enabled: false,
+      listen: "127.0.0.1:53",
+    },
     scheduler: {
       refreshIntervalSec: 1800,
       healthCheckSec: 300,
@@ -71,7 +84,7 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
     },
     ipAutoUpdate: {
       enabled: true,
-      intervalSec: 3600,
+      intervalSec: 21600,
       attemptsPerInterval: 3,
       retryBackoffSec: 30,
       refreshCloudflarePool: true,
@@ -158,6 +171,13 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
     certCacheSize: 28,
     lastUpstreamIp: "104.16.132.229",
   },
+  dnsServer: {
+    running: false,
+    enabled: false,
+    listen: "127.0.0.1:53",
+    queries: 0,
+    ruleHits: 0,
+  },
   ca: {
     caDir: "C:\\ProgramData\\NetworkHelper\\core\\ca",
     certPath: "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem",
@@ -165,6 +185,9 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
     exists: true,
     valid: true,
     permissionsSafe: true,
+    fingerprintSha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    subject: "CN=NetworkHelper Local Root CA",
+    notBefore: "2026-11-24T00:00:00Z",
     notAfter: "2036-11-24T00:00:00Z",
     systemTrusted: true,
     systemTrustDetail: "Trusted in OS Root Store",
@@ -203,7 +226,7 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
   ipAutoUpdate: {
     running: true,
     enabled: true,
-    intervalSec: 3600,
+    intervalSec: 21600,
     attemptsPerInterval: 3,
     attemptSpacingSec: 1200,
     retryBackoffSec: 30,
@@ -538,6 +561,7 @@ export const DEMO_DESKTOP_LOGS: DesktopLogsSnapshot = {
   fileSize: 12480,
   ringCount: 3,
   ringCap: 500,
+  droppedCount: 0,
   entries: [
     {
       seq: 1,

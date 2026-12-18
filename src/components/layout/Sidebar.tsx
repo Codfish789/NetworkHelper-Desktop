@@ -4,6 +4,7 @@ import {
   ArrowDownToLine,
   Home,
   Loader2,
+  Monitor,
   Moon,
   Settings,
   Shield,
@@ -25,6 +26,7 @@ interface SidebarProps {
   updateLatestVersion?: string;
   updateInstalling?: boolean;
   onOpenUpdateDownload: () => void;
+  dirtyPages?: ReadonlySet<NavPage>;
 }
 
 const NAV_ITEMS: { id: NavPage; labelKey: TranslationKey; icon: typeof Home }[] = [
@@ -46,6 +48,7 @@ export function Sidebar({
   updateLatestVersion,
   updateInstalling = false,
   onOpenUpdateDownload,
+  dirtyPages,
 }: SidebarProps) {
   const { t } = useI18n();
   const navRef = useRef<HTMLElement>(null);
@@ -86,7 +89,7 @@ export function Sidebar({
     <aside className="w-[204px] shrink-0 bg-[var(--sidebar)] border-r border-[var(--divider)] flex flex-col select-none">
       {/* Brand Header */}
       <div className="px-4 pt-5 pb-4 flex items-center gap-2.5 group">
-        <div className="w-7 h-7 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shadow-[0_2px_8px_rgba(37,99,235,0.28)] shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] group-hover:scale-105">
+        <div className="w-7 h-7 rounded-lg bg-[var(--primary)] text-[var(--primary-fg)] flex items-center justify-center shadow-[0_2px_8px_var(--primary-shadow)] shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] group-hover:scale-105">
           <Zap className="w-4 h-4" strokeWidth={2.2} />
         </div>
         <span className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--text)] truncate">
@@ -125,7 +128,7 @@ export function Sidebar({
               type="button"
               onClick={() => onNavigate(item.id)}
               aria-current={active ? "page" : undefined}
-              className={`relative z-10 w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-all duration-200 active:scale-[0.98] cursor-pointer ${
+              className={`group relative z-10 w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-all duration-200 active:scale-[0.98] cursor-pointer ${
                 active
                   ? indicator.ready
                     ? "text-[var(--primary-text)]"
@@ -148,6 +151,13 @@ export function Sidebar({
                 strokeWidth={active ? 2.1 : 1.75}
               />
               <span className="truncate">{t(item.labelKey)}</span>
+              {dirtyPages?.has(item.id) && (
+                <span
+                  aria-label={t("settings.unsavedChanges")}
+                  title={t("settings.unsavedChanges")}
+                  className="ml-auto w-1.5 h-1.5 rounded-full bg-[var(--warn)] shrink-0"
+                />
+              )}
             </button>
           );
         })}
@@ -193,12 +203,20 @@ export function Sidebar({
         <button
           type="button"
           onClick={onCycleTheme}
-          title={`${t("settings.theme")}: ${themePref}`}
+          title={`${t("settings.theme")}: ${
+            themePref === "auto"
+              ? t("settings.themeAuto")
+              : themePref === "dark"
+                ? t("settings.themeDark")
+                : t("settings.themeLight")
+          }`}
           aria-label={t("settings.theme")}
           className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] transition-all duration-200 hover:rotate-12 active:scale-90 cursor-pointer"
         >
-          <span key={resolvedTheme} className="inline-flex nh-check-pop">
-            {resolvedTheme === "dark" ? (
+          <span key={`${themePref}-${resolvedTheme}`} className="inline-flex nh-check-pop">
+            {themePref === "auto" ? (
+              <Monitor className="w-3.5 h-3.5" />
+            ) : resolvedTheme === "dark" ? (
               <Sun className="w-3.5 h-3.5" />
             ) : (
               <Moon className="w-3.5 h-3.5" />

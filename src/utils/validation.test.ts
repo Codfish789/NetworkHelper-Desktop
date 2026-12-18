@@ -5,8 +5,12 @@ import {
   isRoutablePublicIP,
   isValidHostsDomain,
   isValidHostsIP,
+  isValidLoopbackListen,
+  isValidSubscriptionInterval,
   parseClampedInt,
   parseStrictInteger,
+  pickEarliestNextTime,
+  validateAdvancedSettingsDraft,
   validateIpAutoUpdateDraft,
   validateSchedulerDraft,
   validateSpeedTestDraft,
@@ -61,6 +65,8 @@ describe("validation helpers", () => {
     expect(formatShortTime("0001-01-01T00:00:00Z")).toBe("—");
     expect(formatShortTime("not-a-date")).toBe("—");
     expect(formatShortTime("2026-11-27T08:30:00Z")).not.toBe("—");
+    expect(formatShortTime("2026-11-27T08:30:00Z", "ja-JP")).not.toBe("—");
+    expect(formatShortTime("2026-11-27T08:30:00Z", "zh-CN")).not.toBe("—");
   });
 
   it("clamps numeric string drafts cleanly on save", () => {
@@ -145,9 +151,9 @@ describe("validation helpers", () => {
       validateSpeedTestDraft({ enabled: true, intervalDraft: "60", applyOnSuccess: false }),
     ).toEqual({ ok: true, values: { enabled: true, intervalSec: 60, applyOnSuccess: false } });
     expect(
-      validateSpeedTestDraft({ enabled: true, intervalDraft: "604800", applyOnSuccess: true }),
-    ).toEqual({ ok: true, values: { enabled: true, intervalSec: 604800, applyOnSuccess: true } });
-    for (const bad of ["0", "59", "604801", "-10", "3.14", ""]) {
+      validateSpeedTestDraft({ enabled: true, intervalDraft: "86400", applyOnSuccess: true }),
+    ).toEqual({ ok: true, values: { enabled: true, intervalSec: 86400, applyOnSuccess: true } });
+    for (const bad of ["0", "59", "86401", "604800", "-10", "3.14", ""]) {
       expect(
         validateSpeedTestDraft({ enabled: true, intervalDraft: bad, applyOnSuccess: false }),
       ).toEqual({ ok: false, errorKey: "settings.validationSpeedIntervalRange" });
@@ -254,5 +260,82 @@ describe("validation helpers", () => {
         applyOnUpdate: false,
       }),
     ).toEqual({ ok: false, errorKey: "settings.validationIpBackoffRange" });
+  });
+
+  it("validates loopback listen addresses, subscription intervals, advanced settings, and earliest next run", () => {
+    expect(isValidLoopbackListen("127.0.0.1:53")).toBe(true);
+    expect(isValidLoopbackListen("127.0.0.53:5353")).toBe(true);
+    expect(isValidLoopbackListen("[::1]:5353")).toBe(true);
+    expect(isValidLoopbackListen("localhost:5353")).toBe(true);
+    expect(isValidLoopbackListen("0.0.0.0:53")).toBe(false);
+    expect(isValidLoopbackListen("192.168.1.1:53")).toBe(false);
+    expect(isValidLoopbackListen("127.0.0.1:0")).toBe(false);
+    expect(isValidLoopbackListen("127.0.0.1:70000")).toBe(false);
+    expect(isValidLoopbackListen("127.0.0.1")).toBe(false);
+
+    expect(isValidSubscriptionInterval(0)).toBe(true);
+    expect(isValidSubscriptionInterval(60)).toBe(true);
+    expect(isValidSubscriptionInterval(2592000)).toBe(true);
+    expect(isValidSubscriptionInterval(59)).toBe(false);
+    expect(isValidSubscriptionInterval(2592001)).toBe(false);
+    expect(isValidSubscriptionInterval(-1)).toBe(false);
+    expect(isValidSubscriptionInterval(null)).toBe(false);
+
+    const validAdv = {
+      logMaxFileMBDraft: "10",
+      logMaxBackupsDraft: "5",
+      responseHeaderTimeoutSecDraft: "120",
+      dnsServerEnabled: true,
+      dnsServerListen: "127.0.0.1:5353",
+      customFeedUrlsText: "https://example.com/ips.txt\nhttps://cdn.example.org/v4.txt",
+    };
+    expect(validateAdvancedSettingsDraft(validAdv)).toEqual({
+      ok: true,
+      values: {
+        logMaxFileMB: 10,
+        logMaxBackups: 5,
+        proxyResponseHeaderTimeoutSec: 120,
+        dnsServerListen: "127.0.0.1:5353",
+        customFeedUrls: ["https://example.com/ips.txt", "https://cdn.example.org/v4.txt"],
+      },
+    });
+    expect(validateAdvancedSettingsDraft({ ...validAdv, logMaxFileMBDraft: "0" })).toEqual({
+      ok: false,
+      errorKey: "settings.validationLogMaxFileMBRange",
+    });
+    expect(validateAdvancedSettingsDraft({ ...validAdv, logMaxFileMBDraft: "101" })).toEqual({
+      ok: false,
+      errorKey: "settings.validationLogMaxFileMBRange",
+    });
+    expect(validateAdvancedSettingsDraft({ ...validAdv, logMaxBackupsDraft: "21" })).toEqual({
+      ok: false,
+      errorKey: "settings.validationLogMaxBackupsRange",
+    });
+    expect(
+      validateAdvancedSettingsDraft({ ...validAdv, responseHeaderTimeoutSecDraft: "3601" }),
+    ).toEqual({ ok: false, errorKey: "settings.validationResponseHeaderTimeoutRange" });
+    expect(validateAdvancedSettingsDraft({ ...validAdv, dnsServerListen: "0.0.0.0:53" })).toEqual({
+      ok: false,
+      errorKey: "settings.validationDnsServerListen",
+    });
+    expect(
+      validateAdvancedSettingsDraft({ ...validAdv, customFeedUrlsText: "http://insecure.example/ips" }),
+    ).toEqual({ ok: false, errorKey: "settings.validationCustomFeedUrls" });
+
+    expect(
+      pickEarliestNextTime([
+        { running: true, nextAt: undefined },
+        { running: true, nextAt: "0001-01-01T00:00:00Z" },
+        { running: false, nextAt: "2099-01-01T00:00:00Z" },
+        { running: true, nextAt: "2099-01-02T00:00:00Z" },
+        { running: true, nextAt: "2099-01-01T12:00:00Z" },
+      ]),
+    ).toBe("2099-01-01T12:00:00Z");
+    expect(
+      pickEarliestNextTime([
+        { running: false, nextAt: "2099-01-01T00:00:00Z" },
+        { running: true, nextAt: "not-a-date" },
+      ]),
+    ).toBeUndefined();
   });
 });

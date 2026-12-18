@@ -35,7 +35,13 @@ function isRoutablePublicIPv4(octets: [number, number, number, number]): boolean
 }
 
 function parseStrictIPv6(raw: string): number[] | null {
-  if (!raw.includes(":") || raw.includes("%") || raw.includes("/") || raw.includes("[") || raw.includes("]")) {
+  if (
+    !raw.includes(":") ||
+    raw.includes("%") ||
+    raw.includes("/") ||
+    raw.includes("[") ||
+    raw.includes("]")
+  ) {
     return null;
   }
   const doubleColonParts = raw.split("::");
@@ -76,7 +82,6 @@ function parseStrictIPv6(raw: string): number[] | null {
 function isRoutablePublicIPv6(groups: number[]): boolean {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
 
-  // Unmap IPv4-mapped IPv6 (::ffff:0:0/96) and validate embedded IPv4
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
     return isRoutablePublicIPv4([
       (g6 >> 8) & 0xff,
@@ -86,25 +91,66 @@ function isRoutablePublicIPv6(groups: number[]): boolean {
     ]);
   }
 
-  // Must lie within global unicast 2000::/3 (0x2000..0x3fff)
-  // Automatically excludes ::, ::1, fc00::/7 ULA, fe80::/10 link-local, ff00::/8 multicast,
-  // NAT64 (64:ff9b::/96), discard (100::/64), deprecated site-local (fec0::/10).
   if ((g0 & 0xe000) !== 0x2000) return false;
-
-  // Block transition, benchmarking, ORCHID, and documentation ranges inside 2000::/3
-  if (g0 === 0x2001 && g1 === 0x0000) return false; // 2001::/32 Teredo
-  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return false; // 2001:2::/48 benchmarking
-  if (g0 === 0x2001 && g1 >= 0x0010 && g1 <= 0x002f) return false; // 2001:10::/28 & 2001:20::/28 ORCHID/v2
-  if (g0 === 0x2001 && g1 === 0x0db8) return false; // 2001:db8::/32 documentation
-  if (g0 === 0x2002) return false; // 2002::/16 6to4
+  if (g0 === 0x2001 && g1 === 0x0000) return false;
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return false;
+  if (g0 === 0x2001 && g1 >= 0x0010 && g1 <= 0x002f) return false;
+  if (g0 === 0x2001 && g1 === 0x0db8) return false;
+  if (g0 === 0x2002) return false;
 
   return true;
 }
 
+function isLoopbackHost(host: string): boolean {
+  const lower = host.trim().toLowerCase();
+  if (!lower) return false;
+  if (lower === "localhost") return true;
+  if (lower.includes(":")) {
+    const groups = parseStrictIPv6(lower);
+    if (!groups) return false;
+    return (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
+  }
+  const v4 = parseStrictIPv4(lower);
+  return v4 !== null && v4[0] === 127;
+}
+
+/**
+ * Returns true when `raw` is a valid loopback `host:port` (or `[::1]:port`) listen address
+ * with port 1..65535, matching Core's `dnsServer.listen` constraint.
+ */
+export function isValidLoopbackListen(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  let host = "";
+  let portStr = "";
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]:");
+    if (closeIdx <= 1) return false;
+    host = trimmed.slice(1, closeIdx);
+    portStr = trimmed.slice(closeIdx + 2);
+  } else {
+    const colonIdx = trimmed.lastIndexOf(":");
+    if (colonIdx <= 0 || trimmed.indexOf(":") !== colonIdx) return false;
+    host = trimmed.slice(0, colonIdx);
+    portStr = trimmed.slice(colonIdx + 1);
+  }
+  if (!isLoopbackHost(host)) return false;
+  if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 /**
  * Returns true strictly for globally routable public IPv4 or IPv6 addresses.
- * Rejects CIDRs, ports, hostnames, private/RFC1918, loopback, link-local, CGNAT,
- * multicast, documentation, and reserved ranges — matching NetworkHelper-Core netguard.
  */
 export function isRoutablePublicIP(raw: string): boolean {
   const s = raw.trim();
@@ -118,8 +164,7 @@ export function isRoutablePublicIP(raw: string): boolean {
 }
 
 /**
- * Returns true for any valid IPv4 or IPv6 address suitable for a system hosts file entry
- * (including loopback and private LAN addresses, as well as optional IPv6 zone IDs).
+ * Returns true for any valid IPv4 or IPv6 address suitable for a system hosts file entry.
  */
 export function isValidHostsIP(raw: string): boolean {
   const s = raw.trim();
@@ -158,18 +203,53 @@ export function formatThroughput(speedKBps?: number): string {
 }
 
 /**
+ * Formats a byte size concisely.
+ */
+export function formatByteSize(bytes?: number): string {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
  * Formats an ISO timestamp concisely while guarding Go zero timestamps (`0001-01-01T00:00:00Z`).
  */
-export function formatShortTime(raw?: string): string {
+export function formatShortTime(raw?: string, locale?: string): string {
   if (!raw) return "—";
   const d = new Date(raw);
   if (Number.isNaN(d.getTime()) || d.getUTCFullYear() <= 1) return "—";
-  return d.toLocaleString(undefined, {
+  return d.toLocaleString(locale || undefined, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+/**
+ * Picks the earliest valid future (or next) ISO timestamp among running background jobs,
+ * ignoring non-running tasks and Go zero timestamps.
+ */
+export function pickEarliestNextTime(
+  entries: ReadonlyArray<{ running?: boolean; nextAt?: string }>,
+  nowMs = Date.now(),
+): string | undefined {
+  let bestFuture: { raw: string; ms: number } | null = null;
+  let bestAny: { raw: string; ms: number } | null = null;
+  for (const entry of entries) {
+    if (!entry.running || !entry.nextAt) continue;
+    const d = new Date(entry.nextAt);
+    const ms = d.getTime();
+    if (Number.isNaN(ms) || d.getUTCFullYear() <= 1) continue;
+    if (ms >= nowMs && (!bestFuture || ms < bestFuture.ms)) {
+      bestFuture = { raw: entry.nextAt, ms };
+    }
+    if (!bestAny || ms < bestAny.ms) {
+      bestAny = { raw: entry.nextAt, ms };
+    }
+  }
+  return bestFuture?.raw ?? bestAny?.raw;
 }
 
 /**
@@ -189,17 +269,24 @@ export function parseClampedInt(
 export const SCHEDULER_MIN_INTERVAL_SEC = 10;
 export const SCHEDULER_MAX_INTERVAL_SEC = 604800; // 7 days
 export const SPEED_TEST_MIN_INTERVAL_SEC = 60;
-export const SPEED_TEST_MAX_INTERVAL_SEC = 604800; // 7 days
+export const SPEED_TEST_MAX_INTERVAL_SEC = 86400; // 24 hours (aligned with Core)
 export const IP_UPDATE_MIN_INTERVAL_SEC = 60;
 export const IP_UPDATE_MAX_INTERVAL_SEC = 604800; // 7 days
 export const IP_UPDATE_MIN_ATTEMPTS = 1;
 export const IP_UPDATE_MAX_ATTEMPTS = 120;
 export const IP_UPDATE_MIN_BACKOFF_SEC = 0;
 export const IP_UPDATE_MAX_BACKOFF_SEC = 3600;
+export const SUBSCRIPTION_MIN_INTERVAL_SEC = 60;
+export const SUBSCRIPTION_MAX_INTERVAL_SEC = 2592000; // 30 days (aligned with Core)
+export const LOG_MIN_FILE_MB = 1;
+export const LOG_MAX_FILE_MB = 100;
+export const LOG_MIN_BACKUPS = 1;
+export const LOG_MAX_BACKUPS = 20;
+export const PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC = 0; // 0 = unlimited
+export const PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC = 3600;
 
 /**
  * Parses a strict base-10 integer string without silent truncation or coercion.
- * Rejects empty strings, whitespace, decimals, exponents, and trailing characters.
  */
 export function parseStrictInteger(raw: string): number | null {
   const trimmed = raw.trim();
@@ -214,6 +301,14 @@ export function isValidSchedulerInterval(value: number | null): value is number 
   return (
     value === 0 ||
     (value >= SCHEDULER_MIN_INTERVAL_SEC && value <= SCHEDULER_MAX_INTERVAL_SEC)
+  );
+}
+
+export function isValidSubscriptionInterval(value: number | null): value is number {
+  if (value === null || !Number.isInteger(value)) return false;
+  return (
+    value === 0 ||
+    (value >= SUBSCRIPTION_MIN_INTERVAL_SEC && value <= SUBSCRIPTION_MAX_INTERVAL_SEC)
   );
 }
 
@@ -339,6 +434,79 @@ export function validateIpAutoUpdateDraft(input: {
       retryBackoffSec,
       probeOnUpdate: input.probeOnUpdate,
       applyOnUpdate: input.applyOnUpdate,
+    },
+  };
+}
+
+export type AdvancedValidationErrorKey =
+  | "settings.validationLogMaxFileMBRange"
+  | "settings.validationLogMaxBackupsRange"
+  | "settings.validationResponseHeaderTimeoutRange"
+  | "settings.validationDnsServerListen"
+  | "settings.validationCustomFeedUrls";
+
+export function validateAdvancedSettingsDraft(input: {
+  logMaxFileMBDraft: string;
+  logMaxBackupsDraft: string;
+  responseHeaderTimeoutSecDraft: string;
+  dnsServerEnabled: boolean;
+  dnsServerListen: string;
+  customFeedUrlsText: string;
+}): ValidationOutcome<
+  {
+    logMaxFileMB: number;
+    logMaxBackups: number;
+    proxyResponseHeaderTimeoutSec: number;
+    dnsServerListen: string;
+    customFeedUrls: string[];
+  },
+  AdvancedValidationErrorKey
+> {
+  const logMaxFileMB = parseStrictInteger(input.logMaxFileMBDraft);
+  if (logMaxFileMB === null || logMaxFileMB < LOG_MIN_FILE_MB || logMaxFileMB > LOG_MAX_FILE_MB) {
+    return { ok: false, errorKey: "settings.validationLogMaxFileMBRange" };
+  }
+  const logMaxBackups = parseStrictInteger(input.logMaxBackupsDraft);
+  if (
+    logMaxBackups === null ||
+    logMaxBackups < LOG_MIN_BACKUPS ||
+    logMaxBackups > LOG_MAX_BACKUPS
+  ) {
+    return { ok: false, errorKey: "settings.validationLogMaxBackupsRange" };
+  }
+  const proxyResponseHeaderTimeoutSec = parseStrictInteger(input.responseHeaderTimeoutSecDraft);
+  if (
+    proxyResponseHeaderTimeoutSec === null ||
+    proxyResponseHeaderTimeoutSec < PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC ||
+    proxyResponseHeaderTimeoutSec > PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC
+  ) {
+    return { ok: false, errorKey: "settings.validationResponseHeaderTimeoutRange" };
+  }
+  const dnsServerListen = input.dnsServerListen.trim();
+  if (input.dnsServerEnabled) {
+    if (!isValidLoopbackListen(dnsServerListen)) {
+      return { ok: false, errorKey: "settings.validationDnsServerListen" };
+    }
+  } else if (dnsServerListen && !isValidLoopbackListen(dnsServerListen)) {
+    return { ok: false, errorKey: "settings.validationDnsServerListen" };
+  }
+  const customFeedUrls = input.customFeedUrlsText
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const url of customFeedUrls) {
+    if (!/^https:\/\/\S+$/i.test(url)) {
+      return { ok: false, errorKey: "settings.validationCustomFeedUrls" };
+    }
+  }
+  return {
+    ok: true,
+    values: {
+      logMaxFileMB,
+      logMaxBackups,
+      proxyResponseHeaderTimeoutSec,
+      dnsServerListen: dnsServerListen || "127.0.0.1:53",
+      customFeedUrls,
     },
   };
 }

@@ -3,7 +3,9 @@ import type {
   CoreSnapshot,
   JobSnapshot,
   Rule,
+  RuleImportResponse,
   Subscription,
+  SubscriptionPatch,
   SubscriptionPreviewResult,
 } from "../types/api";
 import type { RuleImportOptions } from "../services/client";
@@ -18,20 +20,24 @@ type RulesSection = "rules" | "subscriptions";
 interface RulesPageProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
-  onProbe: () => Promise<void>;
+  onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (id: string) => Promise<void>;
+  onResetRule?: (id: string) => Promise<void>;
+  onResetBuiltinRules?: () => Promise<void>;
   onToggleGroup: (group: string, enabled: boolean) => Promise<void>;
   onToggleAllRules: (enabled: boolean) => Promise<void>;
-  onImportRules: (opts: RuleImportOptions) => Promise<void>;
+  onImportRules: (opts: RuleImportOptions) => Promise<RuleImportResponse | void>;
   onExportRules: () => Promise<void>;
+  onSaveRulesFile?: () => Promise<void>;
   onUpsertSub: (sub: Subscription) => Promise<void>;
+  onEditSub?: (id: string, patch: SubscriptionPatch) => Promise<void>;
   onToggleSub: (id: string, enabled: boolean) => Promise<void>;
-  onDeleteSub: (id: string) => Promise<void>;
+  onDeleteSub: (id: string, removeRules?: boolean) => Promise<void>;
   onPreviewSub: (id: string) => Promise<SubscriptionPreviewResult | undefined>;
-  onSyncSub: (id: string, apply: boolean) => Promise<void>;
+  onSyncSub: (id: string, apply: boolean, force?: boolean) => Promise<void>;
   onSyncAll: () => Promise<void>;
 }
 
@@ -64,15 +70,19 @@ export function RulesPage(props: RulesPageProps) {
             onSaveRule={props.onSaveRule}
             onToggleRule={props.onToggleRule}
             onDeleteRule={props.onDeleteRule}
+            onResetRule={props.onResetRule}
+            onResetBuiltinRules={props.onResetBuiltinRules}
             onToggleGroup={props.onToggleGroup}
             onToggleAllRules={props.onToggleAllRules}
             onImportRules={props.onImportRules}
             onExportRules={props.onExportRules}
+            onSaveRulesFile={props.onSaveRulesFile}
           />
         ) : (
           <SubscriptionsTab
             snapshot={props.snapshot}
             onUpsertSub={props.onUpsertSub}
+            onEditSub={props.onEditSub}
             onToggleSub={props.onToggleSub}
             onDeleteSub={props.onDeleteSub}
             onPreviewSub={props.onPreviewSub}

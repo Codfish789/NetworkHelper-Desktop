@@ -14,6 +14,11 @@ pub struct TrayStrings {
     pub optimize: &'static str,
     pub restore: &'static str,
     pub quit: &'static str,
+    pub action_failed_prefix: &'static str,
+    pub restore_failed: &'static str,
+    pub restore_partial: &'static str,
+    pub apply_failed: &'static str,
+    pub apply_partial: &'static str,
 }
 
 impl Locale {
@@ -115,6 +120,11 @@ impl Locale {
                 optimize: "Start / Update Acceleration",
                 restore: "Stop & Restore Hosts",
                 quit: "Quit NetworkHelper Desktop",
+                action_failed_prefix: "Last action failed",
+                restore_failed: "Hosts restore failed",
+                restore_partial: "Hosts restore completed partially",
+                apply_failed: "Hosts update failed",
+                apply_partial: "Hosts update completed partially",
             },
             Locale::ZhCN => TrayStrings {
                 tooltip: "NetworkHelper 桌面端",
@@ -122,6 +132,11 @@ impl Locale {
                 optimize: "启动 / 更新加速",
                 restore: "停止并还原 Hosts",
                 quit: "退出 NetworkHelper 桌面端",
+                action_failed_prefix: "上次操作失败",
+                restore_failed: "Hosts 还原失败",
+                restore_partial: "Hosts 还原部分完成",
+                apply_failed: "Hosts 更新失败",
+                apply_partial: "Hosts 更新部分完成",
             },
             Locale::ZhTW => TrayStrings {
                 tooltip: "NetworkHelper 桌面端",
@@ -129,6 +144,11 @@ impl Locale {
                 optimize: "啟動 / 更新加速",
                 restore: "停止並還原 Hosts",
                 quit: "結束 NetworkHelper 桌面端",
+                action_failed_prefix: "上次操作失敗",
+                restore_failed: "Hosts 還原失敗",
+                restore_partial: "Hosts 還原部分完成",
+                apply_failed: "Hosts 更新失敗",
+                apply_partial: "Hosts 更新部分完成",
             },
             Locale::JaJP => TrayStrings {
                 tooltip: "NetworkHelper デスクトップ",
@@ -136,8 +156,83 @@ impl Locale {
                 optimize: "アクセラレーションを開始 / 更新",
                 restore: "停止して Hosts を復元",
                 quit: "NetworkHelper デスクトップを終了",
+                action_failed_prefix: "前回の操作に失敗",
+                restore_failed: "Hosts の復元に失敗しました",
+                restore_partial: "Hosts の復元が一部のみ完了しました",
+                apply_failed: "Hosts の更新に失敗しました",
+                apply_partial: "Hosts の更新が一部のみ完了しました",
             },
         }
+    }
+
+    /// Formats a localized summary when an apply outcome skips rules due to no usable candidate.
+    pub fn format_skipped_rules(self, count: usize, rules: &[String]) -> String {
+        let shown: Vec<&str> = rules.iter().take(4).map(String::as_str).collect();
+        let extra = rules.len().saturating_sub(shown.len());
+        let list = if shown.is_empty() {
+            String::new()
+        } else if extra > 0 {
+            format!("{} (+{})", shown.join(", "), extra)
+        } else {
+            shown.join(", ")
+        };
+        let n = count.max(rules.len());
+        match self {
+            Locale::EnUS => {
+                if list.is_empty() {
+                    format!("Skipped {} rule(s) with no usable candidate", n)
+                } else {
+                    format!("Skipped {} rule(s) with no usable candidate: {}", n, list)
+                }
+            }
+            Locale::ZhCN => {
+                if list.is_empty() {
+                    format!("已跳过 {} 条无可用候选的规则", n)
+                } else {
+                    format!("已跳过 {} 条无可用候选的规则：{}", n, list)
+                }
+            }
+            Locale::ZhTW => {
+                if list.is_empty() {
+                    format!("已略過 {} 條無可用候選的規則", n)
+                } else {
+                    format!("已略過 {} 條無可用候選的規則：{}", n, list)
+                }
+            }
+            Locale::JaJP => {
+                if list.is_empty() {
+                    format!("利用可能な候補がない {} 件のルールをスキップしました", n)
+                } else {
+                    format!(
+                        "利用可能な候補がない {} 件のルールをスキップしました: {}",
+                        n, list
+                    )
+                }
+            }
+        }
+    }
+
+    /// Formats a tray tooltip reflecting the latest error, safely bounded for OS tooltip limits
+    /// (Windows `NOTIFYICONDATA.szTip` caps at 128 UTF-16 code units).
+    pub fn format_tray_error_tooltip(self, detail: &str) -> String {
+        let s = self.tray_strings();
+        let cleaned = detail.replace(['\r', '\n'], " ");
+        let trimmed = cleaned.trim();
+        let raw = if trimmed.is_empty() {
+            format!("{} — {}", s.tooltip, s.action_failed_prefix)
+        } else {
+            format!("{} — {}: {}", s.tooltip, s.action_failed_prefix, trimmed)
+        };
+        const MAX_CHARS: usize = 120;
+        let mut count = 0usize;
+        for (idx, ch) in raw.char_indices() {
+            let units = ch.len_utf16();
+            if count + units > MAX_CHARS - 1 {
+                return format!("{}…", &raw[..idx]);
+            }
+            count += units;
+        }
+        raw
     }
 }
 
@@ -164,6 +259,16 @@ mod tests {
             assert!(!s.optimize.is_empty());
             assert!(!s.restore.is_empty());
             assert!(!s.quit.is_empty());
+            assert!(!s.action_failed_prefix.is_empty());
+            assert!(!s.restore_failed.is_empty());
+            assert!(!s.restore_partial.is_empty());
+            assert!(!s.apply_failed.is_empty());
+            assert!(!s.apply_partial.is_empty());
+            let skipped = loc.format_skipped_rules(2, &["steam".into(), "github".into()]);
+            assert!(skipped.contains('2'));
+            assert!(skipped.contains("steam"));
+            let long_tip = loc.format_tray_error_tooltip(&"x".repeat(300));
+            assert!(long_tip.encode_utf16().count() <= 120);
         }
     }
 }

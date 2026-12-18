@@ -103,12 +103,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Native Linux x86_64 and ARM64 GitHub-hosted runners.
           - os: ubuntu-latest
             triple: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+          # Native Windows x86_64 and ARM64 GitHub-hosted runners.
           - os: windows-latest
             triple: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            triple: aarch64-pc-windows-msvc
+          # macOS Apple Silicon (native) and Intel x86_64 (cross-compiled on macos-latest).
           - os: macos-latest
             triple: aarch64-apple-darwin
+          - os: macos-latest
+            triple: x86_64-apple-darwin
+            cross: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,39 +131,69 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
+          targets: ${{ matrix.triple }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.triple }}
       - name: Install Linux Tauri system deps
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev libssl-dev
       - run: npm ci
       - name: Check Rust formatting
+        if: ${{ !matrix.cross }}
         run: cargo fmt --all -- --check
       - name: Clippy strict check
+        if: ${{ !matrix.cross }}
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test full Rust workspace
+        if: ${{ !matrix.cross }}
         run: cargo test --workspace
       - name: Stage bundled networkhelper-service and networkhelper-core sidecars
         env:
           CORE_FETCH_TOKEN: ${{ secrets.CORE_FETCH_TOKEN || github.token }}
         run: node scripts/stage-sidecars.mjs --target "${{ matrix.triple }}"
       - name: Build self-contained Tauri Desktop installer
+        shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
-        run: npx tauri build --config src-tauri/tauri.release.conf.json
+          NH_UPDATE_PUBKEY: ${{ vars.NH_UPDATE_PUBKEY || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross || false }}" = "true" ]; then
+            npx tauri build --target "${{ matrix.triple }}" --config src-tauri/tauri.release.conf.json
+          else
+            npx tauri build --config src-tauri/tauri.release.conf.json
+          fi
       - name: Collect installers and generate SHA256SUMS
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf dist-bundles
           mkdir -p dist-bundles
-          find target/release/bundle -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} dist-bundles/ \;
-          ls -la dist-bundles
-          if command -v sha256sum >/dev/null 2>&1; then
-            (cd dist-bundles && sha256sum -- * > "SHA256SUMS-${{ matrix.triple }}.txt")
+          if [ "${{ matrix.cross || false }}" = "true" ]; then
+            BUNDLE_DIR="target/${{ matrix.triple }}/release/bundle"
           else
-            (cd dist-bundles && shasum -a 256 -- * > "SHA256SUMS-${{ matrix.triple }}.txt")
+            BUNDLE_DIR="target/release/bundle"
           fi
+          find "$BUNDLE_DIR" -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} dist-bundles/ \;
+          ls -la dist-bundles
+          FILES=(dist-bundles/*)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "No installer artifacts found under $BUNDLE_DIR" >&2
+            exit 1
+          fi
+          SUMS_FILE="SHA256SUMS-${{ matrix.triple }}.txt"
+          rm -f "$SUMS_FILE"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist-bundles && sha256sum -- * > "../$SUMS_FILE")
+          else
+            (cd dist-bundles && shasum -a 256 -- * > "../$SUMS_FILE")
+          fi
+          mv "$SUMS_FILE" "dist-bundles/$SUMS_FILE"
       - name: Attest Desktop Installer Provenance
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -184,11 +224,87 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          SUMS_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SUMS_DIR"' EXIT
+          SUMS_DIR="${RUNNER_TEMP}/release-sums"
+          rm -rf "$SUMS_DIR"
+          mkdir -p "$SUMS_DIR"
           gh release download "$RELEASE_TAG" --repo "$GH_REPO" --pattern 'SHA256SUMS-*.txt' --dir "$SUMS_DIR"
           gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,tagName,assets \
             | node scripts/verify-release-assets.mjs "$RELEASE_TAG" --checksums-dir "$SUMS_DIR"
+      - name: Sign SHA256SUMS (Ed25519, optional)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          NH_UPDATE_PUBKEY: ${{ vars.NH_UPDATE_PUBKEY || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "RELEASE_SIGNING_KEY secret is not configured; skipping optional Ed25519 manifest signing."
+            exit 0
+          fi
+          SUMS_DIR="${RUNNER_TEMP}/release-sums"
+          python3 - "$SUMS_DIR" <<'PY'
+          import base64
+          import glob
+          import os
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+
+          sums_dir = sys.argv[1]
+          raw_key = os.environ["RELEASE_SIGNING_KEY"].strip()
+          if raw_key.startswith("-----BEGIN"):
+              pem_bytes = (raw_key + "\n").encode("utf-8")
+          else:
+              pem_bytes = base64.b64decode(raw_key, validate=True)
+              if not pem_bytes.lstrip().startswith(b"-----BEGIN"):
+                  raise SystemExit("RELEASE_SIGNING_KEY must be a PKCS#8 Ed25519 PEM or base64-encoded PEM")
+
+          fd, key_path = tempfile.mkstemp(prefix="nh-sign-", suffix=".pem")
+          try:
+              os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+              with os.fdopen(fd, "wb") as fh:
+                  fh.write(pem_bytes)
+
+              expected_pub = os.environ.get("NH_UPDATE_PUBKEY", "").strip()
+              if expected_pub:
+                  if len(expected_pub) == 64 and all(c in "0123456789abcdefABCDEF" for c in expected_pub):
+                      exp_bytes = bytes.fromhex(expected_pub)
+                  else:
+                      exp_bytes = base64.b64decode(expected_pub, validate=True)
+                  if len(exp_bytes) != 32:
+                      raise SystemExit(f"NH_UPDATE_PUBKEY must decode to 32 bytes, got {len(exp_bytes)}")
+                  pub_der = subprocess.check_output(
+                      ["openssl", "pkey", "-in", key_path, "-pubout", "-outform", "DER"],
+                      stderr=subprocess.PIPE,
+                  )
+                  if len(pub_der) != 44 or pub_der[-32:] != exp_bytes:
+                      raise SystemExit("RELEASE_SIGNING_KEY public key does not match vars.NH_UPDATE_PUBKEY")
+
+              manifests = sorted(glob.glob(os.path.join(sums_dir, "SHA256SUMS-*.txt")))
+              if not manifests:
+                  raise SystemExit("No SHA256SUMS-*.txt manifests found to sign")
+              for manifest in manifests:
+                  sig = subprocess.check_output(
+                      ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", manifest],
+                      stderr=subprocess.PIPE,
+                  )
+                  if len(sig) != 64:
+                      raise SystemExit(f"Unexpected Ed25519 signature length {len(sig)} for {manifest}")
+                  sig_path = manifest + ".sig"
+                  with open(sig_path, "w", encoding="utf-8", newline="\n") as out:
+                      out.write(sig.hex() + "\n")
+                  print(f"Signed {os.path.basename(manifest)} -> {os.path.basename(sig_path)}")
+          finally:
+              if os.path.exists(key_path):
+                  os.unlink(key_path)
+          PY
+          gh release upload "$RELEASE_TAG" "$SUMS_DIR"/SHA256SUMS-*.txt.sig --repo "$GH_REPO" --clobber
+      - name: Cleanup temporary checksums
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/release-sums"
       - name: Publish Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

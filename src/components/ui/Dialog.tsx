@@ -6,6 +6,7 @@ interface DialogProps {
   onClose: () => void;
   title: string;
   description?: string;
+  ariaDescribedBy?: string;
   closeLabel?: string;
   disableClose?: boolean;
   initialFocus?: "body" | "container";
@@ -24,6 +25,7 @@ export function Dialog({
   onClose,
   title,
   description,
+  ariaDescribedBy,
   closeLabel = "Close",
   disableClose = false,
   initialFocus = "body",
@@ -124,7 +126,7 @@ export function Dialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        aria-describedby={description ? descId : undefined}
+        aria-describedby={ariaDescribedBy ?? (description ? descId : undefined)}
         tabIndex={-1}
         className={`nh-modal w-full ${maxWidthClass} max-h-[86vh] flex flex-col overflow-hidden`}
       >

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { act, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "./App";
 import { ConfirmDialog, CopyButton } from "./components/ui";
@@ -10,6 +10,7 @@ import { SubscriptionsTab } from "./pages/rules/SubscriptionsTab";
 import { SettingsPage } from "./pages/SettingsPage";
 import { DEMO_SNAPSHOT } from "./services/demoData";
 import { I18nContext, translate } from "./i18n";
+import { createCoreLogStore } from "./state/logStore";
 import type { LogEntry } from "./types/api";
 
 describe("NetworkHelper Desktop UI", () => {
@@ -86,7 +87,7 @@ describe("NetworkHelper Desktop UI", () => {
     expect(saveButtons[2]).toBeDisabled();
 
     // Modify only Scheduler switch
-    await user.click(screen.getByRole("switch", { name: "Auto-Optimize Schedule" }));
+    await user.click(screen.getByRole("switch", { name: "Auto-start" }));
     expect(saveButtons[0]).toBeEnabled();
     expect(saveButtons[1]).toBeDisabled();
     expect(saveButtons[2]).toBeDisabled();
@@ -119,7 +120,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Second group (Gaming) starts collapsed until clicked
     expect(screen.queryByText("Steam Store & Community")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: /Gaming/i }));
+    await user.click(screen.getByRole("button", { name: /Gaming\s+1\/1/i }));
     expect(screen.getByText("Steam Store & Community")).toBeInTheDocument();
 
     // Toggling the Gaming group checkbox disables its child rule
@@ -500,43 +501,39 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByRole("dialog").contains(document.activeElement)).toBe(true);
   });
 
-  it("auto-scrolls LogsTab at ring cap on last seq advance and honors prefers-reduced-motion", () => {
-    const scrollIntoViewMock = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoViewMock;
-    const origMatchMedia = window.matchMedia;
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
-      matches: query.includes("prefers-reduced-motion"),
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
+  it("auto-scrolls LogsTab via container scrollTop, pauses on scroll-up, isolates logStore renders, and shows droppedCount", async () => {
+    const user = userEvent.setup();
+    const makeLogs = (startSeq: number, count: number): LogEntry[] =>
+      Array.from({ length: count }, (_, i) => ({
+        seq: startSeq + i,
+        timestamp: "2026-12-06T10:00:00Z",
+        level: "info",
+        component: "core",
+        message: `Log line #${startSeq + i}`,
+      }));
 
-    try {
-      const makeLogs = (startSeq: number, count: number): LogEntry[] =>
-        Array.from({ length: count }, (_, i) => ({
-          seq: startSeq + i,
-          timestamp: "2026-12-06T10:00:00Z",
-          level: "info",
-          component: "core",
-          message: `Log line #${startSeq + i}`,
-        }));
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+        translate("en-US", key, vars),
+    };
 
-      const ctxVal = {
-        locale: "en-US" as const,
-        setLocale: () => {},
-        t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
-          translate("en-US", key, vars),
-      };
-
-      const { rerender } = render(
+    const store = createCoreLogStore(makeLogs(1, 500));
+    let parentRenders = 0;
+    function Harness() {
+      parentRenders += 1;
+      return (
         <I18nContext.Provider value={ctxVal}>
           <LogsTab
-            logs={makeLogs(1, 500)}
-            desktopLogs={null}
+            logStore={store}
+            desktopLogs={{
+              entries: [],
+              ringCount: 0,
+              ringCap: 500,
+              fileSize: 0,
+              droppedCount: 7,
+            }}
             logging={undefined}
             isDesktop={false}
             onRefreshCore={async () => {}}
@@ -546,34 +543,63 @@ describe("NetworkHelper Desktop UI", () => {
             onOpenLogsFolder={async () => {}}
             onExportReport={async () => {}}
           />
-        </I18nContext.Provider>,
+        </I18nContext.Provider>
       );
-
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto" });
-      scrollIntoViewMock.mockClear();
-
-      // Ring cap reached: length stays 500, but last entry seq advances from 500 -> 501
-      rerender(
-        <I18nContext.Provider value={ctxVal}>
-          <LogsTab
-            logs={makeLogs(2, 500)}
-            desktopLogs={null}
-            logging={undefined}
-            isDesktop={false}
-            onRefreshCore={async () => {}}
-            onRefreshDesktop={async () => {}}
-            onClearCore={async () => {}}
-            onUpdateLogging={async () => {}}
-            onOpenLogsFolder={async () => {}}
-            onExportReport={async () => {}}
-          />
-        </I18nContext.Provider>,
-      );
-
-      expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: "auto" });
-    } finally {
-      window.matchMedia = origMatchMedia;
     }
+
+    render(<Harness />);
+    expect(parentRenders).toBe(1);
+
+    const consoleEl = screen.getByTestId("logs-console");
+    let scrollHeight = 2000;
+    Object.defineProperty(consoleEl, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    Object.defineProperty(consoleEl, "clientHeight", {
+      configurable: true,
+      value: 400,
+    });
+
+    // Streaming a new entry advances scrollTop to scrollHeight without re-rendering Harness
+    scrollHeight = 2400;
+    act(() => {
+      store.appendEntry({
+        seq: 501,
+        timestamp: "2026-12-06T10:00:01Z",
+        level: "info",
+        component: "core",
+        message: "Log line #501",
+      });
+    });
+    expect(parentRenders).toBe(1);
+    expect(screen.getByText("Log line #501")).toBeInTheDocument();
+    expect(consoleEl.scrollTop).toBe(2400);
+
+    // Scrolling up pauses auto-scroll and shows Resume auto-scroll button
+    consoleEl.scrollTop = 100;
+    fireEvent.scroll(consoleEl);
+    const resumeBtn = await screen.findByRole("button", { name: "Resume auto-scroll" });
+    scrollHeight = 2800;
+    act(() => {
+      store.appendEntry({
+        seq: 502,
+        timestamp: "2026-12-06T10:00:02Z",
+        level: "info",
+        component: "core",
+        message: "Log line #502",
+      });
+    });
+    expect(consoleEl.scrollTop).toBe(100);
+
+    // Clicking Resume jumps back to bottom
+    await user.click(resumeBtn);
+    expect(consoleEl.scrollTop).toBe(2800);
+
+    // Switching to Desktop logs displays droppedCount badge
+    const sourceTabs = screen.getByRole("tablist", { name: "Log Source" });
+    await user.click(within(sourceTabs).getByRole("tab", { name: "Desktop" }));
+    expect(screen.getByText("7 dropped")).toBeInTheDocument();
   });
 
   it("validates strict RuleEditorModal ports, guards CopyButton empty/failure states, and localizes ErrorBoundary", async () => {
@@ -663,8 +689,8 @@ describe("NetworkHelper Desktop UI", () => {
       screen.getByText("Automatically checks for updates on every startup"),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("switch", { name: "Check automatically on startup" }),
-    ).not.toBeInTheDocument();
+      screen.getByRole("switch", { name: "Check for updates on startup" }),
+    ).toHaveAttribute("aria-checked", "true");
 
     const checkBtn = screen.getByRole("button", { name: "Check for Updates" });
     await user.click(checkBtn);
@@ -728,6 +754,10 @@ describe("NetworkHelper Desktop UI", () => {
             currentVersion: "1.5.7",
             latestVersion: "1.6.0",
             updateAvailable: true,
+            checksumProvided: true,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: true,
             canAutoInstall: true,
             checkedAt: "2026-12-10T10:05:00Z",
             noReleaseYet: false,

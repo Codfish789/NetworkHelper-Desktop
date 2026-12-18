@@ -1,12 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import { DEMO_SNAPSHOT } from "../services/demoData";
 import {
+  buildAdvancedPatch,
   buildIpAutoUpdatePatch,
   buildLoggingPatch,
   buildSchedulerPatch,
   buildSpeedTestPatch,
   diffFields,
   executeConfigGroupSaveWithRebase,
+  extractAdvancedSettings,
   extractIpAutoUpdateSettings,
   extractLoggingSettings,
   extractSchedulerSettings,
@@ -135,7 +137,7 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
     });
     expect(extractIpAutoUpdateSettings(snap)).toEqual({
       enabled: true,
-      intervalSec: 3600,
+      intervalSec: 21600,
       attemptsPerInterval: 3,
       retryBackoffSec: 30,
       probeOnUpdate: true,
@@ -266,5 +268,45 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
       }),
     );
     expect(res3).toEqual({ status: "saved", version: 13, values: draftValues });
+  });
+
+  it("extracts and patches advanced settings with array-aware diffing and conflict reconciliation", () => {
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    const base = extractAdvancedSettings(snap);
+    expect(base.preferFamily).toBe("dual");
+    expect(base.logMaxFileMB).toBe(10);
+    expect(base.logMaxBackups).toBe(5);
+    expect(base.dnsServerEnabled).toBe(false);
+
+    // Equal array copies produce an empty diff
+    expect(diffFields(base, { ...base, customFeedUrls: [...base.customFeedUrls] })).toEqual({});
+
+    const draft = {
+      ...base,
+      preferFamily: "ipv4_only" as const,
+      customFeedUrls: ["https://example.com/ips.txt"],
+      dnsServerEnabled: true,
+      dnsServerListen: "127.0.0.1:5353",
+      proxyResponseHeaderTimeoutSec: 45,
+    };
+    expect(buildAdvancedPatch(diffFields(base, draft))).toEqual({
+      preferFamily: "ipv4_only",
+      proxyResponseHeaderTimeoutSec: 45,
+      ipAutoUpdate: { customFeedUrls: ["https://example.com/ips.txt"] },
+      dnsServer: { enabled: true, listen: "127.0.0.1:5353" },
+    });
+
+    const remote = { ...base, logMaxFileMB: 25 };
+    const rebased = reconcileConfigConflict(base, draft, remote);
+    expect(rebased.kind).toBe("rebase");
+    expect(rebased.mergedDraft.logMaxFileMB).toBe(25);
+    expect(rebased.mergedDraft.customFeedUrls).toEqual(["https://example.com/ips.txt"]);
+
+    const convergent = reconcileConfigConflict(
+      base,
+      { ...base, customFeedUrls: ["https://example.com/ips.txt"] },
+      { ...base, customFeedUrls: ["https://example.com/ips.txt"] },
+    );
+    expect(convergent.kind).toBe("noop");
   });
 });

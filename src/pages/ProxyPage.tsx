@@ -1,20 +1,33 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { AlertTriangle, Plus, RefreshCw, RotateCw, ShieldCheck, X } from "lucide-react";
-import type { CDNProviderStatus, CoreSnapshot } from "../types/api";
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import type { CDNProviderStatus, CoreSnapshot, ProxySniMode } from "../types/api";
 import { useI18n } from "../i18n";
 import {
   Badge,
   Button,
   Card,
   ConfirmDialog,
+  CopyButton,
   SegmentedControl,
   SettingRow,
   Switch,
 } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import { formatShortTime, isRoutablePublicIP } from "../utils/validation";
+import { useBusySet } from "../state/useBusySet";
 
-export type SniStrategy = "auto" | "random" | "empty" | "real";
+export type SniStrategy = ProxySniMode;
 
 interface ProxyPageProps {
   snapshot: CoreSnapshot;
@@ -22,6 +35,7 @@ interface ProxyPageProps {
   onChangeStrategy: (mode: SniStrategy) => Promise<void>;
   onCaAction: (action: "init" | "install" | "remove") => Promise<void>;
   onCaRotate: () => Promise<void>;
+  onDownloadCaCert?: () => Promise<void>;
   onRedirectAction: (action: "install" | "remove") => Promise<void>;
   onUpdateProviderIps: (providerId: string, ips: string[]) => Promise<void>;
   onRefreshPool: (provider?: string) => Promise<void>;
@@ -115,7 +129,13 @@ function readConfiguredSniMode(snapshot: CoreSnapshot): SniStrategy {
     typeof cfgProxy?.sniMode === "string" && cfgProxy.sniMode
       ? cfgProxy.sniMode
       : snapshot.proxy.sniMode;
-  if (raw === "auto" || raw === "random" || raw === "empty" || raw === "real") {
+  if (
+    raw === "auto" ||
+    raw === "random" ||
+    raw === "empty" ||
+    raw === "real" ||
+    raw === "fragment"
+  ) {
     return raw;
   }
   return "auto";
@@ -127,36 +147,20 @@ export function ProxyPage({
   onChangeStrategy,
   onCaAction,
   onCaRotate,
+  onDownloadCaCert,
   onRedirectAction,
   onUpdateProviderIps,
   onRefreshPool,
 }: ProxyPageProps) {
-  const { t } = useI18n();
-  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+  const { t, locale } = useI18n();
+  const { isBusy, runBusy: run } = useBusySet();
   const [selectedProviderId, setSelectedProviderId] = useState("cloudflare");
   const [newIp, setNewIp] = useState("");
   const [ipError, setIpError] = useState("");
   const [confirmRemoveCa, setConfirmRemoveCa] = useState(false);
+  const [confirmRotateCa, setConfirmRotateCa] = useState(false);
+  const [showCaHints, setShowCaHints] = useState(false);
   const providerTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-
-  const isBusy = (key: string) => busyKeys.has(key);
-
-  const run = async (key: string, fn: () => Promise<void>): Promise<boolean> => {
-    if (busyKeys.has(key)) return false;
-    setBusyKeys((prev) => new Set(prev).add(key));
-    try {
-      await fn();
-      return true;
-    } catch {
-      return false;
-    } finally {
-      setBusyKeys((prev) => {
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      });
-    }
-  };
 
   const providers = useMemo(() => buildProviderList(snapshot), [snapshot]);
   const activeProvider =
@@ -234,7 +238,8 @@ export function ProxyPage({
 
   const proxyLockedOn = snapshot.modes.sniGuard && snapshot.proxy.running;
   const caRemoveBlocked = snapshot.modes.sniGuard;
-  const caBusy = isBusy("ca-install") || isBusy("ca-rotate") || isBusy("ca-remove");
+  const caBusy =
+    isBusy("ca-init") || isBusy("ca-install") || isBusy("ca-rotate") || isBusy("ca-remove");
   const providerOrigin = (activeProvider.origin || "builtin").toLowerCase();
   const providerOriginTone =
     providerOrigin === "remote"
@@ -249,24 +254,41 @@ export function ProxyPage({
         ? t("proxy.originCache")
         : t("proxy.originBuiltin");
   const providerSource = activeProvider.source?.trim() || "";
-  const providerUpdatedLabel = formatShortTime(activeProvider.updatedAt);
+  const providerUpdatedLabel = formatShortTime(activeProvider.updatedAt, locale);
+  const cfgProxy = snapshot.config?.proxy as { allowedDomains?: unknown } | undefined;
+  const allowedDomains = Array.isArray(cfgProxy?.allowedDomains)
+    ? cfgProxy.allowedDomains.map((d) => String(d ?? "").trim()).filter(Boolean)
+    : [];
+  const caCertPath = snapshot.ca.certPath || "root-ca.pem";
 
   return (
     <PageShell title={t("proxy.title")} maxWidthClass="max-w-[780px]">
       {snapshot.proxy.lastError && (
         <Card
           role="alert"
-          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--danger-soft)] text-[var(--danger)] text-[12.5px]"
+          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--danger-soft)] text-[var(--danger)] text-[12.5px] select-text"
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span className="leading-snug break-words">{snapshot.proxy.lastError}</span>
         </Card>
       )}
 
+      {snapshot.proxy.httpListenError && (
+        <Card
+          role="alert"
+          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px] select-text"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span className="leading-snug break-words">
+            {t("proxy.httpListenErrorBanner", { error: snapshot.proxy.httpListenError })}
+          </span>
+        </Card>
+      )}
+
       {snapshot.ca.error && (
         <Card
           role="alert"
-          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px]"
+          className="nh-banner px-4 py-3 flex items-start gap-2.5 bg-[var(--warn-soft)] text-[var(--warn)] text-[12.5px] select-text"
         >
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span className="leading-snug break-words">{snapshot.ca.error}</span>
@@ -306,32 +328,66 @@ export function ProxyPage({
           />
         </SettingRow>
 
-        <div className="grid grid-cols-3 divide-x divide-[var(--divider)] bg-[var(--surface-subtle)]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-y sm:divide-y-0 divide-[var(--divider)] bg-[var(--surface-subtle)] select-text">
           <div className="px-5 py-3">
             <div className="text-[11px] text-[var(--muted)]">{t("proxy.listenAddress")}</div>
             <div className="text-[13px] font-mono font-medium text-[var(--text)] mt-0.5 tabular-nums">
               {snapshot.proxy.listen || "—"}
             </div>
+            {snapshot.proxy.httpListen && (
+              <div className="text-[11px] font-mono text-[var(--muted)] mt-0.5 tabular-nums">
+                HTTP {snapshot.proxy.httpListen}
+              </div>
+            )}
           </div>
           <div className="px-5 py-3">
             <div className="text-[11px] text-[var(--muted)]">{t("proxy.activeConns")}</div>
-            <div
-              key={snapshot.proxy.activeConns}
-              className="text-[13px] font-semibold text-[var(--text)] mt-0.5 tabular-nums nh-num-pop"
-            >
+            <div className="text-[13px] font-semibold text-[var(--text)] mt-0.5 tabular-nums">
               {snapshot.proxy.activeConns}
+            </div>
+            <div className="text-[11px] text-[var(--muted)] mt-0.5 tabular-nums">
+              {t("proxy.tunneledConns", { count: snapshot.proxy.tunneledConns })}
             </div>
           </div>
           <div className="px-5 py-3">
             <div className="text-[11px] text-[var(--muted)]">{t("proxy.requests")}</div>
-            <div
-              key={snapshot.proxy.httpsRequests + snapshot.proxy.httpRequests}
-              className="text-[13px] font-semibold text-[var(--text)] mt-0.5 tabular-nums nh-num-pop"
-            >
+            <div className="text-[13px] font-semibold text-[var(--text)] mt-0.5 tabular-nums">
               {snapshot.proxy.httpsRequests + snapshot.proxy.httpRequests}
             </div>
+            <div className="text-[11px] text-[var(--muted)] mt-0.5 tabular-nums">
+              {t("proxy.certCacheSize", { count: snapshot.proxy.certCacheSize })}
+            </div>
+          </div>
+          <div className="px-5 py-3">
+            <div className="text-[11px] text-[var(--muted)]">{t("proxy.allowlist")}</div>
+            <div className="text-[13px] font-semibold text-[var(--text)] mt-0.5 tabular-nums">
+              {snapshot.proxy.allowAll
+                ? t("proxy.allowAll")
+                : t("proxy.allowedCount", { count: snapshot.proxy.allowedCount })}
+            </div>
+            {snapshot.proxy.lastUpstreamIp && (
+              <div
+                title={snapshot.proxy.lastUpstreamIp}
+                className="text-[11px] font-mono text-[var(--muted)] mt-0.5 truncate tabular-nums"
+              >
+                {snapshot.proxy.lastUpstreamIp}
+              </div>
+            )}
           </div>
         </div>
+        {allowedDomains.length > 0 && !snapshot.proxy.allowAll && (
+          <div className="px-5 py-2.5 border-t border-[var(--divider)] bg-[var(--surface-subtle)] flex flex-wrap items-center gap-1.5 text-[11px] select-text">
+            <span className="text-[var(--muted)] mr-1">{t("proxy.allowlistCustom")}</span>
+            {allowedDomains.map((dom) => (
+              <span
+                key={dom}
+                className="font-mono px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--divider)] text-[var(--text-secondary)]"
+              >
+                {dom}
+              </span>
+            ))}
+          </div>
+        )}
       </Card>
 
       {/* Strategy & Certificate */}
@@ -346,6 +402,7 @@ export function ProxyPage({
               { value: "auto", label: t("proxy.strategyAuto") },
               { value: "random", label: t("proxy.strategyRandom") },
               { value: "empty", label: t("proxy.strategyEmpty") },
+              { value: "fragment", label: t("proxy.strategyFragment") },
               {
                 value: "real",
                 label: t("proxy.strategyReal"),
@@ -360,12 +417,36 @@ export function ProxyPage({
           <Badge tone={certTone} dot>
             {certLabel}
           </Badge>
+          {!snapshot.ca.exists && (
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<KeyRound className="w-3.5 h-3.5" />}
+              loading={isBusy("ca-init")}
+              disabled={caBusy}
+              onClick={() => void run("ca-init", () => onCaAction("init"))}
+            >
+              {t("proxy.certInit")}
+            </Button>
+          )}
+          {snapshot.ca.exists && onDownloadCaCert && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<Download className="w-3.5 h-3.5" />}
+              loading={isBusy("ca-download")}
+              onClick={() => void run("ca-download", onDownloadCaCert)}
+            >
+              {t("proxy.certDownloadPem")}
+            </Button>
+          )}
           {!snapshot.ca.systemTrusted ? (
             <Button
               variant="primary"
               size="sm"
               icon={<ShieldCheck className="w-3.5 h-3.5" />}
               loading={isBusy("ca-install")}
+              disabled={caBusy}
               onClick={() => void run("ca-install", () => onCaAction("install"))}
             >
               {t("proxy.certInstall")}
@@ -378,7 +459,7 @@ export function ProxyPage({
                 icon={<RotateCw className="w-3.5 h-3.5" />}
                 loading={isBusy("ca-rotate")}
                 disabled={caBusy}
-                onClick={() => void run("ca-rotate", onCaRotate)}
+                onClick={() => setConfirmRotateCa(true)}
               >
                 {t("proxy.certRotate")}
               </Button>
@@ -397,6 +478,88 @@ export function ProxyPage({
             </>
           )}
         </SettingRow>
+
+        {snapshot.ca.exists && (
+          <div className="px-5 py-3 border-b border-[var(--divider)] last:border-b-0 bg-[var(--surface-subtle)] space-y-2 text-[11.5px] text-[var(--text-secondary)] select-text">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              {snapshot.ca.subject && (
+                <span>
+                  <strong className="font-medium text-[var(--text)]">{t("proxy.certSubject")}:</strong>{" "}
+                  <span className="font-mono">{snapshot.ca.subject}</span>
+                </span>
+              )}
+              {snapshot.ca.notAfter && (
+                <span>
+                  <strong className="font-medium text-[var(--text)]">{t("proxy.certExpires")}:</strong>{" "}
+                  <span className="tabular-nums">{formatShortTime(snapshot.ca.notAfter, locale)}</span>
+                </span>
+              )}
+              <Badge tone={snapshot.ca.nssTrusted ? "success" : "neutral"}>
+                {snapshot.ca.nssTrusted ? t("proxy.certNssTrusted") : t("proxy.certNssUntrusted")}
+              </Badge>
+            </div>
+            {snapshot.ca.fingerprintSha256 && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono text-[11px] truncate" title={snapshot.ca.fingerprintSha256}>
+                  SHA-256: {snapshot.ca.fingerprintSha256}
+                </span>
+                <CopyButton
+                  text={snapshot.ca.fingerprintSha256}
+                  label={t("common.copy")}
+                  copiedLabel={t("common.copied")}
+                />
+              </div>
+            )}
+            <div className="pt-1">
+              <button
+                type="button"
+                aria-expanded={showCaHints}
+                onClick={() => setShowCaHints((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--primary-text)] hover:underline cursor-pointer"
+              >
+                {showCaHints ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                {t("proxy.certRuntimeHintsToggle")}
+              </button>
+              {showCaHints && (
+                <div className="mt-2 space-y-1.5">
+                  <p className="text-[11.5px] text-[var(--text-secondary)]">
+                    {t("proxy.certRuntimeHintsDesc")}
+                  </p>
+                  {[
+                    { label: "Python (requests / pip)", cmd: `REQUESTS_CA_BUNDLE="${caCertPath}"` },
+                    { label: "Node.js", cmd: `NODE_EXTRA_CA_CERTS="${caCertPath}"` },
+                    { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+                    {
+                      label: "Firefox (policies.json)",
+                      cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+                    },
+                  ].map((item) => (
+                    <div
+                      key={item.label}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[10.5px] text-[var(--muted)]">{item.label}</div>
+                        <div className="font-mono text-[11px] text-[var(--text)] truncate">
+                          {item.cmd}
+                        </div>
+                      </div>
+                      <CopyButton
+                        text={item.cmd}
+                        label={t("common.copy")}
+                        copiedLabel={t("common.copied")}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
 
         {(snapshot.redirect.supported || snapshot.redirect.needed) && (
           <SettingRow
@@ -608,6 +771,22 @@ export function ProxyPage({
           )}
         </div>
       </Card>
+
+      <ConfirmDialog
+        open={confirmRotateCa}
+        title={t("proxy.certRotateTitle")}
+        description={t("proxy.certRotateDesc")}
+        confirmLabel={t("proxy.certRotate")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
+        danger
+        loading={isBusy("ca-rotate")}
+        onClose={() => setConfirmRotateCa(false)}
+        onConfirm={async () => {
+          const ok = await run("ca-rotate", onCaRotate);
+          if (ok) setConfirmRotateCa(false);
+        }}
+      />
 
       <ConfirmDialog
         open={confirmRemoveCa}

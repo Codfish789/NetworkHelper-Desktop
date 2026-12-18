@@ -1,18 +1,26 @@
 import { useState } from "react";
 import type {
+  AuditEntry,
   CoreSnapshot,
   DesktopLogsSnapshot,
+  DNSResolveResponse,
   DoctorReport,
   HealthReport,
+  HostsBackupInfo,
+  JobSnapshot,
   LogEntry,
   LogQueryOptions,
+  ProxySNICacheEntry,
   ResolverNodeResult,
 } from "../types/api";
+import type { CoreLogStore } from "../state/logStore";
 import { useI18n } from "../i18n";
 import { SegmentedControl } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import { DiagnosticsTab } from "./activity/DiagnosticsTab";
 import { LogsTab, type LogSource } from "./activity/LogsTab";
+import { AuditTab } from "./activity/AuditTab";
+import { JobsTab } from "./activity/JobsTab";
 import {
   extractLoggingSettings,
   type ConfigGroupSubmission,
@@ -20,21 +28,32 @@ import {
   type LoggingSettingsValues,
 } from "../utils/configDraft";
 
-type ActivitySection = "diagnostics" | "logs";
+type ActivitySection = "diagnostics" | "logs" | "audit" | "jobs";
 
 interface ActivityPageProps {
   isDesktop: boolean;
   snapshot: CoreSnapshot;
+  backups?: HostsBackupInfo[];
   doctor: DoctorReport | null;
   health: HealthReport | null;
   resolvers: ResolverNodeResult[];
-  logs: LogEntry[];
+  logs?: LogEntry[];
+  logStore?: CoreLogStore;
   desktopLogs: DesktopLogsSnapshot | null;
   jobRunning: boolean;
-  onRunProbe: (fresh: boolean, withSpeed: boolean) => Promise<void>;
+  onRunProbe: (fresh: boolean, withSpeed: boolean, force?: boolean) => Promise<void>;
   onRunHealth: () => Promise<void>;
   onRunCheckup: () => Promise<void>;
   onTestDns: (domain?: string) => Promise<void>;
+  onResolveDns?: (domain: string, fresh: boolean) => Promise<DNSResolveResponse | undefined>;
+  onClearDnsCache?: () => Promise<void>;
+  onFetchProxyDiagnostics?: () => Promise<
+    { upstreams: Record<string, string[]>; sniCache: ProxySNICacheEntry[] } | undefined
+  >;
+  onFlushHosts?: () => Promise<void>;
+  onPreviewBackup?: (backupId: string) => Promise<void>;
+  onRestoreInitialHosts?: () => Promise<void>;
+  onResetState?: () => Promise<void>;
   onRefreshLogs: (opts?: LogQueryOptions) => Promise<void>;
   onResetLogFilters: () => Promise<void>;
   onRefreshDesktopLogs: () => Promise<void>;
@@ -44,6 +63,12 @@ interface ActivityPageProps {
   ) => Promise<ConfigSaveResult<LoggingSettingsValues> | void>;
   onOpenLogsFolder: (scope: LogSource) => Promise<void>;
   onExportReport: () => Promise<void>;
+  onSaveReportFile?: () => Promise<void>;
+  onSaveFilteredLogsFile?: (content: string, source: LogSource) => Promise<void>;
+  onDownloadCoreLogFile?: () => Promise<void>;
+  onListAudit?: (limit: number) => Promise<AuditEntry[]>;
+  onListJobs?: () => Promise<JobSnapshot[]>;
+  onCancelJob?: (jobId: string) => Promise<void>;
 }
 
 export function ActivityPage(props: ActivityPageProps) {
@@ -61,6 +86,8 @@ export function ActivityPage(props: ActivityPageProps) {
           options={[
             { value: "diagnostics", label: t("activity.tabDiagnostics") },
             { value: "logs", label: t("activity.tabLogs") },
+            { value: "audit", label: t("activity.tabAudit") },
+            { value: "jobs", label: t("activity.tabJobs") },
           ]}
         />
       }
@@ -69,6 +96,7 @@ export function ActivityPage(props: ActivityPageProps) {
         {tab === "diagnostics" ? (
           <DiagnosticsTab
             snapshot={props.snapshot}
+            backups={props.backups}
             doctor={props.doctor}
             health={props.health}
             resolvers={props.resolvers}
@@ -77,11 +105,19 @@ export function ActivityPage(props: ActivityPageProps) {
             onRunHealth={props.onRunHealth}
             onRunCheckup={props.onRunCheckup}
             onTestDns={props.onTestDns}
+            onResolveDns={props.onResolveDns}
+            onClearDnsCache={props.onClearDnsCache}
+            onFetchProxyDiagnostics={props.onFetchProxyDiagnostics}
+            onFlushHosts={props.onFlushHosts}
+            onPreviewBackup={props.onPreviewBackup}
+            onRestoreInitialHosts={props.onRestoreInitialHosts}
+            onResetState={props.onResetState}
           />
-        ) : (
+        ) : tab === "logs" ? (
           <LogsTab
             isDesktop={props.isDesktop}
             logs={props.logs}
+            logStore={props.logStore}
             logging={props.snapshot.logging}
             configVersion={props.snapshot.configVersion}
             loggingConfig={extractLoggingSettings(props.snapshot)}
@@ -93,7 +129,14 @@ export function ActivityPage(props: ActivityPageProps) {
             onUpdateLogging={props.onUpdateLogging}
             onOpenLogsFolder={props.onOpenLogsFolder}
             onExportReport={props.onExportReport}
+            onSaveReportFile={props.onSaveReportFile}
+            onSaveFilteredLogsFile={props.onSaveFilteredLogsFile}
+            onDownloadCoreLogFile={props.onDownloadCoreLogFile}
           />
+        ) : tab === "audit" ? (
+          <AuditTab onListAudit={props.onListAudit} />
+        ) : (
+          <JobsTab onListJobs={props.onListJobs} onCancelJob={props.onCancelJob} />
         )}
       </div>
     </PageShell>

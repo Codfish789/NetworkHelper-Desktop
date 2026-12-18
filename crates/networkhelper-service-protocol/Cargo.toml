@@ -10,6 +10,9 @@ description = "Shared typed IPC protocol constants, paths, and DTOs for NetworkH
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",

@@ -1,22 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type {
-  AccentPreset,
-  ApplyOutcome,
-  ApplyPlan,
-  CoreSnapshot,
-  DesktopLogsSnapshot,
-  DoctorReport,
-  HealthReport,
-  HostsBackupInfo,
-  JobSnapshot,
-  LogEntry,
-  LogQueryOptions,
-  NavPage,
-  ResolvedTheme,
-  ResolverNodeResult,
-  ThemePreference,
-  UpdateCheckResult,
-  UpdateProgressEvent,
+import {
+  DEFAULT_DESKTOP_PREFERENCES,
+  type AccentPreset,
+  type ApplyOutcome,
+  type ApplyPlan,
+  type CoreSnapshot,
+  type DesktopLogLevel,
+  type DesktopLogsSnapshot,
+  type DesktopPreferences,
+  type DoctorReport,
+  type HealthReport,
+  type HostsBackupInfo,
+  type JobSnapshot,
+  type LogEntry,
+  type LogQueryOptions,
+  type NavPage,
+  type ResolvedTheme,
+  type ResolverNodeResult,
+  type RuleProbeResult,
+  type ThemePreference,
+  type UpdateCheckResult,
+  type UpdateInstallResult,
+  type UpdateProgressEvent,
 } from "../types/api";
 import { desktopClient, isTauriRuntime, normalizeHealthReport } from "../services/client";
 import {
@@ -36,6 +41,8 @@ import {
 } from "../i18n";
 import type { ToastItem } from "../components/ui";
 import { classifyApplyOutcome, extractApplyOutcomeDetail } from "../utils/applyOutcome";
+import { classifyWithLocale } from "../utils/applyOutcomeToast";
+import { createCoreLogStore, type CoreLogStore } from "./logStore";
 
 export { classifyApplyOutcome, extractApplyOutcomeDetail };
 
@@ -58,10 +65,16 @@ const REFRESH_EVENT_TYPES = new Set([
   "subscription.synced",
   "subscriptions.updated",
   "cloudflare.updated",
+  "dns.updated",
+  "dns_server.started",
+  "dns_server.stopped",
+  "state.reset",
   "resync_required",
 ]);
 
 const MAX_TERMINAL_JOB_IDS = 128;
+const SNAPSHOT_REFRESH_DEBOUNCE_MS = 200;
+const PERIODIC_UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
 
 function isTerminalJobStatus(status?: string): boolean {
   return status === "completed" || status === "failed" || status === "canceled";
@@ -103,6 +116,10 @@ function normalizeApplyPlan(raw: Record<string, unknown>): ApplyPlan {
     changes: Array.isArray(plan.changes) ? plan.changes : [],
     results: Array.isArray(plan.results) ? plan.results : [],
     summary: plan.summary ?? { added: 0, replaced: 0, removed: 0, unchanged: 0 },
+    skippedNoCandidate:
+      typeof plan.skippedNoCandidate === "number" ? plan.skippedNoCandidate : 0,
+    skippedRules: Array.isArray(plan.skippedRules) ? plan.skippedRules : [],
+    warnings: Array.isArray(plan.warnings) ? plan.warnings : [],
   };
 }
 
@@ -176,6 +193,11 @@ export function useAppController() {
   const [connected, setConnected] = useState<boolean>(!isDesktop);
   const [booting, setBooting] = useState<boolean>(isDesktop);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [serviceUpgradeNeeded, setServiceUpgradeNeeded] = useState<boolean>(false);
+  const [engineReadyAttempted, setEngineReadyAttempted] = useState<boolean>(!isDesktop);
+  const [desktopPrefs, setDesktopPrefs] = useState<DesktopPreferences>(
+    DEFAULT_DESKTOP_PREFERENCES,
+  );
   const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null);
   const [previewPlan, setPreviewPlan] = useState<ApplyPlan | null>(null);
 
@@ -185,7 +207,11 @@ export function useAppController() {
   const [resolvers, setResolvers] = useState<ResolverNodeResult[]>(
     isDesktop ? [] : DEMO_RESOLVERS,
   );
-  const [logs, setLogs] = useState<LogEntry[]>(isDesktop ? [] : DEMO_LOGS);
+  const logStoreRef = useRef<CoreLogStore | null>(null);
+  if (!logStoreRef.current) {
+    logStoreRef.current = createCoreLogStore(isDesktop ? [] : DEMO_LOGS);
+  }
+  const logStore = logStoreRef.current;
   const [desktopLogs, setDesktopLogs] = useState<DesktopLogsSnapshot | null>(
     isDesktop ? null : DEMO_DESKTOP_LOGS,
   );
@@ -204,6 +230,7 @@ export function useAppController() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [lastInstallResult, setLastInstallResult] = useState<UpdateInstallResult | null>(null);
   const [autoInstallUpdates, setAutoInstallUpdatesState] = useState<boolean>(() =>
     readStoredBool("nh.autoInstallUpdates", false),
   );
@@ -217,9 +244,9 @@ export function useAppController() {
   const activePageRef = useRef<NavPage>(activePage);
   activePageRef.current = activePage;
   const snapshotReqSeqRef = useRef(0);
+  const refreshTimerRef = useRef<number | null>(null);
   const logsReqSeqRef = useRef(0);
   const logsHydratedRef = useRef(false);
-  const lastLogSeqRef = useRef(0);
   const logFilterOptsRef = useRef<LogQueryOptions>({});
   const lastInstanceIdRef = useRef<string | null>(null);
   const terminalJobIdsRef = useRef<Set<string>>(new Set());
@@ -232,6 +259,9 @@ export function useAppController() {
   const notifiedUpdateVerRef = useRef<string | null>(null);
   const autoInstalledVerRef = useRef<string | null>(null);
   const startupUpdateCheckedRef = useRef(false);
+  const checkForUpdatesRef = useRef<
+    (opts?: { silent?: boolean; currentVersion?: string }) => Promise<void>
+  >(async () => {});
 
   const markJobTerminal = useCallback((jobId?: string) => {
     if (!jobId) return;
@@ -326,11 +356,8 @@ export function useAppController() {
   }, [resolvedTheme, themePref, accent]);
 
   const cycleTheme = useCallback(() => {
-    setThemePref((prev) => {
-      if (prev === "auto") return resolvedTheme === "dark" ? "light" : "dark";
-      return prev === "light" ? "dark" : "light";
-    });
-  }, [resolvedTheme]);
+    setThemePref((prev) => (prev === "light" ? "dark" : prev === "dark" ? "auto" : "light"));
+  }, []);
 
   const refreshBackups = useCallback(async () => {
     if (!isDesktop) return;
@@ -364,28 +391,16 @@ export function useAppController() {
         if (reqSeq !== logsReqSeqRef.current || !Array.isArray(list)) return;
         logsHydratedRef.current = true;
         if (isIncremental) {
-          setLogs((prev) => {
-            const bySeq = new Map<number, LogEntry>();
-            for (const item of prev) bySeq.set(item.seq, item);
-            for (const item of list) bySeq.set(item.seq, item);
-            const merged = Array.from(bySeq.values())
-              .sort((a, b) => a.seq - b.seq)
-              .slice(-1000);
-            lastLogSeqRef.current =
-              merged.length > 0 ? merged[merged.length - 1].seq : 0;
-            return merged;
-          });
+          logStore.mergeIncremental(list);
         } else {
           // Non-incremental fetch replaces logs cleanly so cleared/prior-instance entries never linger.
-          const next = [...list].sort((a, b) => a.seq - b.seq).slice(-1000);
-          lastLogSeqRef.current = next.length > 0 ? next[next.length - 1].seq : 0;
-          setLogs(next);
+          logStore.setEntries(list);
         }
       } catch {
         // non-fatal
       }
     },
-    [isDesktop],
+    [isDesktop, logStore],
   );
 
   const resetCoreLogFilters = useCallback(async () => {
@@ -430,6 +445,10 @@ export function useAppController() {
 
   const fetchLatestSnapshot = useCallback(async (): Promise<CoreSnapshot | null> => {
     if (!isDesktop) return snapshotRef.current;
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = null;
+    }
     const reqSeq = ++snapshotReqSeqRef.current;
     try {
       const snap = await desktopClient.snapshot();
@@ -449,9 +468,8 @@ export function useAppController() {
       if (instanceChanged) {
         lastInstanceIdRef.current = nextInstanceId;
         logsReqSeqRef.current += 1;
-        lastLogSeqRef.current = 0;
         logsHydratedRef.current = false;
-        setLogs([]);
+        logStore.clear();
         void refreshLogs();
       } else if (nextInstanceId) {
         lastInstanceIdRef.current = nextInstanceId;
@@ -479,13 +497,74 @@ export function useAppController() {
       setConnected(false);
       return null;
     }
-  }, [isDesktop, markJobTerminal, refreshLogs]);
+  }, [isDesktop, logStore, markJobTerminal, refreshLogs]);
 
   const refreshSnapshot = useCallback(async () => {
     if (!isDesktop) return true;
     const snap = await fetchLatestSnapshot();
     return snap !== null;
   }, [fetchLatestSnapshot, isDesktop]);
+
+  const scheduleSnapshotRefresh = useCallback(() => {
+    if (!isDesktop) return;
+    if (refreshTimerRef.current !== null) {
+      window.clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = window.setTimeout(() => {
+      refreshTimerRef.current = null;
+      void fetchLatestSnapshot();
+    }, SNAPSHOT_REFRESH_DEBOUNCE_MS);
+  }, [fetchLatestSnapshot, isDesktop]);
+
+  const updateDesktopPrefs = useCallback(
+    async (next: DesktopPreferences) => {
+      if (!isDesktop) {
+        setDesktopPrefs(next);
+        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        return;
+      }
+      try {
+        const saved = await desktopClient.setPreferences(next);
+        setDesktopPrefs(saved);
+        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+      } catch (e) {
+        pushToast(
+          "error",
+          translate(localeRef.current, "toast.actionFailed", {
+            error: e instanceof Error ? e.message : String(e),
+          }),
+        );
+        throw e;
+      }
+    },
+    [isDesktop, pushToast],
+  );
+
+  const setDesktopLogLevel = useCallback(
+    async (level: DesktopLogLevel) => {
+      if (!isDesktop) {
+        setDesktopPrefs((prev) => ({ ...prev, logLevel: level }));
+        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        return;
+      }
+      try {
+        const normalized = await desktopClient.setDesktopLogLevel(level);
+        const nextLevel =
+          typeof normalized === "string" && normalized ? (normalized as DesktopLogLevel) : level;
+        setDesktopPrefs((prev) => ({ ...prev, logLevel: nextLevel }));
+        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+      } catch (e) {
+        pushToast(
+          "error",
+          translate(localeRef.current, "toast.actionFailed", {
+            error: e instanceof Error ? e.message : String(e),
+          }),
+        );
+        throw e;
+      }
+    },
+    [isDesktop, pushToast],
+  );
 
   const setAutoInstallUpdates = useCallback((enabled: boolean) => {
     setAutoInstallUpdatesState(enabled);
@@ -506,11 +585,22 @@ export function useAppController() {
       updateInstallingRef.current = true;
       setUpdateInstalling(true);
       setUpdateError(null);
+      setLastInstallResult(null);
       setUpdateProgress({ stage: "downloading", downloadedBytes: 0 });
       let exiting = false;
       try {
         const res = await desktopClient.downloadAndInstallUpdate(targetVersion, false);
         exiting = Boolean(res.shouldExit);
+        setLastInstallResult(res);
+        setUpdateInfo((prev) =>
+          prev
+            ? {
+                ...prev,
+                checksumVerified: Boolean(prev.checksumVerified || res.checksumVerified),
+                signatureVerified: Boolean(prev.signatureVerified || res.signatureVerified),
+              }
+            : prev,
+        );
         pushToast(
           "success",
           res.shouldExit
@@ -519,11 +609,15 @@ export function useAppController() {
         );
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        setUpdateError(msg);
-        pushToast(
-          "error",
-          translate(localeRef.current, "toast.actionFailed", { error: msg }),
-        );
+        if (/cancel/i.test(msg)) {
+          pushToast("info", translate(localeRef.current, "update.canceledToast"));
+        } else {
+          setUpdateError(msg);
+          pushToast(
+            "error",
+            translate(localeRef.current, "toast.actionFailed", { error: msg }),
+          );
+        }
       } finally {
         if (!exiting) {
           updateInstallingRef.current = false;
@@ -535,6 +629,20 @@ export function useAppController() {
     [isDesktop, pushToast],
   );
 
+  const cancelUpdateDownload = useCallback(async () => {
+    if (!isDesktop || !updateInstallingRef.current) return;
+    try {
+      await desktopClient.cancelUpdateDownload();
+    } catch (e) {
+      pushToast(
+        "error",
+        translate(localeRef.current, "toast.actionFailed", {
+          error: e instanceof Error ? e.message : String(e),
+        }),
+      );
+    }
+  }, [isDesktop, pushToast]);
+
   const checkForUpdates = useCallback(
     async (opts?: { silent?: boolean; currentVersion?: string }) => {
       if (updateCheckingRef.current || updateInstallingRef.current) return;
@@ -544,6 +652,7 @@ export function useAppController() {
       if (!silent) {
         setUpdateError(null);
       }
+      setLastInstallResult(null);
       try {
         if (!isDesktop) {
           const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.5.7");
@@ -551,6 +660,10 @@ export function useAppController() {
             currentVersion: cur,
             latestVersion: cur,
             updateAvailable: false,
+            checksumProvided: false,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: false,
             canAutoInstall: false,
             checkedAt: new Date().toISOString(),
             noReleaseYet: false,
@@ -570,7 +683,12 @@ export function useAppController() {
           } catch {
             // ignore
           }
-          if (autoInstallUpdatesRef.current && res.canAutoInstall && !alreadyAutoAttempted) {
+          if (
+            autoInstallUpdatesRef.current &&
+            res.canDownload &&
+            res.canAutoInstall &&
+            !alreadyAutoAttempted
+          ) {
             autoInstalledVerRef.current = res.latestVersion;
             try {
               sessionStorage.setItem("nh.autoInstallAttemptedVersion", res.latestVersion);
@@ -611,6 +729,8 @@ export function useAppController() {
     [installUpdate, isDesktop, pushToast],
   );
 
+  checkForUpdatesRef.current = checkForUpdates;
+
   const openUpdateModal = useCallback(
     (opts?: { recheck?: boolean }) => {
       const shouldRecheck = opts?.recheck ?? !updateInfoRef.current?.updateAvailable;
@@ -634,6 +754,7 @@ export function useAppController() {
     if (!isDesktop) return;
     setBootError(null);
     const res = await desktopClient.ensureReady();
+    setServiceUpgradeNeeded(Boolean(res.serviceUpgradeNeeded));
     if (!res.ready) {
       if (res.actionTaken === "service_access_denied") {
         setBootError(translate(localeRef.current, "common.serviceAccessDenied"));
@@ -661,7 +782,19 @@ export function useAppController() {
     const boot = async () => {
       await desktopClient.setUiLocale(localeRef.current).catch(() => {});
       const readyRes = await desktopClient.ensureReady();
-      if (!disposed && !readyRes.ready) {
+      if (disposed) return;
+      setServiceUpgradeNeeded(Boolean(readyRes.serviceUpgradeNeeded));
+      const prefs = await desktopClient
+        .getPreferences()
+        .catch(() => DEFAULT_DESKTOP_PREFERENCES);
+      if (disposed) return;
+      setDesktopPrefs(prefs);
+      setEngineReadyAttempted(true);
+      if (prefs.autoCheckUpdates && !startupUpdateCheckedRef.current) {
+        startupUpdateCheckedRef.current = true;
+        void checkForUpdatesRef.current({ silent: true });
+      }
+      if (!readyRes.ready) {
         if (readyRes.actionTaken === "service_access_denied") {
           setBootError(translate(localeRef.current, "common.serviceAccessDenied"));
           setBooting(false);
@@ -704,9 +837,8 @@ export function useAppController() {
             instanceRestarted = true;
             lastInstanceIdRef.current = evInstanceId;
             logsReqSeqRef.current += 1;
-            lastLogSeqRef.current = 0;
             logsHydratedRef.current = false;
-            setLogs([]);
+            logStore.clear();
             void refreshLogs();
           } else if (!lastInstanceIdRef.current) {
             lastInstanceIdRef.current = evInstanceId;
@@ -715,25 +847,38 @@ export function useAppController() {
 
         if (type === "logs.cleared") {
           logsReqSeqRef.current += 1;
-          lastLogSeqRef.current = 0;
-          setLogs([]);
-          void refreshSnapshot();
+          logStore.clear();
+          scheduleSnapshotRefresh();
           return;
         }
 
         if (type === "log.entry" && payload) {
           const entry = payload as unknown as LogEntry;
-          setLogs((prev) => {
-            const base = instanceRestarted ? [] : prev;
-            if (typeof entry.seq === "number" && base.some((item) => item.seq === entry.seq)) {
-              return base;
-            }
-            const next = [...base.slice(-999), entry];
-            if (typeof entry.seq === "number" && entry.seq > lastLogSeqRef.current) {
-              lastLogSeqRef.current = entry.seq;
-            }
-            return next;
-          });
+          logStore.appendEntry(entry, instanceRestarted);
+          return;
+        }
+
+        if (type === "rule.probed" && payload) {
+          const result = payload as unknown as RuleProbeResult;
+          if (typeof result.ruleId === "string" && result.ruleId) {
+            const normalizedResult: RuleProbeResult = {
+              ...result,
+              selections: Array.isArray(result.selections) ? result.selections : [],
+              cdnProviders: Array.isArray(result.cdnProviders) ? result.cdnProviders : [],
+            };
+            setSnapshot((prev) => {
+              if (!prev) return prev;
+              const existing = Array.isArray(prev.lastResults) ? prev.lastResults : [];
+              const idx = existing.findIndex((r) => r.ruleId === normalizedResult.ruleId);
+              const nextResults =
+                idx >= 0
+                  ? existing.map((r, i) => (i === idx ? normalizedResult : r))
+                  : [...existing, normalizedResult];
+              const nextSnap = { ...prev, lastResults: nextResults };
+              snapshotRef.current = nextSnap;
+              return nextSnap;
+            });
+          }
           return;
         }
 
@@ -760,7 +905,9 @@ export function useAppController() {
             }
           } else if (job.kind === "apply") {
             const outcome = extractApplyOutcome(job.report);
-            const classified = classifyApplyOutcome(outcome);
+            const tLoc = (key: TranslationKey, vars?: Record<string, string | number>) =>
+              translate(localeRef.current, key, vars);
+            const classified = classifyWithLocale(outcome, tLoc);
             const isInteractiveSource =
               !job.source || job.source === "desktop" || job.source === "desktop-tray";
             if (classified.status === "failed") {
@@ -821,7 +968,10 @@ export function useAppController() {
         }
 
         if (REFRESH_EVENT_TYPES.has(type)) {
-          void refreshSnapshot();
+          scheduleSnapshotRefresh();
+          if (type === "hosts.applied" || type === "hosts.restored") {
+            bumpHostsCommitSeq();
+          }
           if (
             type === "hosts.applied" ||
             type === "hosts.restored" ||
@@ -859,11 +1009,11 @@ export function useAppController() {
       });
 
     void desktopClient
-      .onTrayError((message) => {
-        if (disposed) return;
+      .onTrayError((ev) => {
+        if (disposed || ev.hidden) return;
         pushToast(
           "error",
-          translate(localeRef.current, "toast.actionFailed", { error: message }),
+          translate(localeRef.current, "toast.actionFailed", { error: ev.message }),
         );
       })
       .then((fn) => {
@@ -893,24 +1043,36 @@ export function useAppController() {
 
     return () => {
       disposed = true;
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
       unlistenEvent?.();
       unlistenConn?.();
       unlistenTray?.();
       unlistenTrayCert?.();
       unlistenUpdateProgress?.();
     };
-  }, [bumpHostsCommitSeq, isDesktop, markJobTerminal, pushToast, refreshBackups, refreshLogs, refreshSnapshot]);
+  }, [
+    bumpHostsCommitSeq,
+    isDesktop,
+    logStore,
+    markJobTerminal,
+    pushToast,
+    refreshBackups,
+    refreshLogs,
+    refreshSnapshot,
+    scheduleSnapshotRefresh,
+  ]);
 
-  // Automatically check for updates on every Desktop startup (StrictMode-safe).
+  // Periodically re-check for updates every 24h when enabled and startup boot has settled.
   useEffect(() => {
-    if (!isDesktop || startupUpdateCheckedRef.current) return;
-    const timer = window.setTimeout(() => {
-      if (startupUpdateCheckedRef.current) return;
-      startupUpdateCheckedRef.current = true;
-      void checkForUpdates({ silent: true });
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, [checkForUpdates, isDesktop]);
+    if (!isDesktop || !engineReadyAttempted || !desktopPrefs.autoCheckUpdates) return;
+    const timer = window.setInterval(() => {
+      void checkForUpdatesRef.current({ silent: true });
+    }, PERIODIC_UPDATE_CHECK_MS);
+    return () => window.clearInterval(timer);
+  }, [desktopPrefs.autoCheckUpdates, engineReadyAttempted, isDesktop]);
 
   // Refresh contextual data on page transitions
   useEffect(() => {
@@ -918,13 +1080,14 @@ export function useAppController() {
     if (activePage === "home") {
       void refreshBackups();
     } else if (activePage === "activity") {
-      if (logsHydratedRef.current && lastLogSeqRef.current > 0) {
-        void refreshLogs({ sinceSeq: lastLogSeqRef.current });
+      const lastSeq = logStore.getLastSeq();
+      if (logsHydratedRef.current && lastSeq > 0) {
+        void refreshLogs({ sinceSeq: lastSeq });
       } else {
         void refreshLogs();
       }
     }
-  }, [activePage, connected, isDesktop, refreshBackups, refreshLogs]);
+  }, [activePage, connected, isDesktop, logStore, refreshBackups, refreshLogs]);
 
   // Executes an action, shows success/error toast, and rethrows errors so modals/forms preserve state on failure.
   const runAction = useCallback(
@@ -1001,7 +1164,7 @@ export function useAppController() {
   const clearLogs = useCallback(async (): Promise<boolean> => {
     logsReqSeqRef.current += 1;
     if (!isDesktop) {
-      setLogs([]);
+      logStore.clear();
       setSnapshot((prev) =>
         prev?.logging ? { ...prev, logging: { ...prev.logging, ringCount: 0 } } : prev,
       );
@@ -1010,8 +1173,7 @@ export function useAppController() {
     try {
       await desktopClient.clearLogs();
       logsReqSeqRef.current += 1;
-      lastLogSeqRef.current = 0;
-      setLogs([]);
+      logStore.clear();
       void refreshSnapshot();
       return true;
     } catch (e) {
@@ -1023,7 +1185,7 @@ export function useAppController() {
       );
       return false;
     }
-  }, [isDesktop, pushToast, refreshSnapshot]);
+  }, [isDesktop, logStore, pushToast, refreshSnapshot]);
 
   const updateDemoSnapshot = useCallback(
     (updater: (prev: CoreSnapshot) => CoreSnapshot) => {
@@ -1053,6 +1215,10 @@ export function useAppController() {
     connected,
     booting,
     bootError,
+    serviceUpgradeNeeded,
+    desktopPrefs,
+    updateDesktopPrefs,
+    setDesktopLogLevel,
     reconnect,
     activeJob,
     setActiveJob,
@@ -1068,8 +1234,7 @@ export function useAppController() {
     health,
     setHealth,
     resolvers,
-    logs,
-    setLogs,
+    logStore,
     refreshLogs,
     resetCoreLogFilters,
     clearLogs,
@@ -1085,10 +1250,12 @@ export function useAppController() {
     updateInfo,
     updateError,
     updateProgress,
+    lastInstallResult,
     autoInstallUpdates,
     setAutoInstallUpdates,
     checkForUpdates,
     installUpdate,
+    cancelUpdateDownload,
     toasts,
     pushToast,
     dismissToast,

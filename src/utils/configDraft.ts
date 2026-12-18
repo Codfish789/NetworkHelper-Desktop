@@ -1,4 +1,4 @@
-import type { CoreSnapshot } from "../types/api";
+import type { CoreSnapshot, PreferFamily } from "../types/api";
 
 export interface SchedulerSettingsValues {
   autoStart: boolean;
@@ -26,6 +26,18 @@ export type LogLevelSettingValue = "debug" | "info" | "warn" | "error";
 export interface LoggingSettingsValues {
   logLevel: LogLevelSettingValue;
   logFileEnabled: boolean;
+}
+
+export interface AdvancedSettingsValues {
+  refreshOnStartup: boolean;
+  refreshCloudflarePool: boolean;
+  customFeedUrls: string[];
+  preferFamily: PreferFamily;
+  logMaxFileMB: number;
+  logMaxBackups: number;
+  proxyResponseHeaderTimeoutSec: number;
+  dnsServerEnabled: boolean;
+  dnsServerListen: string;
 }
 
 export interface ConfigGroupSubmission<T extends object> {
@@ -114,7 +126,7 @@ export function extractIpAutoUpdateSettings(snapshot: CoreSnapshot): IpAutoUpdat
     intervalSec:
       typeof cfgIp?.intervalSec === "number"
         ? cfgIp.intervalSec
-        : (st?.intervalSec ?? 3600),
+        : (st?.intervalSec ?? 21600),
     attemptsPerInterval:
       typeof cfgIp?.attemptsPerInterval === "number"
         ? cfgIp.attemptsPerInterval
@@ -154,13 +166,81 @@ export function extractLoggingSettings(snapshot: CoreSnapshot): LoggingSettingsV
   return { logLevel, logFileEnabled };
 }
 
+export function normalizePreferFamily(raw?: unknown): PreferFamily {
+  const val = String(raw ?? "dual").toLowerCase();
+  if (val === "ipv4" || val === "ipv6" || val === "ipv4_only" || val === "ipv6_only") {
+    return val;
+  }
+  return "dual";
+}
+
+export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSettingsValues {
+  const cfgSched = asRecord(snapshot.config?.scheduler);
+  const cfgIp = asRecord(snapshot.config?.ipAutoUpdate);
+  const cfgProbe = asRecord(snapshot.config?.probe);
+  const cfgLog = asRecord(snapshot.config?.logging);
+  const cfgProxy = asRecord(snapshot.config?.proxy);
+  const cfgDns = asRecord(snapshot.config?.dnsServer);
+  const rawFeeds = Array.isArray(cfgIp?.customFeedUrls)
+    ? cfgIp.customFeedUrls
+    : (snapshot.ipAutoUpdate?.customFeedUrls ?? []);
+  const customFeedUrls = rawFeeds
+    .map((u) => String(u ?? "").trim())
+    .filter(Boolean);
+  return {
+    refreshOnStartup:
+      typeof cfgSched?.refreshOnStartup === "boolean"
+        ? cfgSched.refreshOnStartup
+        : Boolean(snapshot.scheduler.refreshOnStartup),
+    refreshCloudflarePool:
+      typeof cfgIp?.refreshCloudflarePool === "boolean"
+        ? cfgIp.refreshCloudflarePool
+        : Boolean(snapshot.ipAutoUpdate?.refreshCloudflarePool ?? true),
+    customFeedUrls,
+    preferFamily: normalizePreferFamily(cfgProbe?.preferFamily),
+    logMaxFileMB:
+      typeof cfgLog?.maxFileMB === "number" && cfgLog.maxFileMB >= 1
+        ? cfgLog.maxFileMB
+        : (snapshot.logging?.maxFileMB ?? 10),
+    logMaxBackups:
+      typeof cfgLog?.maxBackups === "number" && cfgLog.maxBackups >= 1
+        ? cfgLog.maxBackups
+        : (snapshot.logging?.maxBackups ?? 5),
+    proxyResponseHeaderTimeoutSec:
+      typeof cfgProxy?.responseHeaderTimeoutSec === "number" &&
+      cfgProxy.responseHeaderTimeoutSec >= 0
+        ? cfgProxy.responseHeaderTimeoutSec
+        : 120,
+    dnsServerEnabled:
+      typeof cfgDns?.enabled === "boolean"
+        ? cfgDns.enabled
+        : Boolean(snapshot.dnsServer?.enabled ?? false),
+    dnsServerListen:
+      typeof cfgDns?.listen === "string" && cfgDns.listen.trim()
+        ? cfgDns.listen.trim()
+        : (snapshot.dnsServer?.listen?.trim() || "127.0.0.1:53"),
+  };
+}
+
+function fieldValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * Returns a minimal object containing ONLY keys whose values changed between `base` and `draft`.
  */
 export function diffFields<T extends object>(base: T, draft: T): Partial<T> {
   const diff: Partial<T> = {};
   for (const key of Object.keys(draft) as (keyof T)[]) {
-    if (!Object.is(draft[key], base[key])) {
+    if (!fieldValuesEqual(draft[key], base[key])) {
       diff[key] = draft[key];
     }
   }
@@ -189,17 +269,17 @@ export function reconcileConfigConflict<T extends object>(
   const conflictingFields: (keyof T)[] = [];
 
   for (const key of Object.keys(draft) as (keyof T)[]) {
-    const localChanged = !Object.is(draft[key], base[key]);
+    const localChanged = !fieldValuesEqual(draft[key], base[key]);
     if (!localChanged) {
       mergedDraft[key] = remote[key];
       continue;
     }
 
-    const remoteChanged = !Object.is(remote[key], base[key]);
+    const remoteChanged = !fieldValuesEqual(remote[key], base[key]);
     if (!remoteChanged) {
       mergedDraft[key] = draft[key];
       retryDiff[key] = draft[key];
-    } else if (Object.is(draft[key], remote[key])) {
+    } else if (fieldValuesEqual(draft[key], remote[key])) {
       mergedDraft[key] = remote[key];
     } else {
       conflictingFields.push(key);
@@ -278,6 +358,36 @@ export function buildLoggingPatch(
   const patch: Record<string, unknown> = {};
   if (diff.logLevel !== undefined) patch.logLevel = diff.logLevel;
   if (diff.logFileEnabled !== undefined) patch.logFileEnabled = diff.logFileEnabled;
+  return patch;
+}
+
+export function buildAdvancedPatch(
+  diff: Partial<AdvancedSettingsValues>,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  if (diff.refreshOnStartup !== undefined) patch.refreshOnStartup = diff.refreshOnStartup;
+  if (diff.preferFamily !== undefined) patch.preferFamily = diff.preferFamily;
+  if (diff.logMaxFileMB !== undefined) patch.logMaxFileMB = diff.logMaxFileMB;
+  if (diff.logMaxBackups !== undefined) patch.logMaxBackups = diff.logMaxBackups;
+  if (diff.proxyResponseHeaderTimeoutSec !== undefined) {
+    patch.proxyResponseHeaderTimeoutSec = diff.proxyResponseHeaderTimeoutSec;
+  }
+  const ipInner: Record<string, unknown> = {};
+  if (diff.refreshCloudflarePool !== undefined) {
+    ipInner.refreshCloudflarePool = diff.refreshCloudflarePool;
+  }
+  if (diff.customFeedUrls !== undefined) {
+    ipInner.customFeedUrls = diff.customFeedUrls;
+  }
+  if (Object.keys(ipInner).length > 0) {
+    patch.ipAutoUpdate = ipInner;
+  }
+  const dnsInner: Record<string, unknown> = {};
+  if (diff.dnsServerEnabled !== undefined) dnsInner.enabled = diff.dnsServerEnabled;
+  if (diff.dnsServerListen !== undefined) dnsInner.listen = diff.dnsServerListen;
+  if (Object.keys(dnsInner).length > 0) {
+    patch.dnsServer = dnsInner;
+  }
   return patch;
 }
 

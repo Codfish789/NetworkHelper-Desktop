@@ -165,7 +165,7 @@ export function RuleEditorModal({
         {error && (
           <div
             role="alert"
-            className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px]"
+            className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] select-text"
           >
             {error}
           </div>
@@ -237,6 +237,7 @@ export function RuleEditorModal({
         <div className="pt-1">
           <button
             type="button"
+            aria-expanded={showAdvanced}
             onClick={() => setShowAdvanced((v) => !v)}
             className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
           >

@@ -1,3 +1,4 @@
+import { useId, type ReactNode } from "react";
 import { Dialog } from "./Dialog";
 import { Button } from "./Button";
 
@@ -10,6 +11,7 @@ interface ConfirmDialogProps {
   closeLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  children?: ReactNode;
   onConfirm: () => void | Promise<void>;
   onClose: () => void;
 }
@@ -23,9 +25,12 @@ export function ConfirmDialog({
   closeLabel,
   danger = false,
   loading = false,
+  children,
   onConfirm,
   onClose,
 }: ConfirmDialogProps) {
+  const descId = useId();
+
   return (
     <Dialog
       open={open}
@@ -33,6 +38,7 @@ export function ConfirmDialog({
       disableClose={loading}
       closeLabel={closeLabel ?? cancelLabel}
       title={title}
+      ariaDescribedBy={descId}
       maxWidthClass="max-w-[400px]"
       footer={
         <>
@@ -49,7 +55,12 @@ export function ConfirmDialog({
         </>
       }
     >
-      <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">{description}</p>
+      <div className="space-y-3">
+        <p id={descId} className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
+          {description}
+        </p>
+        {children}
+      </div>
     </Dialog>
   );
 }

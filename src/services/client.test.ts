@@ -1,8 +1,47 @@
-import { describe, expect, it } from "vitest";
-import { desktopClient, isTauriRuntime } from "./client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  desktopClient,
+  isTauriRuntime,
+  normalizeDesktopPreferences,
+  normalizeSnapshot,
+  normalizeUpdateCheckResult,
+} from "./client";
+import { DEMO_SNAPSHOT } from "./demoData";
+import { DEFAULT_DESKTOP_PREFERENCES, type TrayErrorEvent } from "../types/api";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(),
+}));
+
+const invokeMock = vi.mocked(invoke);
+const listenMock = vi.mocked(listen);
+
+function setTauriRuntime(enabled: boolean) {
+  if (enabled) {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {},
+      configurable: true,
+      writable: true,
+    });
+  } else {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  }
+}
 
 describe("desktopClient", () => {
-  it("reports non-Tauri runtime in jsdom", () => {
+  afterEach(() => {
+    setTauriRuntime(false);
+    invokeMock.mockReset();
+    listenMock.mockReset();
+  });
+
+  it("reports non-Tauri runtime outside Tauri", () => {
     expect(isTauriRuntime()).toBe(false);
   });
 
@@ -15,5 +54,191 @@ describe("desktopClient", () => {
     const unlisten2 = await desktopClient.onCoreConnection(() => {});
     expect(() => unlisten1()).not.toThrow();
     expect(() => unlisten2()).not.toThrow();
+  });
+
+  it("invokes all new and updated Tauri commands with exact camelCase arguments", async () => {
+    setTauriRuntime(true);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "desktop_get_preferences" || cmd === "desktop_set_preferences") return {};
+      if (cmd === "core_list_audit" || cmd === "core_list_jobs") return [];
+      if (cmd === "core_proxy_upstreams") return { upstreams: { "github.com": ["140.82.121.4"] } };
+      if (cmd === "core_proxy_sni_cache") return { entries: [] };
+      if (cmd === "core_resolve_dns") return { domain: "github.com", ips: null, stats: null };
+      if (cmd === "core_sync_all_subscriptions") return [];
+      return {};
+    });
+
+    await desktopClient.resetRule("github-core");
+    expect(invokeMock).toHaveBeenLastCalledWith("core_reset_rule", { id: "github-core" });
+
+    await desktopClient.resetBuiltinRules();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_reset_builtin_rules", undefined);
+
+    await desktopClient.flushHosts();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_flush_hosts", undefined);
+
+    await desktopClient.getHostsBackup("bak-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("core_get_hosts_backup", { backupId: "bak-1" });
+
+    await desktopClient.downloadCaCert();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_download_ca_cert", undefined);
+
+    const resolved = await desktopClient.resolveDns("github.com", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_resolve_dns", {
+      domain: "github.com",
+      fresh: true,
+    });
+    expect(resolved.ips).toEqual([]);
+    expect(resolved.stats).toEqual([]);
+
+    await desktopClient.clearDnsCache();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_clear_dns_cache", undefined);
+
+    const up = await desktopClient.proxyUpstreams();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_proxy_upstreams", undefined);
+    expect(up.upstreams["github.com"]).toEqual(["140.82.121.4"]);
+
+    await desktopClient.proxySniCache();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_proxy_sni_cache", undefined);
+
+    await desktopClient.downloadLogFile("core.log");
+    expect(invokeMock).toHaveBeenLastCalledWith("core_download_log_file", { file: "core.log" });
+
+    await desktopClient.resetState();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_reset_state", undefined);
+
+    await desktopClient.listAudit(100);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_list_audit", { limit: 100 });
+
+    await desktopClient.listJobs();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_list_jobs", undefined);
+
+    await desktopClient.saveTextFile("rules.yaml", "rules: []");
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_save_text_file", {
+      suggestedName: "rules.yaml",
+      content: "rules: []",
+    });
+
+    const prefs = await desktopClient.getPreferences();
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_get_preferences", undefined);
+    expect(prefs).toEqual(DEFAULT_DESKTOP_PREFERENCES);
+
+    await desktopClient.setPreferences({ ...DEFAULT_DESKTOP_PREFERENCES, autostart: true });
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_set_preferences", {
+      prefs: { ...DEFAULT_DESKTOP_PREFERENCES, autostart: true },
+    });
+
+    await desktopClient.setDesktopLogLevel("debug");
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_set_log_level", { level: "debug" });
+
+    await desktopClient.cancelUpdateDownload();
+    expect(invokeMock).toHaveBeenLastCalledWith("updater_cancel_download", undefined);
+
+    // Updated commands: omit optional flags unless explicitly passed
+    await desktopClient.restoreHosts(false);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_restore_hosts", { fromBackup: false });
+    await desktopClient.restoreHosts(false, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_restore_hosts", {
+      fromBackup: false,
+      restoreInitial: true,
+    });
+
+    await desktopClient.startProbe(true, false, ["r1"], true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_start_probe", {
+      ruleIds: ["r1"],
+      fresh: true,
+      withSpeed: false,
+      force: true,
+    });
+
+    await desktopClient.startApply(false, false, undefined, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_start_apply", {
+      ruleIds: undefined,
+      fresh: false,
+      withSpeed: false,
+      force: true,
+    });
+
+    await desktopClient.startPreview(false, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_start_preview", {
+      ruleIds: undefined,
+      fresh: false,
+      withSpeed: true,
+    });
+
+    await desktopClient.syncSubscription("sub-1", false, true, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_sync_subscription", {
+      id: "sub-1",
+      force: false,
+      apply: true,
+      asyncJob: true,
+    });
+
+    await desktopClient.syncAllSubscriptions(true, false, true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_sync_all_subscriptions", {
+      force: true,
+      apply: false,
+      asyncJob: true,
+    });
+
+    await desktopClient.ipUpdateAction("run", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_ip_update_action", {
+      action: "run",
+      asyncJob: true,
+    });
+
+    await desktopClient.speedTestAction("run", { ruleIds: ["r1"] });
+    expect(invokeMock).toHaveBeenLastCalledWith("core_speed_test_action", {
+      action: "run",
+      payload: { ruleIds: ["r1"] },
+    });
+  });
+
+  it("normalizes preferences, update check results, snapshot hosts.mode, and tray-error events", async () => {
+    expect(normalizeDesktopPreferences(null)).toEqual(DEFAULT_DESKTOP_PREFERENCES);
+    expect(
+      normalizeDesktopPreferences({ autoCheckUpdates: false, logLevel: "  DEBUG " }),
+    ).toEqual({
+      ...DEFAULT_DESKTOP_PREFERENCES,
+      autoCheckUpdates: false,
+      logLevel: "debug",
+    });
+
+    const normalizedUpdate = normalizeUpdateCheckResult({
+      currentVersion: "1.5.7",
+      latestVersion: "1.6.0",
+      updateAvailable: true,
+      sha256: "abc123",
+      canAutoInstall: true,
+      checkedAt: "2026-12-10T00:00:00Z",
+      noReleaseYet: false,
+    } as Parameters<typeof normalizeUpdateCheckResult>[0]);
+    expect(normalizedUpdate.checksumProvided).toBe(true);
+    expect(normalizedUpdate.checksumVerified).toBe(false);
+    expect(normalizedUpdate.signatureVerified).toBe(false);
+    expect(normalizedUpdate.canDownload).toBe(true);
+
+    const rawSnap = structuredClone(DEMO_SNAPSHOT) as unknown as Record<string, unknown>;
+    (rawSnap.hosts as Record<string, unknown>).mode = "unknown";
+    expect(normalizeSnapshot(rawSnap as unknown as typeof DEMO_SNAPSHOT).hosts.mode).toBe("ip");
+    (rawSnap.hosts as Record<string, unknown>).mode = "loopback";
+    expect(normalizeSnapshot(rawSnap as unknown as typeof DEMO_SNAPSHOT).hosts.mode).toBe(
+      "loopback",
+    );
+
+    setTauriRuntime(true);
+    const received: TrayErrorEvent[] = [];
+    let handler: ((ev: { payload: unknown }) => void) | null = null;
+    listenMock.mockImplementation(async (_event, cb) => {
+      handler = cb as (ev: { payload: unknown }) => void;
+      return () => {};
+    });
+    await desktopClient.onTrayError((ev) => received.push(ev));
+    handler!({ payload: "plain error" });
+    handler!({ payload: { action: "apply", message: "locked", hidden: true } });
+    expect(received).toEqual([
+      { action: "tray", message: "plain error", hidden: false },
+      { action: "apply", message: "locked", hidden: true },
+    ]);
   });
 });

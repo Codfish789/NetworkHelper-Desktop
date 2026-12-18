@@ -17,17 +17,17 @@
   - **僅 SNI 防護**：透過本機迴環 TLS 代理緩解 SNI 阻斷，不執行延遲測速或 IP 加速。
   - **Hosts 最佳化 + SNI 防護（`combined`）**：結合最快邊緣 IP 最佳化與本機迴環 TLS 代理的抗 SNI 阻斷能力。
 - **經驗證的軟體更新**：
-  - 內建檢查更新與自動更新功能僅指向官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）並透過 HTTPS 下載，實施嚴格的 GitHub 主機白名單控管，且在啟動任何安裝程式前，皆會依據官方發布的 `SHA256SUMS` 檔案進行失敗即中止（fail-closed）的 SHA-256 驗證。
+  - 內建檢查更新與自動更新功能僅指向官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）並透過 HTTPS 下載，實施嚴格的 GitHub 主機白名單控管，在啟動任何安裝程式前依據官方發布的 `SHA256SUMS-*.txt` 檔案進行失敗即中止（fail-closed）的 SHA-256 驗證，並支援 SHA-256 相符時的本機快取重複使用、過期安裝檔自動清理、取消下載，以及選用的失敗即中止 Ed25519 簽章驗證（於 CI 中透過 `secrets.RELEASE_SIGNING_KEY` 簽署 `.sig` 清單，並依據建置期鎖定的 `NH_UPDATE_PUBKEY` 儲存庫變數／環境變數驗證）。
 
 ## 使用說明
 
 ### 安裝方式
 
-- **Windows**：執行全機（per-machine）模式的 NSIS 安裝程式（`.exe`）。安裝程式會將 `NetworkHelper-Desktop` 安裝至 `%ProgramFiles%`，並自動註冊與啟動 `NetworkHelperService` Windows 服務。
-- **Linux**：
+- **Windows（x64 與 ARM64）**：執行全機（per-machine）模式的 NSIS 安裝程式（`.exe`）。安裝程式會將 `NetworkHelper-Desktop` 安裝至 `%ProgramFiles%`，並自動註冊與啟動 `NetworkHelperService` Windows 服務。
+- **Linux（x64 與 ARM64）**：
   - 安裝 `.deb` 或 `.rpm` 套件即可自動註冊並啟動系統層級的 `systemd` 服務單元（`networkhelper-service.service`）。
   - 亦可直接執行 `.AppImage`，以非特權的使用者 Sidecar 模式運作。
-- **macOS**：開啟 `.dmg` 並將 `NetworkHelper Desktop.app` 拖放至 `/Applications`（預設以使用者 Sidecar 模式執行）。若要透過 `launchd` 啟用常駐 root 服務模式，請執行：
+- **macOS（Apple Silicon 與 Intel）**：開啟 `.dmg` 並將 `NetworkHelper Desktop.app` 拖放至 `/Applications`（預設以使用者 Sidecar 模式執行）。若要透過 `launchd` 啟用常駐 root 服務模式，請執行：
   ```bash
   sudo "/Applications/NetworkHelper Desktop.app/Contents/MacOS/networkhelper-service" install --allowed-uid "$(id -u)"
   ```
@@ -36,13 +36,13 @@
 
 `NetworkHelper-Desktop` 提供精簡專注的 5 頁式桌面介面：
 
-- **首頁**：切換運作模式、直接執行**開始 / 更新 / 停止**（或先預覽差異再套用變更）、檢視**目前對映**、透過**手動 Hosts 編輯器**編輯系統 Hosts 檔案，並可自**歷史備份**還原。
-- **規則**：管理可摺疊的內建與自訂規則群組，以及遠端雲端規則訂閱（支援乾跑差異預覽與 SHA-256 / Ed25519 簽章驗證）。
-- **代理**：控制本機 SNI 防護代理、管理 HTTPS 根憑證信任狀態，以及檢視或更新 6 家 CDN 服務商的邊緣 IP 池。
-- **活動**：檢視**診斷**資訊（測速結果、健康檢查、環境健檢、DNS 解析節點），並篩選或匯出核心與桌面端的**即時日誌**。
-- **設定**：設定排程自動化、邊緣 IP 自動更新、淺色／深色外觀、顯示語言（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`）與**軟體更新**。
+- **首頁**：切換運作模式、直接執行**開始 / 更新 / 停止**，或點選**預覽變更（Preview Changes）**於套用前檢視差異再提交、檢視**目前對映**、透過**手動 Hosts 編輯器**編輯系統 Hosts 檔案，並可自**歷史備份**還原。
+- **規則**：管理可摺疊的內建與自訂規則群組（支援單筆規則與內建規則重設），以及遠端雲端規則訂閱（支援乾跑差異預覽與 SHA-256 / Ed25519 簽章驗證）。
+- **代理**：控制本機 SNI 防護代理、管理或匯出 HTTPS 根憑證、檢視作用中上游與 SNI 快取、執行 DNS 解析診斷，以及檢視或更新 6 家 CDN 服務商的邊緣 IP 池。
+- **活動**：檢視**診斷**資訊（測速結果、健康檢查、環境健檢、DNS 解析節點）、**稽核紀錄**、**工作清單**，並篩選或匯出核心與桌面端的**即時日誌**。
+- **設定**：設定排程自動化、邊緣 IP 自動更新、淺色／深色外觀、顯示語言（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`）、桌面偏好設定（**登入時自動啟動**、透過 `--minimized` **啟動時最小化**、**關閉時最小化至系統匣**、**自動檢查更新**、**桌面日誌層級**）與**軟體更新**。
 
-關閉主視窗時會將應用程式隱藏至系統匣，不會中止由系統服務監管的 `NetworkHelper-Core` 執行個體（可透過系統匣選單重新顯示視窗或結束程式）。應用程式每次啟動時皆會自動檢查更新，偵測到新版本時會在左下角側邊欄顯示紅色的**下載更新**按鈕；手動檢查更新位於**設定 → 軟體更新**中。
+預設情況下，關閉主視窗會將應用程式隱藏至系統匣，不會中止由系統服務監管的 `NetworkHelper-Core` 執行個體（可透過系統匣選單重新顯示視窗或結束程式，或在設定中停用**關閉時最小化至系統匣**以直接結束）。以 `--minimized` 參數啟動時會直接最小化至系統匣。應用程式會在啟動時自動檢查更新（可於設定中調整），偵測到新版本時會在左下角側邊欄顯示紅色的**下載更新**按鈕；手動檢查更新位於**設定 → 軟體更新**中。
 
 ## 從原始碼建置
 

@@ -1,12 +1,17 @@
-use crate::logging::{desktop_app_local_data_dir, format_utc_timestamp, reject_unsafe_path_prefix};
+#[cfg(target_os = "windows")]
+use crate::logging::reject_unsafe_path_prefix;
+use crate::logging::{desktop_app_local_data_dir, format_unix_millis, format_utc_timestamp};
 use futures_util::StreamExt;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+use tokio::sync::watch;
 use tracing::{info, warn};
 use url::{Host, Url};
 
@@ -16,6 +21,12 @@ const LATEST_RELEASE_API_URL: &str =
 const OFFICIAL_RELEASES_PAGE_URL: &str =
     "https://github.com/Codfish789/NetworkHelper-Desktop/releases";
 const OFFICIAL_REPO_PAGE_PREFIX: &str = "https://github.com/Codfish789/NetworkHelper-Desktop/";
+
+/// Optional compile-time pinned 32-byte Ed25519 release-signing public key (64-char hex or base64).
+/// When configured (non-empty), `SHA256SUMS*.txt` manifests MUST carry a valid `.sig` file signed
+/// by the corresponding private key (fail-closed). When unset, unsigned dev/release builds are
+/// accepted with `signatureVerified: false`.
+pub const PINNED_UPDATE_PUBKEY: Option<&str> = option_env!("NH_UPDATE_PUBKEY");
 
 const ALLOWED_GITHUB_HOSTS: &[&str] = &[
     "api.github.com",
@@ -27,12 +38,30 @@ const ALLOWED_GITHUB_HOSTS: &[&str] = &[
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_FILE_BYTES: usize = 256 * 1024;
+const MAX_SIGNATURE_FILE_BYTES: usize = 4 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
 const API_REQUEST_TIMEOUT_SECS: u64 = 20;
 const DOWNLOAD_CHUNK_TIMEOUT_SECS: u64 = 45;
 
 static UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static ACTIVE_UPDATE_CANCEL: OnceLock<Mutex<Option<watch::Sender<bool>>>> = OnceLock::new();
+
+fn active_cancel_slot() -> &'static Mutex<Option<watch::Sender<bool>>> {
+    ACTIVE_UPDATE_CANCEL.get_or_init(|| Mutex::new(None))
+}
+
+/// Signals any in-flight update download to cancel immediately.
+/// Returns `true` if an active update download was signaled, or `false` if none is running.
+pub fn cancel_update_download() -> bool {
+    if let Ok(guard) = active_cancel_slot().lock() {
+        if let Some(ref tx) = *guard {
+            let _ = tx.send(true);
+            return true;
+        }
+    }
+    false
+}
 
 pub(crate) struct UpdateBusyGuard {
     /// Optional read-locked handle (`FILE_SHARE_READ`-only on Windows) kept open through the
@@ -42,13 +71,25 @@ pub(crate) struct UpdateBusyGuard {
 }
 
 impl UpdateBusyGuard {
+    #[cfg(test)]
     fn acquire() -> Result<Self, String> {
+        Self::acquire_with_cancel().map(|(guard, _rx)| guard)
+    }
+
+    fn acquire_with_cancel() -> Result<(Self, watch::Receiver<bool>), String> {
         UPDATE_IN_PROGRESS
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map(|_| Self {
+            .map_err(|_| "An update download or installation is already in progress".to_string())?;
+        let (tx, rx) = watch::channel(false);
+        if let Ok(mut slot) = active_cancel_slot().lock() {
+            *slot = Some(tx);
+        }
+        Ok((
+            Self {
                 _verified_handle: None,
-            })
-            .map_err(|_| "An update download or installation is already in progress".to_string())
+            },
+            rx,
+        ))
     }
 
     fn retain_verified_handle(&mut self, handle: std::fs::File) {
@@ -59,6 +100,9 @@ impl UpdateBusyGuard {
 impl Drop for UpdateBusyGuard {
     fn drop(&mut self) {
         self._verified_handle = None;
+        if let Ok(mut slot) = active_cancel_slot().lock() {
+            *slot = None;
+        }
         UPDATE_IN_PROGRESS.store(false, Ordering::SeqCst);
     }
 }
@@ -76,6 +120,10 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub asset_size: Option<u64>,
     pub sha256: Option<String>,
+    pub checksum_provided: bool,
+    pub checksum_verified: bool,
+    pub signature_verified: bool,
+    pub can_download: bool,
     pub can_auto_install: bool,
     pub checked_at: String,
     pub no_release_yet: bool,
@@ -84,7 +132,7 @@ pub struct UpdateCheckResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProgressEvent {
-    pub stage: String, // "downloading" | "verifying" | "installing"
+    pub stage: String, // "downloading" | "verifying" | "installing" | "canceled"
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub percent: Option<u8>,
@@ -99,6 +147,9 @@ pub struct UpdateInstallResult {
     pub installer_path: String,
     pub launched: bool,
     pub should_exit: bool,
+    pub checksum_verified: bool,
+    pub signature_verified: bool,
+    pub reused_cached: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -413,6 +464,154 @@ fn select_checksum_asset<'a>(
     })
 }
 
+fn configured_update_pubkey() -> Option<&'static str> {
+    PINNED_UPDATE_PUBKEY
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn platform_supports_auto_install(os: &str) -> bool {
+    os == "windows"
+}
+
+fn select_signature_asset<'a>(
+    assets: &'a [GitHubReleaseAsset],
+    sums_asset_name: &str,
+) -> Option<&'a GitHubReleaseAsset> {
+    let target = format!("{}.sig", sums_asset_name);
+    assets.iter().find(|a| {
+        a.name.eq_ignore_ascii_case(&target)
+            && validate_github_https_url(&a.browser_download_url).is_ok()
+    })
+}
+
+fn decode_standard_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return Err("invalid base64 length".into());
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let core = &bytes[..bytes.len() - pad];
+    if core.contains(&b'=') {
+        return Err("unexpected base64 padding character".into());
+    }
+    let mut out = Vec::with_capacity((core.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in core {
+        let v = val(b).ok_or_else(|| "invalid base64 character".to_string())?;
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    if bits > 0 && (acc & ((1u32 << bits) - 1)) != 0 {
+        return Err("non-zero trailing base64 bits".into());
+    }
+    Ok(out)
+}
+
+/// Decodes a fixed-size byte array encoded as either hex (`2 * N` chars) or standard base64.
+pub fn decode_fixed_hex_or_base64<const N: usize>(raw: &str) -> Result<[u8; N], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "expected {}-byte hex or base64 value, got empty",
+            N
+        ));
+    }
+    let bytes = if trimmed.len() == N * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed).map_err(|e| format!("invalid hex encoding: {}", e))?
+    } else {
+        decode_standard_base64(trimmed)?
+    };
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| format!("expected {} bytes, got {}", N, v.len()))
+}
+
+/// Verifies a raw Ed25519 signature over `manifest_bytes` (e.g. `SHA256SUMS-*.txt`).
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_text: &str,
+    pubkey_text: &str,
+) -> Result<(), String> {
+    let pk = decode_fixed_hex_or_base64::<32>(pubkey_text)
+        .map_err(|e| format!("invalid pinned Ed25519 update public key: {}", e))?;
+    let sig = decode_fixed_hex_or_base64::<64>(sig_text)
+        .map_err(|e| format!("invalid Ed25519 manifest signature: {}", e))?;
+    UnparsedPublicKey::new(&ED25519, &pk)
+        .verify(manifest_bytes, &sig)
+        .map_err(|_| "Ed25519 signature verification failed for SHA256SUMS manifest".to_string())
+}
+
+fn format_github_http_error(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    context: &str,
+    now_epoch_secs: u64,
+) -> String {
+    let remaining = headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+
+    if status == 429 || (status == 403 && remaining == Some(0)) {
+        if let Some(reset_ts) = reset {
+            let utc = format_unix_millis(reset_ts, 0);
+            if reset_ts > now_epoch_secs {
+                let wait_secs = reset_ts - now_epoch_secs;
+                let wait_mins = wait_secs.div_ceil(60);
+                return format!(
+                    "GitHub API rate limit exceeded while {} (HTTP {}). Please retry after {} (in ~{} min).",
+                    context, status, utc, wait_mins
+                );
+            }
+            return format!(
+                "GitHub API rate limit exceeded while {} (HTTP {}). Rate limit resets at {}; please retry shortly.",
+                context, status, utc
+            );
+        }
+        if let Some(secs) = retry_after {
+            return format!(
+                "GitHub API rate limit exceeded while {} (HTTP {}). Please retry in ~{}s.",
+                context, status, secs
+            );
+        }
+        return format!(
+            "GitHub API rate limit exceeded while {} (HTTP {}). Please wait a few minutes and retry.",
+            context, status
+        );
+    }
+    format!("GitHub Releases returned HTTP {} while {}", status, context)
+}
+
 pub fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -559,7 +758,7 @@ fn bound_release_notes(raw: Option<&str>) -> Option<String> {
     Some(format!("{}...", &cleaned[..end]))
 }
 
-async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+async fn read_bounded_bytes(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     while let Some(chunk_res) =
@@ -573,7 +772,19 @@ async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Result<
         }
         buf.extend_from_slice(&chunk);
     }
+    Ok(buf)
+}
+
+async fn read_bounded_utf8(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let buf = read_bounded_bytes(resp, max_bytes).await?;
     String::from_utf8(buf).map_err(|e| format!("update response is not valid UTF-8: {}", e))
+}
+
+fn current_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubRelease>, String> {
@@ -595,7 +806,12 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubR
         return Ok(None);
     }
     if !(200..300).contains(&status) {
-        return Err(format!("GitHub Releases returned HTTP {}", status));
+        return Err(format_github_http_error(
+            status,
+            resp.headers(),
+            "checking for updates",
+            current_epoch_secs(),
+        ));
     }
     let body = read_bounded_utf8(resp, MAX_API_RESPONSE_BYTES).await?;
     let rel: GitHubRelease =
@@ -606,28 +822,83 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubR
     Ok(Some(rel))
 }
 
-async fn fetch_asset_sha256(
+struct VerifiedChecksumManifest {
+    sha256: Option<String>,
+    signature_verified: bool,
+}
+
+async fn fetch_asset_checksum_manifest(
     client: &reqwest::Client,
     release: &GitHubRelease,
     asset: &GitHubReleaseAsset,
     triple: Option<&str>,
-) -> Option<String> {
-    let sums_asset = select_checksum_asset(&release.assets, triple)?;
-    let sums_url = validate_github_https_url(&sums_asset.browser_download_url).ok()?;
+    pinned_pubkey: Option<&str>,
+) -> Result<VerifiedChecksumManifest, String> {
+    let Some(sums_asset) = select_checksum_asset(&release.assets, triple) else {
+        return Ok(VerifiedChecksumManifest {
+            sha256: None,
+            signature_verified: false,
+        });
+    };
+    let sums_url = validate_github_https_url(&sums_asset.browser_download_url)?;
     let resp = tokio::time::timeout(
         Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
         client.get(sums_url).send(),
     )
     .await
-    .ok()?
-    .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    .map_err(|_| format!("timed out downloading '{}'", sums_asset.name))?
+    .map_err(|e| format!("failed downloading '{}': {}", sums_asset.name, e))?;
+
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format_github_http_error(
+            status,
+            resp.headers(),
+            &format!("downloading '{}'", sums_asset.name),
+            current_epoch_secs(),
+        ));
     }
-    let text = read_bounded_utf8(resp, MAX_CHECKSUM_FILE_BYTES)
+    let raw_bytes = read_bounded_bytes(resp, MAX_CHECKSUM_FILE_BYTES).await?;
+
+    let signature_verified = if let Some(pk) = pinned_pubkey {
+        let sig_asset =
+            select_signature_asset(&release.assets, &sums_asset.name).ok_or_else(|| {
+                format!(
+                    "Release is missing required Ed25519 signature '{}.sig'",
+                    sums_asset.name
+                )
+            })?;
+        let sig_url = validate_github_https_url(&sig_asset.browser_download_url)?;
+        let sig_resp = tokio::time::timeout(
+            Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
+            client.get(sig_url).send(),
+        )
         .await
-        .ok()?;
-    parse_sha256sums_for_asset(&text, &asset.name, asset.label.as_deref())
+        .map_err(|_| format!("timed out downloading '{}'", sig_asset.name))?
+        .map_err(|e| format!("failed downloading '{}': {}", sig_asset.name, e))?;
+        let sig_status = sig_resp.status().as_u16();
+        if !(200..300).contains(&sig_status) {
+            return Err(format_github_http_error(
+                sig_status,
+                sig_resp.headers(),
+                &format!("downloading '{}'", sig_asset.name),
+                current_epoch_secs(),
+            ));
+        }
+        let sig_text = read_bounded_utf8(sig_resp, MAX_SIGNATURE_FILE_BYTES).await?;
+        verify_manifest_signature(&raw_bytes, &sig_text, pk)?;
+        true
+    } else {
+        false
+    };
+
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("'{}' is not valid UTF-8: {}", sums_asset.name, e))?;
+    let sha256 = parse_sha256sums_for_asset(&text, &asset.name, asset.label.as_deref());
+    Ok(VerifiedChecksumManifest {
+        sha256,
+        signature_verified,
+    })
 }
 
 /// Checks the hardcoded official GitHub repository (`Codfish789/NetworkHelper-Desktop`)
@@ -649,6 +920,10 @@ pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
             asset_name: None,
             asset_size: None,
             sha256: None,
+            checksum_provided: false,
+            checksum_verified: false,
+            signature_verified: false,
+            can_download: false,
             can_auto_install: false,
             checked_at,
             no_release_yet: true,
@@ -668,6 +943,10 @@ pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
             asset_name: None,
             asset_size: None,
             sha256: None,
+            checksum_provided: false,
+            checksum_verified: false,
+            signature_verified: false,
+            can_download: false,
             can_auto_install: false,
             checked_at,
             no_release_yet: true,
@@ -679,17 +958,25 @@ pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
     let arch = std::env::consts::ARCH;
     let triple = target_triple_for(os, arch);
     let selected = select_installer_asset(&release.assets, os, arch, current_linux_pkg_pref());
-    let sha256 = match selected {
+    let pinned_pubkey = configured_update_pubkey();
+    let (sha256, signature_verified) = match selected {
         Some(asset) if update_available => {
-            fetch_asset_sha256(&client, &release, asset, triple).await
+            let manifest =
+                fetch_asset_checksum_manifest(&client, &release, asset, triple, pinned_pubkey)
+                    .await?;
+            (manifest.sha256, manifest.signature_verified)
         }
-        _ => None,
+        _ => (None, false),
     };
-    let can_auto_install = update_available
+    let checksum_provided = sha256.as_deref().map(is_valid_sha256_hex).unwrap_or(false);
+    let sig_ok = pinned_pubkey.is_none() || signature_verified;
+    let can_download = update_available
         && selected
             .map(|a| a.size <= MAX_INSTALLER_BYTES)
             .unwrap_or(false)
-        && sha256.as_deref().map(is_valid_sha256_hex).unwrap_or(false);
+        && checksum_provided
+        && sig_ok;
+    let can_auto_install = can_download && platform_supports_auto_install(os);
 
     Ok(UpdateCheckResult {
         current_version: current,
@@ -713,6 +1000,11 @@ pub async fn check_desktop_update() -> Result<UpdateCheckResult, String> {
         asset_name: selected.map(|a| a.name.clone()),
         asset_size: selected.map(|a| a.size),
         sha256,
+        checksum_provided,
+        // Installer bytes have not been downloaded or hashed yet during the check phase.
+        checksum_verified: false,
+        signature_verified,
+        can_download,
         can_auto_install,
         checked_at,
         no_release_yet: false,
@@ -739,6 +1031,9 @@ fn updates_dir() -> PathBuf {
 #[cfg(target_os = "windows")]
 mod update_fs {
     use super::{ct_eq_bytes, MAX_INSTALLER_BYTES};
+    pub use networkhelper_service_protocol::fs_util::{
+        verify_existing_safe_regular_file, verify_no_reparse_ancestors,
+    };
     use sha2::{Digest, Sha256};
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
@@ -748,110 +1043,15 @@ mod update_fs {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
-        INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
     };
 
     fn to_wide_null(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    pub fn is_reparse_point_if_exists(path: &Path) -> Result<bool, String> {
-        let wide = to_wide_null(path.as_os_str());
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-                return Ok(false);
-            }
-            return Err(format!(
-                "GetFileAttributesW({}) failed with Win32 error {}",
-                path.display(),
-                err
-            ));
-        }
-        Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-    }
-
-    pub fn verify_no_reparse_ancestors(path: &Path) -> Result<(), String> {
-        for anc in path.ancestors() {
-            if anc.parent().is_none() {
-                break;
-            }
-            if is_reparse_point_if_exists(anc)? {
-                return Err(format!(
-                    "refusing reparse point / junction in update path chain: {}",
-                    anc.display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn verify_existing_safe_regular_file(path: &Path) -> Result<bool, String> {
-        if is_reparse_point_if_exists(path)? {
-            return Err(format!(
-                "refusing reparse point update file {}",
-                path.display()
-            ));
-        }
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("stat {}: {}", path.display(), e)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlink or non-regular file {}",
-                path.display()
-            ));
-        }
-        let wide = to_wide_null(path.as_os_str());
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                0,
-            )
-        };
-        if raw == 0 || raw == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "CreateFileW({}) failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
-        unsafe { CloseHandle(raw) };
-        if ok == 0 {
-            return Err(format!(
-                "GetFileInformationByHandle({}) failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-            || info.nNumberOfLinks != 1
-        {
-            return Err(format!(
-                "refusing reparse or hardlinked update file {}",
-                path.display()
-            ));
-        }
-        Ok(true)
     }
 
     pub fn create_new_part_file(path: &Path) -> Result<File, String> {
@@ -962,71 +1162,20 @@ mod update_fs {
         }
         Ok((file, actual_sha256))
     }
-
-    pub fn set_private_dir_perms(dir: &Path) {
-        crate::logging::harden_user_private_path(dir, true);
-    }
 }
 
 #[cfg(unix)]
 mod update_fs {
     use super::{ct_eq_bytes, MAX_INSTALLER_BYTES};
+    pub use networkhelper_service_protocol::fs_util::{
+        verify_existing_safe_regular_file, verify_no_reparse_ancestors,
+    };
     use sha2::{Digest, Sha256};
-    use std::ffi::CString;
     use std::fs::{File, OpenOptions};
     use std::io::Read;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
-
-    pub fn is_reparse_point_if_exists(path: &Path) -> Result<bool, String> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => Ok(meta.file_type().is_symlink()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("stat {}: {}", path.display(), e)),
-        }
-    }
-
-    pub fn verify_no_reparse_ancestors(path: &Path) -> Result<(), String> {
-        for anc in path.ancestors() {
-            if anc.as_os_str().is_empty() {
-                break;
-            }
-            match std::fs::symlink_metadata(anc) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        let allowed_macos_root_link =
-                            cfg!(target_os = "macos") && meta.uid() == 0 && anc != path;
-                        if !allowed_macos_root_link {
-                            return Err(format!(
-                                "refusing symlink in update path chain: {}",
-                                anc.display()
-                            ));
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("stat ancestor {}: {}", anc.display(), e)),
-            }
-        }
-        Ok(())
-    }
-
-    pub fn verify_existing_safe_regular_file(path: &Path) -> Result<bool, String> {
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("stat {}: {}", path.display(), e)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
-            return Err(format!(
-                "refusing symlink or hardlinked update file {}",
-                path.display()
-            ));
-        }
-        Ok(true)
-    }
 
     pub fn create_new_part_file(path: &Path) -> Result<File, String> {
         verify_no_reparse_ancestors(path)?;
@@ -1100,91 +1249,36 @@ mod update_fs {
         }
         Ok((file, actual_sha256))
     }
-
-    /// Applies `0700` permissions strictly via an `O_NOFOLLOW | O_DIRECTORY` descriptor (never follows symlinks).
-    pub fn set_private_dir_perms(dir: &Path) {
-        let Ok(cstr) = CString::new(dir.as_os_str().as_bytes()) else {
-            return;
-        };
-        let fd = unsafe {
-            libc::open(
-                cstr.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return;
-        }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-        {
-            unsafe {
-                let _ = libc::fchmod(fd, 0o700);
-            }
-        }
-        unsafe {
-            libc::close(fd);
-        }
-    }
 }
 
 fn ensure_private_updates_dir(dir: &Path) -> Result<(), String> {
-    reject_unsafe_path_prefix(dir)?;
-    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(format!(
-            "refusing non-absolute or traversal updates directory: {}",
-            dir.display()
-        ));
-    }
-
     #[cfg(target_os = "windows")]
     if crate::service_bridge::is_process_elevated() {
         return networkhelper_service_protocol::win_hardening::ensure_admin_private_dir(dir, true);
     }
+    crate::logging::ensure_private_dir(dir)
+}
 
-    update_fs::verify_no_reparse_ancestors(dir)?;
-
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        cur.push(comp);
-        if cur.parent().is_none() {
+/// Removes stale installer files and `.part` downloads in `dir` other than `keep_filename`
+/// (and `keep_filename.part`), refusing symlinks, reparse points, directories, and hardlinks.
+fn prune_old_updates(dir: &Path, keep_filename: &str) {
+    let keep_part = format!("{}.part", keep_filename);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == keep_filename || name == keep_part {
             continue;
         }
-        let mut created_now = false;
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || update_fs::is_reparse_point_if_exists(&cur)? {
-                    #[cfg(target_os = "macos")]
-                    {
-                        use std::os::unix::fs::MetadataExt;
-                        if meta.uid() == 0
-                            && cur != dir
-                            && std::fs::metadata(&cur).map(|m| m.is_dir()).unwrap_or(false)
-                        {
-                            continue;
-                        }
-                    }
-                    return Err(format!(
-                        "refusing symlink/reparse component in updates directory: {}",
-                        cur.display()
-                    ));
-                }
-                if !meta.is_dir() {
-                    return Err(format!("expected directory at {}", cur.display()));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)
-                    .map_err(|ce| format!("create dir {}: {}", cur.display(), ce))?;
-                created_now = true;
-            }
-            Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
-        }
-        if created_now || cur == dir {
-            update_fs::set_private_dir_perms(&cur);
+        let path = entry.path();
+        if matches!(
+            update_fs::verify_existing_safe_regular_file(&path),
+            Ok(true)
+        ) {
+            let _ = std::fs::remove_file(&path);
         }
     }
-    Ok(())
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, downloaded_bytes: u64, total_bytes: Option<u64>) {
@@ -1314,17 +1408,6 @@ fn launch_verified_installer(
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn resolve_linux_xdg_open_bin() -> &'static str {
-    if Path::new("/usr/bin/xdg-open").is_file() {
-        "/usr/bin/xdg-open"
-    } else if Path::new("/bin/xdg-open").is_file() {
-        "/bin/xdg-open"
-    } else {
-        "xdg-open"
-    }
-}
-
-#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn launch_verified_installer(
     _verified_path: &Path,
     updates_parent: &Path,
@@ -1333,7 +1416,7 @@ fn launch_verified_installer(
     use std::process::{Command, Stdio};
     // On Linux, safely reveal the verified installer in the user's file manager rather than
     // blindly executing downloaded package files.
-    Command::new(resolve_linux_xdg_open_bin())
+    Command::new(crate::logging::resolve_linux_xdg_open_bin())
         .arg(updates_parent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1373,9 +1456,13 @@ pub(crate) async fn download_and_install_update(
     expected_version: Option<&str>,
     silent: bool,
 ) -> Result<(UpdateInstallResult, Option<UpdateBusyGuard>), String> {
-    let mut busy = UpdateBusyGuard::acquire()?;
+    let (mut busy, mut cancel_rx) = UpdateBusyGuard::acquire_with_cancel()?;
     let current = current_app_version();
     let client = build_github_client()?;
+
+    if *cancel_rx.borrow() {
+        return Err("Update download canceled by user".into());
+    }
 
     let release = fetch_latest_release(&client)
         .await?
@@ -1422,14 +1509,16 @@ pub(crate) async fn download_and_install_update(
         ));
     }
 
-    let expected_sha256 = fetch_asset_sha256(&client, &release, asset, triple)
-        .await
-        .ok_or_else(|| {
-            format!(
-                "Refusing to install '{}' without a valid SHA-256 checksum in SHA256SUMS",
-                asset.name
-            )
-        })?;
+    let pinned_pubkey = configured_update_pubkey();
+    let manifest =
+        fetch_asset_checksum_manifest(&client, &release, asset, triple, pinned_pubkey).await?;
+    let signature_verified = manifest.signature_verified;
+    let expected_sha256 = manifest.sha256.ok_or_else(|| {
+        format!(
+            "Refusing to install '{}' without a valid SHA-256 checksum in SHA256SUMS",
+            asset.name
+        )
+    })?;
     if !is_valid_sha256_hex(&expected_sha256) {
         return Err("Refusing to install update: malformed SHA-256 digest in SHA256SUMS".into());
     }
@@ -1441,185 +1530,270 @@ pub(crate) async fn download_and_install_update(
     let part_path = dir.join(format!("{}.part", sanitized_name));
     let final_path = dir.join(&sanitized_name);
 
-    // Offload blocking directory ACL hardening and exclusive `.part` file creation off Tokio workers.
+    enum PrepOutcome {
+        Reused(std::fs::File, String, u64),
+        Download(std::fs::File),
+    }
+
+    // Offload blocking directory ACL hardening, stale-installer pruning, cached-installer
+    // reuse verification, and exclusive `.part` file creation off Tokio workers.
     let dir_for_prep = dir.clone();
     let part_for_prep = part_path.clone();
-    let initial_file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+    let final_for_prep = final_path.clone();
+    let keep_for_prep = sanitized_name.clone();
+    let expected_for_prep = expected_sha256.clone();
+    let prep = tokio::task::spawn_blocking(move || -> Result<PrepOutcome, String> {
         ensure_private_updates_dir(&dir_for_prep)?;
-        update_fs::create_new_part_file(&part_for_prep)
+        prune_old_updates(&dir_for_prep, &keep_for_prep);
+        if matches!(
+            update_fs::verify_existing_safe_regular_file(&final_for_prep),
+            Ok(true)
+        ) {
+            if let Ok((verified_handle, verified_sha)) =
+                update_fs::open_and_verify_final_installer(&final_for_prep, &expected_for_prep)
+            {
+                let size = verified_handle.metadata().map(|m| m.len()).unwrap_or(0);
+                if matches!(
+                    update_fs::verify_existing_safe_regular_file(&part_for_prep),
+                    Ok(true)
+                ) {
+                    let _ = std::fs::remove_file(&part_for_prep);
+                }
+                return Ok(PrepOutcome::Reused(verified_handle, verified_sha, size));
+            }
+        }
+        let part_file = update_fs::create_new_part_file(&part_for_prep)?;
+        Ok(PrepOutcome::Download(part_file))
     })
     .await
     .map_err(|e| format!("prepare update directory task failed: {}", e))??;
-    let mut file_opt = Some(initial_file);
-    let expected_total = if asset.size > 0 {
-        Some(asset.size)
-    } else {
-        None
-    };
-    emit_progress(app, "downloading", 0, expected_total);
 
-    let mut renamed_to_final = false;
-    let download_res: Result<(std::fs::File, String, u64), String> = async {
-        let resp = tokio::time::timeout(
-            Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
-            client.get(download_url).send(),
-        )
-        .await
-        .map_err(|_| "timed out starting installer download".to_string())?
-        .map_err(|e| format!("failed to download installer: {}", e))?;
-
-        if !resp.status().is_success() {
-            return Err(format!(
-                "installer download returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
-
-        let total_bytes = resp.content_length().or(expected_total);
-        if let Some(tot) = total_bytes {
-            if tot > MAX_INSTALLER_BYTES {
-                return Err(format!(
-                    "installer download Content-Length ({} bytes) exceeds 200 MiB safety limit",
-                    tot
-                ));
+    let (verified_handle, actual_sha256, downloaded_bytes, reused_cached) = match prep {
+        PrepOutcome::Reused(handle, sha, size) => {
+            if *cancel_rx.borrow() {
+                emit_progress(app, "canceled", size, Some(size));
+                return Err("Update download canceled by user".into());
             }
+            emit_progress(app, "verifying", size, Some(size));
+            info!(
+                asset = %sanitized_name,
+                sha256 = %sha,
+                "Reusing already-downloaded update installer with matching SHA-256"
+            );
+            (handle, sha, size, true)
         }
-
-        let mut stream = resp.bytes_stream();
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit = Instant::now();
-        let mut last_pct: Option<u8> = Some(0);
-
-        while let Some(chunk_res) = tokio::time::timeout(
-            Duration::from_secs(DOWNLOAD_CHUNK_TIMEOUT_SECS),
-            stream.next(),
-        )
-        .await
-        .map_err(|_| "installer download stalled (chunk timeout)".to_string())?
-        {
-            let chunk = chunk_res.map_err(|e| format!("error reading installer stream: {}", e))?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if downloaded > MAX_INSTALLER_BYTES {
-                return Err("installer download exceeded 200 MiB safety limit".into());
-            }
-            let Some(mut f) = file_opt.take() else {
-                return Err("internal updater error: missing staging file handle".into());
+        PrepOutcome::Download(initial_file) => {
+            let mut file_opt = Some(initial_file);
+            let expected_total = if asset.size > 0 {
+                Some(asset.size)
+            } else {
+                None
             };
-            let chunk_for_write = chunk.clone();
-            let written_file =
-                tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
-                    f.write_all(&chunk_for_write)
-                        .map_err(|e| format!("failed writing installer file: {}", e))?;
-                    Ok(f)
-                })
-                .await
-                .map_err(|e| format!("installer write task failed: {}", e))??;
-            file_opt = Some(written_file);
-            hasher.update(&chunk);
+            emit_progress(app, "downloading", 0, expected_total);
 
-            let pct = total_bytes
-                .filter(|&t| t > 0)
-                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-            if last_emit.elapsed() >= Duration::from_millis(120) || pct != last_pct {
-                emit_progress(app, "downloading", downloaded, total_bytes);
-                last_emit = Instant::now();
-                last_pct = pct;
-            }
-        }
-
-        emit_progress(
-            app,
-            "verifying",
-            downloaded,
-            total_bytes.or(Some(downloaded)),
-        );
-        let stream_sha256 = hex::encode(hasher.finalize());
-        if !ct_eq_bytes(stream_sha256.as_bytes(), expected_sha256.as_bytes()) {
-            drop(file_opt.take());
-            return Err(format!(
-                "SHA-256 verification failed for '{}' (expected {}, got {})",
-                sanitized_name, expected_sha256, stream_sha256
-            ));
-        }
-
-        // Offload fsync, rename, and full post-rename handle-locked SHA-256 verification off Tokio workers.
-        let Some(mut f) = file_opt.take() else {
-            return Err("internal updater error: missing staging file handle".into());
-        };
-        let part_for_fin = part_path.clone();
-        let final_for_fin = final_path.clone();
-        let expected_for_fin = expected_sha256.clone();
-        let (did_rename, fin_res) = tokio::task::spawn_blocking(
-            move || -> (bool, Result<(std::fs::File, String), String>) {
-                if let Err(e) = f.flush().and_then(|_| f.sync_all()) {
-                    return (
-                        false,
-                        Err(format!("failed syncing downloaded installer: {}", e)),
-                    );
+            let mut renamed_to_final = false;
+            let download_res: Result<(std::fs::File, String, u64), String> = async {
+                if *cancel_rx.borrow() {
+                    emit_progress(app, "canceled", 0, expected_total);
+                    return Err("Update download canceled by user".into());
                 }
-                drop(f);
-                if let Err(e) = update_fs::verify_no_reparse_ancestors(&final_for_fin) {
-                    return (false, Err(e));
+                let send_res = tokio::select! {
+                    res = tokio::time::timeout(
+                        Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
+                        client.get(download_url).send(),
+                    ) => res,
+                    _ = cancel_rx.changed() => {
+                        emit_progress(app, "canceled", 0, expected_total);
+                        return Err("Update download canceled by user".into());
+                    }
+                };
+                let resp = send_res
+                    .map_err(|_| "timed out starting installer download".to_string())?
+                    .map_err(|e| format!("failed to download installer: {}", e))?;
+
+                if !resp.status().is_success() {
+                    return Err(format_github_http_error(
+                        resp.status().as_u16(),
+                        resp.headers(),
+                        "downloading installer",
+                        current_epoch_secs(),
+                    ));
                 }
-                match update_fs::verify_existing_safe_regular_file(&final_for_fin) {
-                    Ok(true) => {
-                        if let Err(e) = std::fs::remove_file(&final_for_fin) {
+
+                let total_bytes = resp.content_length().or(expected_total);
+                if let Some(tot) = total_bytes {
+                    if tot > MAX_INSTALLER_BYTES {
+                        return Err(format!(
+                            "installer download Content-Length ({} bytes) exceeds 200 MiB safety limit",
+                            tot
+                        ));
+                    }
+                }
+
+                let mut stream = resp.bytes_stream();
+                let mut hasher = Sha256::new();
+                let mut downloaded: u64 = 0;
+                let mut last_emit = Instant::now();
+                let mut last_pct: Option<u8> = Some(0);
+
+                loop {
+                    if *cancel_rx.borrow() {
+                        emit_progress(app, "canceled", downloaded, total_bytes);
+                        return Err("Update download canceled by user".into());
+                    }
+                    let next_chunk = tokio::select! {
+                        res = tokio::time::timeout(
+                            Duration::from_secs(DOWNLOAD_CHUNK_TIMEOUT_SECS),
+                            stream.next(),
+                        ) => res,
+                        _ = cancel_rx.changed() => {
+                            emit_progress(app, "canceled", downloaded, total_bytes);
+                            return Err("Update download canceled by user".into());
+                        }
+                    };
+                    let Some(chunk_res) = next_chunk
+                        .map_err(|_| "installer download stalled (chunk timeout)".to_string())?
+                    else {
+                        break;
+                    };
+                    let chunk =
+                        chunk_res.map_err(|e| format!("error reading installer stream: {}", e))?;
+                    downloaded = downloaded.saturating_add(chunk.len() as u64);
+                    if downloaded > MAX_INSTALLER_BYTES {
+                        return Err("installer download exceeded 200 MiB safety limit".into());
+                    }
+                    let Some(mut f) = file_opt.take() else {
+                        return Err("internal updater error: missing staging file handle".into());
+                    };
+                    let chunk_for_write = chunk.clone();
+                    let written_file =
+                        tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+                            f.write_all(&chunk_for_write)
+                                .map_err(|e| format!("failed writing installer file: {}", e))?;
+                            Ok(f)
+                        })
+                        .await
+                        .map_err(|e| format!("installer write task failed: {}", e))??;
+                    file_opt = Some(written_file);
+                    hasher.update(&chunk);
+
+                    let pct = total_bytes
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                    if last_emit.elapsed() >= Duration::from_millis(120) || pct != last_pct {
+                        emit_progress(app, "downloading", downloaded, total_bytes);
+                        last_emit = Instant::now();
+                        last_pct = pct;
+                    }
+                }
+
+                if *cancel_rx.borrow() {
+                    emit_progress(app, "canceled", downloaded, total_bytes);
+                    return Err("Update download canceled by user".into());
+                }
+
+                emit_progress(
+                    app,
+                    "verifying",
+                    downloaded,
+                    total_bytes.or(Some(downloaded)),
+                );
+                let stream_sha256 = hex::encode(hasher.finalize());
+                if !ct_eq_bytes(stream_sha256.as_bytes(), expected_sha256.as_bytes()) {
+                    drop(file_opt.take());
+                    return Err(format!(
+                        "SHA-256 verification failed for '{}' (expected {}, got {})",
+                        sanitized_name, expected_sha256, stream_sha256
+                    ));
+                }
+
+                // Offload fsync, rename, and full post-rename handle-locked SHA-256 verification off Tokio workers.
+                let Some(mut f) = file_opt.take() else {
+                    return Err("internal updater error: missing staging file handle".into());
+                };
+                let part_for_fin = part_path.clone();
+                let final_for_fin = final_path.clone();
+                let expected_for_fin = expected_sha256.clone();
+                let dir_for_prune = dir.clone();
+                let keep_for_prune = sanitized_name.clone();
+                let (did_rename, fin_res) = tokio::task::spawn_blocking(
+                    move || -> (bool, Result<(std::fs::File, String), String>) {
+                        if let Err(e) = f.flush().and_then(|_| f.sync_all()) {
+                            return (
+                                false,
+                                Err(format!("failed syncing downloaded installer: {}", e)),
+                            );
+                        }
+                        drop(f);
+                        if let Err(e) = update_fs::verify_no_reparse_ancestors(&final_for_fin) {
+                            return (false, Err(e));
+                        }
+                        match update_fs::verify_existing_safe_regular_file(&final_for_fin) {
+                            Ok(true) => {
+                                if let Err(e) = std::fs::remove_file(&final_for_fin) {
+                                    return (
+                                        false,
+                                        Err(format!(
+                                            "remove previous installer {}: {}",
+                                            final_for_fin.display(),
+                                            e
+                                        )),
+                                    );
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(e) => return (false, Err(e)),
+                        }
+                        if let Err(e) = std::fs::rename(&part_for_fin, &final_for_fin) {
                             return (
                                 false,
                                 Err(format!(
-                                    "remove previous installer {}: {}",
+                                    "finalize verified installer {}: {}",
                                     final_for_fin.display(),
                                     e
                                 )),
                             );
                         }
-                    }
-                    Ok(false) => {}
-                    Err(e) => return (false, Err(e)),
-                }
-                if let Err(e) = std::fs::rename(&part_for_fin, &final_for_fin) {
-                    return (
-                        false,
-                        Err(format!(
-                            "finalize verified installer {}: {}",
-                            final_for_fin.display(),
-                            e
-                        )),
-                    );
-                }
-                // Re-open `final_path` strictly read-locked (`FILE_SHARE_READ` only on Windows,
-                // `O_NOFOLLOW` on Unix), verify handle metadata (`nNumberOfLinks == 1`, non-reparse),
-                // and re-hash directly from that open handle to eliminate post-rename TOCTOU.
-                let res =
-                    update_fs::open_and_verify_final_installer(&final_for_fin, &expected_for_fin);
-                (true, res)
-            },
-        )
-        .await
-        .map_err(|e| format!("installer verification task failed: {}", e))?;
-        renamed_to_final = did_rename;
-        let (verified_handle, verified_sha256) = fin_res?;
-        Ok((verified_handle, verified_sha256, downloaded))
-    }
-    .await;
-
-    let (verified_handle, actual_sha256, downloaded_bytes) = match download_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            drop(file_opt);
-            let part_for_clean = part_path.clone();
-            let final_for_clean = final_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                cleanup_failed_update_artifact(&part_for_clean, &final_for_clean, renamed_to_final);
-            })
+                        let res = update_fs::open_and_verify_final_installer(
+                            &final_for_fin,
+                            &expected_for_fin,
+                        );
+                        if res.is_ok() {
+                            prune_old_updates(&dir_for_prune, &keep_for_prune);
+                        }
+                        (true, res)
+                    },
+                )
+                .await
+                .map_err(|e| format!("installer verification task failed: {}", e))?;
+                renamed_to_final = did_rename;
+                let (verified_handle, verified_sha256) = fin_res?;
+                Ok((verified_handle, verified_sha256, downloaded))
+            }
             .await;
-            warn!(
-                error = %err,
-                renamed_to_final,
-                "Update download/verification failed; cleaned up unverified artifact"
-            );
-            return Err(err);
+
+            match download_res {
+                Ok((h, sha, bytes)) => (h, sha, bytes, false),
+                Err(err) => {
+                    drop(file_opt);
+                    let part_for_clean = part_path.clone();
+                    let final_for_clean = final_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cleanup_failed_update_artifact(
+                            &part_for_clean,
+                            &final_for_clean,
+                            renamed_to_final,
+                        );
+                    })
+                    .await;
+                    warn!(
+                        error = %err,
+                        renamed_to_final,
+                        "Update download/verification failed; cleaned up unverified artifact"
+                    );
+                    return Err(err);
+                }
+            }
         }
     };
 
@@ -1640,6 +1814,8 @@ pub(crate) async fn download_and_install_update(
         version = %latest,
         asset = %sanitized_name,
         sha256 = %actual_sha256,
+        signature_verified,
+        reused_cached,
         should_exit,
         "Verified update installer launched"
     );
@@ -1659,6 +1835,9 @@ pub(crate) async fn download_and_install_update(
             installer_path: final_path.to_string_lossy().to_string(),
             launched,
             should_exit,
+            checksum_verified: true,
+            signature_verified,
+            reused_cached,
         },
         exit_guard,
     ))
@@ -2034,5 +2213,168 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn encode_standard_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ed25519_manifest_signature_verification_supports_hex_and_base64_and_rejects_tampering() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).expect("seed keypair");
+        let other = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).expect("other keypair");
+        let manifest =
+            b"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90  app.exe\n";
+        let sig = kp.sign(manifest);
+
+        let pk_hex = hex::encode(kp.public_key().as_ref());
+        let pk_b64 = encode_standard_base64_for_test(kp.public_key().as_ref());
+        let sig_hex = format!("{}\n", hex::encode(sig.as_ref()).to_ascii_uppercase());
+        let sig_b64 = format!("  {}  \n", encode_standard_base64_for_test(sig.as_ref()));
+        let other_pk_hex = hex::encode(other.public_key().as_ref());
+
+        assert!(verify_manifest_signature(manifest, &sig_hex, &pk_hex).is_ok());
+        assert!(verify_manifest_signature(manifest, &sig_b64, &pk_b64).is_ok());
+        assert!(verify_manifest_signature(manifest, &sig_hex, &pk_b64).is_ok());
+        assert!(verify_manifest_signature(manifest, &sig_b64, &pk_hex).is_ok());
+
+        let tampered =
+            b"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90  evil.exe\n";
+        assert!(verify_manifest_signature(tampered, &sig_hex, &pk_hex).is_err());
+        assert!(verify_manifest_signature(manifest, &sig_hex, &other_pk_hex).is_err());
+        assert!(verify_manifest_signature(manifest, "not-valid-sig", &pk_hex).is_err());
+        assert!(verify_manifest_signature(manifest, "abcd", &pk_hex).is_err());
+        assert!(verify_manifest_signature(manifest, &sig_hex, "").is_err());
+        assert!(decode_fixed_hex_or_base64::<32>("").is_err());
+        assert!(decode_fixed_hex_or_base64::<32>("=====").is_err());
+        assert!(decode_fixed_hex_or_base64::<32>("deadbeef").is_err());
+    }
+
+    #[test]
+    fn select_signature_asset_matches_checksum_manifest_dot_sig() {
+        let assets = vec![
+            mk_asset("SHA256SUMS-x86_64-pc-windows-msvc.txt", 128),
+            mk_asset("SHA256SUMS-x86_64-pc-windows-msvc.txt.sig", 129),
+        ];
+        assert_eq!(
+            select_signature_asset(&assets, "SHA256SUMS-x86_64-pc-windows-msvc.txt")
+                .map(|a| a.name.as_str()),
+            Some("SHA256SUMS-x86_64-pc-windows-msvc.txt.sig")
+        );
+        assert!(select_signature_asset(&assets, "SHA256SUMS-aarch64-apple-darwin.txt").is_none());
+    }
+
+    #[test]
+    fn format_github_http_error_reports_rate_limit_headers_clearly() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+        let mut h_403_limited = HeaderMap::new();
+        h_403_limited.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        h_403_limited.insert("x-ratelimit-reset", HeaderValue::from_static("1700000600"));
+        let msg =
+            format_github_http_error(403, &h_403_limited, "checking latest release", 1700000000);
+        assert!(msg.contains("rate limit exceeded"), "got: {}", msg);
+        assert!(msg.contains("HTTP 403"), "got: {}", msg);
+        assert!(msg.contains("10 min"), "got: {}", msg);
+
+        let mut h_403_other = HeaderMap::new();
+        h_403_other.insert("x-ratelimit-remaining", HeaderValue::from_static("42"));
+        let msg_other =
+            format_github_http_error(403, &h_403_other, "checking latest release", 1700000000);
+        assert!(!msg_other.contains("rate limit"), "got: {}", msg_other);
+        assert!(msg_other.contains("HTTP 403"), "got: {}", msg_other);
+
+        let mut h_429 = HeaderMap::new();
+        h_429.insert(RETRY_AFTER, HeaderValue::from_static("90"));
+        let msg_429 = format_github_http_error(429, &h_429, "downloading installer", 1700000000);
+        assert!(msg_429.contains("rate limit exceeded"), "got: {}", msg_429);
+        assert!(msg_429.contains("90s"), "got: {}", msg_429);
+
+        let msg_500 = format_github_http_error(
+            500,
+            &HeaderMap::new(),
+            "checking latest release",
+            1700000000,
+        );
+        assert!(msg_500.contains("HTTP 500"), "got: {}", msg_500);
+        assert!(!msg_500.contains("rate limit"), "got: {}", msg_500);
+    }
+
+    #[test]
+    fn platform_supports_auto_install_is_windows_only() {
+        assert!(platform_supports_auto_install("windows"));
+        assert!(!platform_supports_auto_install("linux"));
+        assert!(!platform_supports_auto_install("macos"));
+    }
+
+    #[test]
+    fn prune_old_updates_keeps_current_pair_and_skips_hardlinks() {
+        let root = std::env::temp_dir().join(format!("nh-updater-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let keep = root.join("app_2.0.0.exe");
+        let keep_part = root.join("app_2.0.0.exe.part");
+        let old = root.join("app_1.0.0.exe");
+        let old_part = root.join("app_1.0.0.exe.part");
+        std::fs::write(&keep, b"new").unwrap();
+        std::fs::write(&keep_part, b"new-part").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&old_part, b"old-part").unwrap();
+
+        let external =
+            std::env::temp_dir().join(format!("nh-updater-prune-victim-{}", std::process::id()));
+        std::fs::write(&external, b"keep-me").unwrap();
+        let linked = root.join("hardlinked.exe");
+        let linked_ok = std::fs::hard_link(&external, &linked).is_ok();
+
+        prune_old_updates(&root, "app_2.0.0.exe");
+
+        assert!(keep.exists());
+        assert!(keep_part.exists());
+        assert!(!old.exists());
+        assert!(!old_part.exists());
+        if linked_ok {
+            assert!(linked.exists(), "prune must not unlink hardlinked files");
+            let _ = std::fs::remove_file(&linked);
+        }
+
+        let _ = std::fs::remove_file(&external);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_update_download_signals_active_guard_only() {
+        let _lock = UPDATE_BUSY_TEST_LOCK.lock().unwrap();
+        assert!(!cancel_update_download());
+        let (guard, rx) = UpdateBusyGuard::acquire_with_cancel().expect("acquire with cancel");
+        assert!(!*rx.borrow());
+        assert!(cancel_update_download());
+        assert!(*rx.borrow());
+        drop(guard);
+        assert!(!cancel_update_download());
     }
 }

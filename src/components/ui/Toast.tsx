@@ -15,8 +15,6 @@ export function ToastStack({
   onDismiss: (id: number) => void;
   dismissLabel?: string;
 }) {
-  if (items.length === 0) return null;
-
   return (
     <div
       aria-live="polite"
@@ -25,6 +23,7 @@ export function ToastStack({
       {items.map((item) => (
         <div
           key={item.id}
+          role={item.tone === "error" ? "alert" : undefined}
           className="pointer-events-auto nh-toast px-3.5 py-2.5 flex items-center gap-2.5 text-[12.5px] text-[var(--text)]"
         >
           {item.tone === "success" && (
@@ -39,7 +38,7 @@ export function ToastStack({
           {item.tone === "info" && (
             <Info className="w-4 h-4 text-[var(--primary)] shrink-0 nh-check-pop" />
           )}
-          <span className="flex-1 leading-snug">{item.message}</span>
+          <span className="flex-1 leading-snug select-text break-words">{item.message}</span>
           <button
             type="button"
             onClick={() => onDismiss(item.id)}

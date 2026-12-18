@@ -19,8 +19,10 @@ export function Switch({ checked, onChange, disabled = false, label }: SwitchPro
       }`}
     >
       <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${
-          checked ? "translate-x-[19px]" : "translate-x-[3px]"
+        className={`inline-block h-4 w-4 rounded-full shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${
+          checked
+            ? "translate-x-[19px] bg-[var(--primary-fg)]"
+            : "translate-x-[3px] bg-white"
         }`}
       />
     </button>

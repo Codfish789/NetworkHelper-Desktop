@@ -2,9 +2,13 @@ export type NavPage = "home" | "rules" | "proxy" | "activity" | "settings";
 export type ThemePreference = "auto" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type AccentPreset = "blue" | "indigo" | "emerald" | "slate";
+export type PreferFamily = "dual" | "ipv4" | "ipv6" | "ipv4_only" | "ipv6_only";
+export type ProxySniMode = "auto" | "random" | "empty" | "real" | "fragment";
+export type DesktopLogLevel = "error" | "warn" | "info" | "debug" | "trace";
 
 export interface HealthCheckItem {
   domain: string;
+  ruleId?: string;
   ip: string;
   port: number;
   loopbackOnly?: boolean;
@@ -76,6 +80,21 @@ export interface RuleGroup {
   enabled: number;
 }
 
+export interface RulesResponse {
+  version: number;
+  rules: Rule[];
+  groups: RuleGroup[];
+}
+
+export interface RuleImportResponse {
+  version: number;
+  imported: number;
+  total: number;
+  customIpsImported?: number;
+  ipFeedsImported?: number;
+  warnings?: string[];
+}
+
 export interface HostsEntry {
   domain: string;
   ip: string;
@@ -85,7 +104,7 @@ export interface HostsEntry {
 export interface HostsStatus {
   path: string;
   tag: string;
-  mode: "direct" | "loopback" | string;
+  mode: "ip" | "loopback";
   loopbackIP: string;
   writable: boolean;
   writeError?: string;
@@ -115,6 +134,7 @@ export interface ProxyStatus {
   running: boolean;
   listen: string;
   httpListen: string;
+  httpListenError?: string;
   sniMode: string;
   allowAll: boolean;
   allowedCount: number;
@@ -126,6 +146,39 @@ export interface ProxyStatus {
   tunneledConns: number;
   certCacheSize: number;
   lastUpstreamIp?: string;
+  lastError?: string;
+}
+
+export interface ProxyUpstreamsResponse {
+  upstreams: Record<string, string[]>;
+}
+
+export interface ProxySNICacheEntry {
+  host: string;
+  mode: string;
+  expiresAt?: string;
+}
+
+export interface ProxySNICacheResponse {
+  entries: ProxySNICacheEntry[];
+}
+
+export interface DNSServerConfig {
+  enabled: boolean;
+  listen: string;
+}
+
+export interface DNSServerPatch {
+  enabled?: boolean;
+  listen?: string;
+}
+
+export interface DNSServerStatus {
+  running: boolean;
+  enabled: boolean;
+  listen: string;
+  queries: number;
+  ruleHits: number;
   lastError?: string;
 }
 
@@ -202,6 +255,25 @@ export interface CloudflarePoolStatus {
   lastError?: string;
 }
 
+export interface CandidateMetric {
+  ip: string;
+  family: string;
+  source: string;
+  tcpReachable: boolean;
+  tcpLatencyMs: number;
+  jitterMs: number;
+  icmpLatencyMs?: number;
+  tlsChecked: boolean;
+  tlsValid: boolean;
+  tlsLatencyMs?: number;
+  tlsErrorKind?: string;
+  tlsError?: string;
+  domainTlsValid?: Record<string, boolean>;
+  resolvedDomains?: string[];
+  speedBytesSec?: number;
+  score: number;
+}
+
 export interface DomainSelection {
   domain: string;
   ipv4?: string;
@@ -224,6 +296,7 @@ export interface RuleProbeResult {
   sniRescued?: boolean;
   systemFallback?: boolean;
   cloudflareActive?: boolean;
+  cdnProviders?: string[];
   reason?: string;
   selectedIp?: string;
   selectedIpv6?: string;
@@ -231,6 +304,8 @@ export interface RuleProbeResult {
   jitterMs?: number;
   speedKBps?: number;
   selections?: DomainSelection[];
+  candidates?: CandidateMetric[];
+  resolverStats?: ResolverNodeResult[];
   durationMs: number;
   measuredAt: string;
 }
@@ -262,6 +337,17 @@ export interface ApplyPlan {
     removed: number;
     unchanged: number;
   };
+  skippedNoCandidate?: number;
+  skippedRules?: string[];
+  warnings?: string[];
+}
+
+export interface FlushResult {
+  status: "ok" | "failed" | "skipped" | "unsupported" | string;
+  attempts?: number;
+  successes?: number;
+  commands?: string[];
+  error?: string;
 }
 
 export interface ApplyOutcome {
@@ -270,12 +356,10 @@ export interface ApplyOutcome {
   partialSuccess?: boolean;
   hostsCommitted?: boolean;
   entryCount?: number;
-  hostsError?: string;
-  flushError?: string;
-  flush?: {
-    status?: string;
-    error?: string;
-  };
+  skippedNoCandidate?: number;
+  skippedRules?: string[];
+  flush?: FlushResult;
+  stateUpdated?: boolean;
   stateError?: string;
   planId?: string;
   results?: RuleProbeResult[];
@@ -285,6 +369,7 @@ export interface ApplyOutcome {
 
 export interface JobSnapshot {
   jobId: string;
+  requestId?: string;
   kind: string;
   source: string;
   status: "queued" | "running" | "canceling" | "completed" | "failed" | "canceled";
@@ -310,6 +395,14 @@ export interface ResolverNodeResult {
   error?: string;
 }
 
+export interface DNSResolveResponse {
+  domain: string;
+  ips: string[];
+  systemFallback?: boolean;
+  stats?: ResolverNodeResult[];
+  durationMs: number;
+}
+
 export interface DoctorReport {
   checkedAt: string;
   problems: number;
@@ -321,6 +414,20 @@ export interface DoctorReport {
     detail: string;
     hint?: string;
   }[];
+}
+
+export interface AuditEntry {
+  timestamp: string;
+  action: string;
+  actor: string;
+  outcome: "ok" | "error" | string;
+  detail?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface StateResetResponse {
+  reset: boolean;
+  backupPath?: string;
 }
 
 export interface LogEntry {
@@ -353,6 +460,7 @@ export interface DesktopLogsSnapshot {
   ringCount: number;
   ringCap: number;
   lastError?: string;
+  droppedCount: number;
 }
 
 export interface LogQueryOptions {
@@ -439,6 +547,18 @@ export interface Subscription {
   lastError?: string;
 }
 
+export interface SubscriptionPatch {
+  name?: string;
+  url?: string;
+  enabled?: boolean;
+  updateIntervalSec?: number;
+  autoApply?: boolean;
+  groupPrefix?: string;
+  expectedSha256?: string;
+  ed25519PublicKey?: string;
+  signature?: string;
+}
+
 export interface SubscriptionPreviewResult {
   subscriptionId: string;
   sha256: string;
@@ -456,6 +576,13 @@ export interface HostsBackupInfo {
   createdAt: string;
   sizeBytes: number;
   entryCount: number;
+}
+
+export interface HostsBackupDocument {
+  id: string;
+  createdAt: string;
+  sizeBytes: number;
+  content: string;
 }
 
 export interface SubscriptionSyncResult {
@@ -487,6 +614,7 @@ export interface CoreSnapshot {
   groups: RuleGroup[];
   hosts: HostsStatus;
   proxy: ProxyStatus;
+  dnsServer?: DNSServerStatus;
   ca: CAStatus;
   redirect: RedirectStatus;
   scheduler: SchedulerStatus;
@@ -501,6 +629,28 @@ export interface CoreSnapshot {
   lastAppliedAt?: string;
 }
 
+export interface DesktopPreferences {
+  autostart: boolean;
+  startMinimized: boolean;
+  closeToTray: boolean;
+  autoCheckUpdates: boolean;
+  logLevel: DesktopLogLevel | string;
+}
+
+export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
+  autostart: false,
+  startMinimized: false,
+  closeToTray: true,
+  autoCheckUpdates: true,
+  logLevel: "info",
+};
+
+export interface TrayErrorEvent {
+  action: string;
+  message: string;
+  hidden: boolean;
+}
+
 export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
@@ -512,13 +662,17 @@ export interface UpdateCheckResult {
   assetName?: string;
   assetSize?: number;
   sha256?: string;
+  checksumProvided: boolean;
+  checksumVerified: boolean;
+  signatureVerified: boolean;
+  canDownload: boolean;
   canAutoInstall: boolean;
   checkedAt: string;
   noReleaseYet: boolean;
 }
 
 export interface UpdateProgressEvent {
-  stage: "downloading" | "verifying" | "installing" | string;
+  stage: "downloading" | "verifying" | "installing" | "canceled" | string;
   downloadedBytes: number;
   totalBytes?: number;
   percent?: number;
@@ -531,4 +685,77 @@ export interface UpdateInstallResult {
   installerPath: string;
   launched: boolean;
   shouldExit: boolean;
+  checksumVerified: boolean;
+  signatureVerified: boolean;
+  reusedCached: boolean;
+}
+
+export interface ConfigPatchRequest {
+  expectedVersion?: number;
+  language?: string;
+  hostsOptimize?: boolean;
+  sniGuard?: boolean;
+  hostsMode?: "ip" | "loopback";
+  loopbackIP?: string;
+  refreshIntervalSec?: number;
+  healthCheckSec?: number;
+  refreshOnStartup?: boolean;
+  autoStart?: boolean;
+  proxyEnabled?: boolean;
+  proxyListen?: string;
+  proxyHttpListen?: string;
+  proxySniMode?: ProxySniMode;
+  proxyAllowAll?: boolean;
+  proxyAllowedDomains?: string[];
+  proxyIdleTimeoutSec?: number;
+  proxyMaxConnections?: number;
+  proxyResponseHeaderTimeoutSec?: number;
+  controlAllowedOrigins?: string[];
+  cloudflareOptimize?: boolean;
+  cloudflareCustomIPs?: string[];
+  cdnCustomIPs?: Record<string, string[]>;
+  cdnSources?: Record<string, string>;
+  speedEnabled?: boolean;
+  preferFamily?: PreferFamily;
+  ipAutoUpdate?: {
+    enabled?: boolean;
+    intervalSec?: number;
+    attemptsPerInterval?: number;
+    retryBackoffSec?: number;
+    refreshCloudflarePool?: boolean;
+    probeOnUpdate?: boolean;
+    applyOnUpdate?: boolean;
+    customFeedUrls?: string[];
+  };
+  speedTestSchedule?: {
+    enabled?: boolean;
+    intervalSec?: number;
+    applyOnSuccess?: boolean;
+  };
+  logLevel?: string;
+  logFileEnabled?: boolean;
+  logMaxFileMB?: number;
+  logMaxBackups?: number;
+  dnsServer?: DNSServerPatch;
+}
+
+export interface SpeedTestRunRequest {
+  requestId?: string;
+  ruleIds?: string[];
+  applyOnSuccess?: boolean;
+  source?: string;
+}
+
+export interface HostsRestoreRequest {
+  fromBackup?: boolean;
+  restoreInitial?: boolean;
+}
+
+export interface ProbeJobRequest {
+  requestId?: string;
+  ruleIds?: string[];
+  fresh?: boolean;
+  withSpeed?: boolean;
+  force?: boolean;
+  source?: string;
 }

@@ -23,6 +23,13 @@ const binariesDir = path.join(rootDir, "src-tauri", "binaries");
 const CORE_REPO = process.env.NETWORKHELPER_CORE_REPO || "Codfish789/NetworkHelper-Core";
 const CORE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const FETCH_TIMEOUT_MS = 60_000;
+const MAX_REDIRECT_HOPS = 5;
+export const ALLOWED_GITHUB_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "api.github.com",
+]);
 
 if (!CORE_REPO_RE.test(CORE_REPO) || CORE_REPO.includes("..")) {
   throw new Error(
@@ -100,24 +107,83 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function parseStrictSha256Sum(sumsText, assetName) {
-  const lineRe = new RegExp(`^([0-9a-f]{64})\\s+\\*?${escapeRegExp(assetName)}$`);
+export function parseStrictSha256Sum(sumsText, assetName) {
+  const lineRe = new RegExp(`^([0-9a-fA-F]{64})\\s+\\*?(?:\\.\\/)?${escapeRegExp(assetName)}$`);
   const matches = [];
   for (const rawLine of sumsText.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     const m = trimmed.match(lineRe);
-    if (m) matches.push(m[1]);
+    if (m) matches.push(m[1].toLowerCase());
   }
   if (matches.length === 0) {
     throw new Error(
-      `SHA256SUMS.txt is missing a valid '^[0-9a-f]{64}\\s+\\*?${assetName}$' entry`
+      `SHA256SUMS.txt is missing a valid '^[0-9a-fA-F]{64}\\s+\\*?(?:\\./)?${assetName}$' entry`
     );
   }
-  if (matches.length > 1) {
+  if (new Set(matches).size > 1) {
     throw new Error(`SHA256SUMS.txt contains multiple conflicting entries for ${assetName}`);
   }
   return matches[0];
+}
+
+export function assertAllowedGithubHttpsUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL '${rawUrl}'`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Refusing non-HTTPS URL '${parsed.origin}${parsed.pathname}'`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Refusing URL containing embedded credentials for host '${parsed.hostname}'`);
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw new Error(`Refusing non-443 port '${parsed.port}' for host '${parsed.hostname}'`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_GITHUB_HOSTS.has(host)) {
+    throw new Error(
+      `Refusing download from untrusted host '${host}' (allowed: ${[...ALLOWED_GITHUB_HOSTS].join(", ")})`
+    );
+  }
+  return parsed;
+}
+
+async function fetchWithAllowedRedirects(rawUrl, initialHeaders, maxHops = MAX_REDIRECT_HOPS) {
+  let currentUrl = assertAllowedGithubHttpsUrl(rawUrl);
+  let currentHeaders = { ...initialHeaders };
+
+  for (let hop = 0; hop <= maxHops; hop++) {
+    const res = await fetch(currentUrl.toString(), {
+      headers: currentHeaders,
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) {
+        throw new Error(`HTTP ${res.status} redirect from ${currentUrl.hostname} missing Location header`);
+      }
+      if (hop === maxHops) {
+        throw new Error(`Too many redirects (>${maxHops}) fetching ${rawUrl}`);
+      }
+      // Drain body if present so sockets are released promptly.
+      await res.body?.cancel?.().catch(() => {});
+      const nextUrl = assertAllowedGithubHttpsUrl(new URL(location, currentUrl).toString());
+      if (nextUrl.hostname.toLowerCase() !== currentUrl.hostname.toLowerCase()) {
+        // Never forward GitHub API bearer tokens across hosts (e.g. api.github.com -> CDN).
+        delete currentHeaders.Authorization;
+        delete currentHeaders.authorization;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return res;
+  }
+  throw new Error(`Too many redirects (>${maxHops}) fetching ${rawUrl}`);
 }
 
 function makeExecutable(filePath, isWindows) {
@@ -132,7 +198,7 @@ async function fetchJson(url, token) {
     "User-Agent": "NetworkHelper-Desktop-Bundler",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const res = await fetchWithAllowedRedirects(url, headers);
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(`HTTP ${res.status} fetching ${url}: ${body.slice(0, 240)}`);
@@ -146,11 +212,7 @@ async function downloadAsset(assetUrl, destPath, token) {
     "User-Agent": "NetworkHelper-Desktop-Bundler",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(assetUrl, {
-    headers,
-    redirect: "follow",
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
+  const res = await fetchWithAllowedRedirects(assetUrl, headers);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} downloading ${assetUrl}`);
   }
@@ -375,7 +437,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[stage-sidecars] ${err.message || err}`);
-  process.exit(1);
-});
+const isEntrypoint =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(`[stage-sidecars] ${err.message || err}`);
+    process.exit(1);
+  });
+}

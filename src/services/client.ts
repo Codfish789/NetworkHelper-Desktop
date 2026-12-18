@@ -1,27 +1,41 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type {
-  ApplyOutcome,
-  CloudflarePoolStatus,
-  CoreSnapshot,
-  DesktopLogsSnapshot,
-  DoctorReport,
-  HealthReport,
-  HostsBackupInfo,
-  HostsRawDocument,
-  HostsRawWriteOptions,
-  IPAutoUpdateStatus,
-  JobSnapshot,
-  LogEntry,
-  LogQueryOptions,
-  Rule,
-  SpeedTestScheduleStatus,
-  Subscription,
-  SubscriptionPreviewResult,
-  SubscriptionSyncResult,
-  UpdateCheckResult,
-  UpdateInstallResult,
-  UpdateProgressEvent,
+import {
+  DEFAULT_DESKTOP_PREFERENCES,
+  type ApplyOutcome,
+  type AuditEntry,
+  type CloudflarePoolStatus,
+  type CoreSnapshot,
+  type DesktopLogsSnapshot,
+  type DesktopPreferences,
+  type DNSResolveResponse,
+  type DoctorReport,
+  type FlushResult,
+  type HealthReport,
+  type HostsBackupDocument,
+  type HostsBackupInfo,
+  type HostsRawDocument,
+  type HostsRawWriteOptions,
+  type IPAutoUpdateStatus,
+  type JobSnapshot,
+  type LogEntry,
+  type LogQueryOptions,
+  type ProxySNICacheResponse,
+  type ProxyUpstreamsResponse,
+  type Rule,
+  type RuleImportResponse,
+  type RulesResponse,
+  type SpeedTestRunRequest,
+  type SpeedTestScheduleStatus,
+  type StateResetResponse,
+  type Subscription,
+  type SubscriptionPatch,
+  type SubscriptionPreviewResult,
+  type SubscriptionSyncResult,
+  type TrayErrorEvent,
+  type UpdateCheckResult,
+  type UpdateInstallResult,
+  type UpdateProgressEvent,
 } from "../types/api";
 
 export interface RuleImportOptions {
@@ -37,6 +51,8 @@ export interface EngineReadyResult {
   ready: boolean;
   mode?: string;
   actionTaken?: string;
+  serviceReachable?: boolean;
+  serviceUpgradeNeeded?: boolean;
   detail?: string;
 }
 
@@ -46,6 +62,56 @@ export function isTauriRuntime(): boolean {
 
 function arr<T>(val: T[] | null | undefined): T[] {
   return Array.isArray(val) ? val : [];
+}
+
+function normalizeHostsMode(raw?: unknown): "ip" | "loopback" {
+  return raw === "loopback" ? "loopback" : "ip";
+}
+
+export function normalizeDesktopPreferences(
+  raw?: Partial<DesktopPreferences> | null,
+): DesktopPreferences {
+  return {
+    autostart:
+      typeof raw?.autostart === "boolean"
+        ? raw.autostart
+        : DEFAULT_DESKTOP_PREFERENCES.autostart,
+    startMinimized:
+      typeof raw?.startMinimized === "boolean"
+        ? raw.startMinimized
+        : DEFAULT_DESKTOP_PREFERENCES.startMinimized,
+    closeToTray:
+      typeof raw?.closeToTray === "boolean"
+        ? raw.closeToTray
+        : DEFAULT_DESKTOP_PREFERENCES.closeToTray,
+    autoCheckUpdates:
+      typeof raw?.autoCheckUpdates === "boolean"
+        ? raw.autoCheckUpdates
+        : DEFAULT_DESKTOP_PREFERENCES.autoCheckUpdates,
+    logLevel:
+      typeof raw?.logLevel === "string" && raw.logLevel.trim()
+        ? raw.logLevel.trim().toLowerCase()
+        : DEFAULT_DESKTOP_PREFERENCES.logLevel,
+  };
+}
+
+export function normalizeUpdateCheckResult(raw: UpdateCheckResult): UpdateCheckResult {
+  const checksumProvided =
+    typeof raw.checksumProvided === "boolean" ? raw.checksumProvided : Boolean(raw.sha256);
+  const checksumVerified =
+    typeof raw.checksumVerified === "boolean" ? raw.checksumVerified : false;
+  const signatureVerified =
+    typeof raw.signatureVerified === "boolean" ? raw.signatureVerified : false;
+  const canDownload =
+    typeof raw.canDownload === "boolean" ? raw.canDownload : Boolean(raw.canAutoInstall);
+  return {
+    ...raw,
+    checksumProvided,
+    checksumVerified,
+    signatureVerified,
+    canDownload,
+    canAutoInstall: Boolean(raw.canAutoInstall),
+  };
 }
 
 /**
@@ -60,6 +126,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     resolveDomains: arr(r.resolveDomains),
     staticIPs: arr(r.staticIPs),
   }));
+  const rawHosts = src.hosts as Partial<CoreSnapshot["hosts"]> | undefined;
   return {
     ...raw,
     config: src.config && typeof src.config === "object" ? src.config : {},
@@ -69,14 +136,14 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     hosts: {
       path: "",
       tag: "networkhelper",
-      mode: "direct",
       loopbackIP: "127.0.0.1",
       writable: false,
       hasBackup: false,
       digest: "",
       entryCount: 0,
-      ...(src.hosts as Partial<CoreSnapshot["hosts"]> | undefined),
-      entries: arr(src.hosts?.entries),
+      ...rawHosts,
+      mode: normalizeHostsMode(rawHosts?.mode),
+      entries: arr(rawHosts?.entries),
     },
     proxy: {
       running: false,
@@ -93,6 +160,17 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
       certCacheSize: 0,
       ...(src.proxy as Partial<CoreSnapshot["proxy"]> | undefined),
     },
+    dnsServer: src.dnsServer
+      ? {
+          running: Boolean(src.dnsServer.running),
+          enabled: Boolean(src.dnsServer.enabled),
+          listen: typeof src.dnsServer.listen === "string" ? src.dnsServer.listen : "127.0.0.1:53",
+          queries: typeof src.dnsServer.queries === "number" ? src.dnsServer.queries : 0,
+          ruleHits: typeof src.dnsServer.ruleHits === "number" ? src.dnsServer.ruleHits : 0,
+          lastError:
+            typeof src.dnsServer.lastError === "string" ? src.dnsServer.lastError : undefined,
+        }
+      : undefined,
     ca: {
       caDir: "",
       certPath: "",
@@ -125,6 +203,10 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     ipAutoUpdate: src.ipAutoUpdate
       ? {
           ...src.ipAutoUpdate,
+          intervalSec:
+            typeof src.ipAutoUpdate.intervalSec === "number"
+              ? src.ipAutoUpdate.intervalSec
+              : 21600,
           customFeedUrls: arr(src.ipAutoUpdate.customFeedUrls),
           recentEvents: arr(src.ipAutoUpdate.recentEvents),
         }
@@ -188,6 +270,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     lastResults: arr(src.lastResults).map((r) => ({
       ...r,
       selections: arr(r.selections),
+      cdnProviders: arr(r.cdnProviders),
     })),
   };
 }
@@ -213,6 +296,17 @@ export function normalizeDoctor(raw: DoctorReport): DoctorReport {
   };
 }
 
+function buildProbeArgs(
+  fresh: boolean,
+  withSpeed: boolean,
+  ruleIds?: string[],
+  force?: boolean,
+): Record<string, unknown> {
+  const args: Record<string, unknown> = { ruleIds, fresh, withSpeed };
+  if (force === true) args.force = true;
+  return args;
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
     throw new Error(`Desktop runtime unavailable for '${cmd}'.`);
@@ -222,7 +316,6 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 /**
  * Clean, decoupled transport layer between the UI and the built-in desktop backend.
- * Service/Core lifecycle is handled transparently by the desktop runtime and installers.
  */
 export const desktopClient = {
   ensureReady: (): Promise<EngineReadyResult> =>
@@ -231,6 +324,18 @@ export const desktopClient = {
       detail: err instanceof Error ? err.message : String(err),
     })),
   setUiLocale: (locale: string) => call<string>("set_ui_locale", { locale }),
+
+  getPreferences: () =>
+    call<Partial<DesktopPreferences> | null>("desktop_get_preferences").then(
+      normalizeDesktopPreferences,
+    ),
+  setPreferences: (prefs: DesktopPreferences) =>
+    call<Partial<DesktopPreferences> | null>("desktop_set_preferences", { prefs }).then(
+      normalizeDesktopPreferences,
+    ),
+  setDesktopLogLevel: (level: string) => call<string>("desktop_set_log_level", { level }),
+  saveTextFile: (suggestedName: string, content: string) =>
+    call<string>("desktop_save_text_file", { suggestedName, content }),
 
   snapshot: () => call<CoreSnapshot>("core_snapshot").then(normalizeSnapshot),
   doctor: () => call<DoctorReport>("core_doctor").then(normalizeDoctor),
@@ -244,6 +349,8 @@ export const desktopClient = {
     return call<LogEntry[] | null>("core_logs", payload).then(arr);
   },
   clearLogs: () => call<Record<string, unknown>>("core_clear_logs"),
+  downloadLogFile: (file?: string | null) =>
+    call<string>("core_download_log_file", file ? { file } : undefined),
   desktopLogs: () =>
     call<DesktopLogsSnapshot>("desktop_logs").then((res) => ({
       entries: arr(res?.entries),
@@ -252,10 +359,23 @@ export const desktopClient = {
       ringCount: typeof res?.ringCount === "number" ? res.ringCount : 0,
       ringCap: typeof res?.ringCap === "number" ? res.ringCap : 500,
       lastError: typeof res?.lastError === "string" ? res.lastError : undefined,
+      droppedCount: typeof res?.droppedCount === "number" ? res.droppedCount : 0,
     })),
   openLogsFolder: (scope: "core" | "desktop") => call<string>("open_logs_folder", { scope }),
   supportBundle: () => call<Record<string, unknown>>("core_support_bundle"),
+
+  listAudit: (limit?: number | null) =>
+    call<AuditEntry[] | null>(
+      "core_list_audit",
+      typeof limit === "number" ? { limit } : undefined,
+    ).then(arr),
+  listJobs: () => call<JobSnapshot[] | null>("core_list_jobs").then(arr),
+  resetState: () => call<StateResetResponse>("core_reset_state"),
+
   hostsBackups: () => call<HostsBackupInfo[] | null>("core_hosts_backups").then(arr),
+  getHostsBackup: (backupId: string) =>
+    call<HostsBackupDocument>("core_get_hosts_backup", { backupId }),
+  flushHosts: () => call<FlushResult>("core_flush_hosts"),
   hostsRaw: () =>
     call<HostsRawDocument>("core_get_hosts_raw").then((doc) => ({
       path: typeof doc?.path === "string" ? doc.path : "",
@@ -274,28 +394,45 @@ export const desktopClient = {
   restoreBackup: (backupId: string) =>
     call<ApplyOutcome>("core_restore_backup", { backupId }),
 
-  startProbe: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
-    call<JobSnapshot>("core_start_probe", { ruleIds, fresh, withSpeed }),
-  startApply: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
-    call<JobSnapshot>("core_start_apply", { ruleIds, fresh, withSpeed }),
-  startPreview: (fresh = false, withSpeed = false, ruleIds?: string[]) =>
-    call<JobSnapshot>("core_start_preview", { ruleIds, fresh, withSpeed }),
+  startProbe: (fresh = false, withSpeed = false, ruleIds?: string[], force?: boolean) =>
+    call<JobSnapshot>("core_start_probe", buildProbeArgs(fresh, withSpeed, ruleIds, force)),
+  startApply: (fresh = false, withSpeed = false, ruleIds?: string[], force?: boolean) =>
+    call<JobSnapshot>("core_start_apply", buildProbeArgs(fresh, withSpeed, ruleIds, force)),
+  startPreview: (fresh = false, withSpeed = false, ruleIds?: string[], force?: boolean) =>
+    call<JobSnapshot>("core_start_preview", buildProbeArgs(fresh, withSpeed, ruleIds, force)),
   commitPreview: (planId: string) =>
     call<ApplyOutcome>("core_commit_preview", { planId }),
-  restoreHosts: (fromBackup = false) =>
-    call<ApplyOutcome>("core_restore_hosts", { fromBackup }),
+  restoreHosts: (fromBackup = false, restoreInitial?: boolean) => {
+    const args: Record<string, unknown> = { fromBackup };
+    if (restoreInitial === true) args.restoreInitial = true;
+    return call<ApplyOutcome>("core_restore_hosts", args);
+  },
   startHealth: () => call<JobSnapshot>("core_start_health"),
   startResolvers: (domain?: string) => call<JobSnapshot>("core_start_resolvers", { domain }),
+  resolveDns: (domain: string, fresh?: boolean) => {
+    const args: Record<string, unknown> = { domain };
+    if (typeof fresh === "boolean") args.fresh = fresh;
+    return call<DNSResolveResponse>("core_resolve_dns", args).then((res) => ({
+      domain: res?.domain ?? domain,
+      ips: arr(res?.ips),
+      systemFallback: Boolean(res?.systemFallback),
+      stats: arr(res?.stats),
+      durationMs: typeof res?.durationMs === "number" ? res.durationMs : 0,
+    }));
+  },
+  clearDnsCache: () => call<{ cleared: boolean }>("core_clear_dns_cache"),
   cancelJob: (jobId: string) => call<JobSnapshot>("core_cancel_job", { jobId }),
 
-  upsertRule: (rule: Rule) => call("core_upsert_rule", { rule }),
+  upsertRule: (rule: Rule) => call<RulesResponse>("core_upsert_rule", { rule }),
   patchRule: (id: string, patch: Record<string, unknown>) =>
-    call("core_patch_rule", { id, patch }),
-  deleteRule: (id: string) => call("core_delete_rule", { id }),
+    call<RulesResponse>("core_patch_rule", { id, patch }),
+  deleteRule: (id: string) => call<RulesResponse>("core_delete_rule", { id }),
+  resetRule: (id: string) => call<RulesResponse>("core_reset_rule", { id }),
+  resetBuiltinRules: () => call<RulesResponse>("core_reset_builtin_rules"),
   toggleGroup: (group: string, enabled: boolean) =>
     call("core_toggle_group", { group, enabled }),
   importRules: (opts: RuleImportOptions) =>
-    call("core_import_rules", {
+    call<RuleImportResponse>("core_import_rules", {
       content: opts.content,
       url: opts.url,
       expectedSha256: opts.expectedSha256,
@@ -308,6 +445,20 @@ export const desktopClient = {
 
   proxyAction: (action: "start" | "stop" | "restart") =>
     call("core_proxy_action", { action }),
+  proxyUpstreams: () =>
+    call<ProxyUpstreamsResponse>("core_proxy_upstreams").then((res) => ({
+      upstreams:
+        res?.upstreams && typeof res.upstreams === "object"
+          ? Object.fromEntries(
+              Object.entries(res.upstreams).map(([host, ips]) => [host, arr(ips)]),
+            )
+          : {},
+    })),
+  proxySniCache: () =>
+    call<ProxySNICacheResponse>("core_proxy_sni_cache").then((res) => ({
+      entries: arr(res?.entries),
+    })),
+  downloadCaCert: () => call<string>("core_download_ca_cert"),
   caAction: (action: "init" | "install" | "remove") => call("core_ca_action", { action }),
   caRotate: (reinstallTrust = true) => call("core_ca_rotate", { reinstallTrust }),
   redirectAction: (action: "install" | "remove") =>
@@ -324,25 +475,52 @@ export const desktopClient = {
 
   upsertSubscription: (subscription: Subscription) =>
     call("core_upsert_subscription", { subscription }),
-  patchSubscription: (id: string, patch: Record<string, unknown>) =>
+  patchSubscription: (id: string, patch: SubscriptionPatch | Record<string, unknown>) =>
     call("core_patch_subscription", { id, patch }),
   deleteSubscription: (id: string, removeRules = true) =>
     call("core_delete_subscription", { id, removeRules }),
   previewSubscription: (id: string) =>
     call<SubscriptionPreviewResult>("core_preview_subscription", { id }),
-  syncSubscription: (id: string, force = false, apply = false) =>
-    call<SubscriptionSyncResult>("core_sync_subscription", { id, force, apply }),
-  syncAllSubscriptions: (force = false, apply = false) =>
-    call<SubscriptionSyncResult[] | null>("core_sync_all_subscriptions", { force, apply }).then(
-      arr,
-    ),
-  ipUpdateAction: (action: "start" | "stop" | "run") =>
-    call<IPAutoUpdateStatus>("core_ip_update_action", { action }),
-  speedTestAction: ((action: "start" | "stop" | "run") =>
-    call<SpeedTestScheduleStatus | JobSnapshot>("core_speed_test_action", { action })) as {
-    (action: "run"): Promise<JobSnapshot>;
+  syncSubscription: (id: string, force = false, apply = false, asyncJob?: boolean) => {
+    const args: Record<string, unknown> = { id, force, apply };
+    if (typeof asyncJob === "boolean") args.asyncJob = asyncJob;
+    return call<SubscriptionSyncResult | JobSnapshot>("core_sync_subscription", args);
+  },
+  syncAllSubscriptions: (force = false, apply = false, asyncJob?: boolean) => {
+    const args: Record<string, unknown> = { force, apply };
+    if (typeof asyncJob === "boolean") args.asyncJob = asyncJob;
+    return call<SubscriptionSyncResult[] | JobSnapshot | null>(
+      "core_sync_all_subscriptions",
+      args,
+    ).then((res) => {
+      if (res && !Array.isArray(res) && typeof (res as JobSnapshot).jobId === "string") {
+        return res as JobSnapshot;
+      }
+      return arr(res as SubscriptionSyncResult[] | null);
+    });
+  },
+  ipUpdateAction: (action: "start" | "stop" | "run", asyncJob?: boolean) => {
+    const args: Record<string, unknown> = { action };
+    if (action === "run" && typeof asyncJob === "boolean") args.asyncJob = asyncJob;
+    return call<IPAutoUpdateStatus | JobSnapshot>("core_ip_update_action", args);
+  },
+  speedTestAction: ((
+    action: "start" | "stop" | "run",
+    payload?: SpeedTestRunRequest | Record<string, unknown> | null,
+  ) => {
+    const args: Record<string, unknown> = { action };
+    if (payload) args.payload = payload;
+    return call<SpeedTestScheduleStatus | JobSnapshot>("core_speed_test_action", args);
+  }) as {
+    (
+      action: "run",
+      payload?: SpeedTestRunRequest | Record<string, unknown> | null,
+    ): Promise<JobSnapshot>;
     (action: "start" | "stop"): Promise<SpeedTestScheduleStatus>;
-    (action: "start" | "stop" | "run"): Promise<SpeedTestScheduleStatus | JobSnapshot>;
+    (
+      action: "start" | "stop" | "run",
+      payload?: SpeedTestRunRequest | Record<string, unknown> | null,
+    ): Promise<SpeedTestScheduleStatus | JobSnapshot>;
   },
 
   onCoreEvent: async (cb: (event: Record<string, unknown>) => void): Promise<UnlistenFn> => {
@@ -355,13 +533,23 @@ export const desktopClient = {
       cb(ev.payload.connected),
     );
   },
-  onTrayError: async (cb: (message: string) => void): Promise<UnlistenFn> => {
+  onTrayError: async (cb: (event: TrayErrorEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
-    return listen<{ message?: string; error?: string } | string>("tray-error", (ev) => {
-      const p = ev.payload;
-      if (typeof p === "string") cb(p);
-      else cb(p?.message || p?.error || "Tray action failed");
-    });
+    return listen<{ action?: string; message?: string; error?: string; hidden?: boolean } | string>(
+      "tray-error",
+      (ev) => {
+        const p = ev.payload;
+        if (typeof p === "string") {
+          cb({ action: "tray", message: p, hidden: false });
+        } else {
+          cb({
+            action: p?.action || "tray",
+            message: p?.message || p?.error || "Tray action failed",
+            hidden: Boolean(p?.hidden),
+          });
+        }
+      },
+    );
   },
   onTrayCertRequired: async (cb: (action: string) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
@@ -371,12 +559,14 @@ export const desktopClient = {
       else cb(p?.action || "optimize");
     });
   },
-  checkDesktopUpdate: () => call<UpdateCheckResult>("check_desktop_update"),
+  checkDesktopUpdate: () =>
+    call<UpdateCheckResult>("check_desktop_update").then(normalizeUpdateCheckResult),
   downloadAndInstallUpdate: (expectedVersion?: string, silent = false) =>
     call<UpdateInstallResult>("download_and_install_update", {
       expectedVersion,
       silent,
     }),
+  cancelUpdateDownload: () => call<boolean>("updater_cancel_download"),
   onUpdateProgress: async (cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
     return listen<UpdateProgressEvent>("update-progress", (ev) => cb(ev.payload));

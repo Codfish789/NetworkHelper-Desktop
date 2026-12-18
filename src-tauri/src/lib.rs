@@ -2,13 +2,18 @@ mod commands;
 mod core_client;
 mod i18n;
 mod logging;
+mod prefs;
 mod service_bridge;
 mod tray;
 mod updater;
 
+#[cfg(target_os = "macos")]
+pub use service_bridge::maybe_run_macos_sidecar_watchdog;
+
 use commands::AppState;
 use core_client::CoreClient;
 use service_bridge::ServiceBridge;
+use std::sync::{Arc, RwLock};
 use tauri::{Manager, WindowEvent};
 
 #[cfg(target_os = "windows")]
@@ -31,7 +36,9 @@ fn show_fatal_startup_error(msg: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    logging::init_desktop_logging();
+    let initial_prefs = prefs::load_preferences();
+    let start_minimized = prefs::has_minimized_flag(std::env::args_os());
+    logging::init_desktop_logging_with_level(&initial_prefs.log_level);
 
     #[cfg(target_os = "windows")]
     let elevated_webview_dir = match service_bridge::prepare_elevated_webview_profile() {
@@ -48,7 +55,9 @@ pub fn run() {
                 log_file.display()
             );
             show_fatal_startup_error(&msg);
-            panic!("{}", msg);
+            eprintln!("NetworkHelper Desktop fatal startup error: {}", msg);
+            logging::flush_desktop_logs();
+            std::process::exit(1);
         }
     };
     #[cfg(not(target_os = "windows"))]
@@ -56,6 +65,7 @@ pub fn run() {
 
     let core_client = CoreClient::new();
     let service_bridge = ServiceBridge::new();
+    let prefs_state = Arc::new(RwLock::new(initial_prefs));
 
     let tray_core = core_client.clone();
     let tray_svc = service_bridge.clone();
@@ -64,16 +74,19 @@ pub fn run() {
     let exit_svc = service_bridge.clone();
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !prefs::has_minimized_flag(args.iter()) {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
             }
         }))
         .manage(AppState {
             core: core_client,
             service: service_bridge,
+            prefs: prefs_state,
         })
         .setup(move |app| {
             // Create configured windows programmatically so elevated Windows runs bind WebView2
@@ -84,6 +97,9 @@ pub fn run() {
                 if let Some(ref dir) = elevated_webview_dir {
                     builder = builder.data_directory(dir.clone());
                 }
+                if win_cfg.label == "main" && start_minimized {
+                    builder = builder.visible(false);
+                }
                 builder.build()?;
             }
 
@@ -92,22 +108,42 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Minimize to system tray on close so persistent Core & Tray remain accessible.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+                let close_to_tray = window
+                    .try_state::<AppState>()
+                    .map(|s| {
+                        s.prefs
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .close_to_tray
+                    })
+                    .unwrap_or(true);
+                if close_to_tray {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::set_ui_locale,
+            commands::desktop_get_preferences,
+            commands::desktop_set_preferences,
+            commands::desktop_set_log_level,
+            commands::desktop_save_text_file,
             commands::core_snapshot,
             commands::core_doctor,
             commands::core_logs,
             commands::core_clear_logs,
+            commands::core_download_log_file,
+            commands::core_list_audit,
+            commands::core_list_jobs,
+            commands::core_reset_state,
             commands::desktop_logs,
             commands::open_logs_folder,
             commands::core_support_bundle,
             commands::core_hosts_backups,
+            commands::core_get_hosts_backup,
+            commands::core_flush_hosts,
             commands::core_get_hosts_raw,
             commands::core_save_hosts_raw,
             commands::core_restore_backup,
@@ -122,11 +158,18 @@ pub fn run() {
             commands::core_upsert_rule,
             commands::core_patch_rule,
             commands::core_delete_rule,
+            commands::core_reset_rule,
+            commands::core_reset_builtin_rules,
             commands::core_toggle_group,
             commands::core_import_rules,
             commands::core_export_rules,
             commands::core_patch_config,
             commands::core_proxy_action,
+            commands::core_proxy_upstreams,
+            commands::core_proxy_sni_cache,
+            commands::core_resolve_dns,
+            commands::core_clear_dns_cache,
+            commands::core_download_ca_cert,
             commands::core_ca_action,
             commands::core_ca_rotate,
             commands::core_redirect_action,
@@ -143,6 +186,7 @@ pub fn run() {
             commands::ensure_engine_ready,
             commands::check_desktop_update,
             commands::download_and_install_update,
+            commands::updater_cancel_download,
         ])
         .build(tauri::generate_context!())
         .expect("error building NetworkHelper Desktop");
@@ -151,6 +195,7 @@ pub fn run() {
         if let tauri::RunEvent::Exit = event {
             // Ensure any user sidecar child exits cleanly even when closed via OS shutdown or Cmd+Q.
             let _ = tauri::async_runtime::block_on(exit_svc.stop_user_sidecar_graceful(&exit_core));
+            logging::flush_desktop_logs();
         }
     });
 }

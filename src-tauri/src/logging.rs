@@ -1,3 +1,7 @@
+pub use networkhelper_service_protocol::log_util::{
+    format_unix_millis, format_utc_compact_stamp, format_utc_timestamp, is_sensitive_field_key,
+    sanitize_log_text, scrub_secrets,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -6,18 +10,22 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 pub const DESKTOP_LOG_RING_CAP: usize = 500;
 pub const DESKTOP_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 pub const DESKTOP_LOG_MAX_BACKUPS: usize = 3;
 pub const DESKTOP_LOG_FILE_NAME: &str = "desktop.log";
+pub const DESKTOP_LOG_CHANNEL_CAP: usize = 2048;
 pub const MAX_CORE_LOG_EXPORTS: usize = 5;
 const ROTATE_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -44,402 +52,8 @@ pub struct DesktopLogsSnapshot {
     pub ring_cap: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-/// Returns true when a structured log field key represents sensitive credentials or tokens.
-pub fn is_sensitive_field_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "secret_configured"
-            | "secretconfigured"
-            | "secret_source"
-            | "secretsource"
-            | "public_key"
-            | "publickey"
-            | "ed25519_public_key"
-            | "ed25519publickey"
-    ) {
-        return false;
-    }
-    const SENSITIVE_TERMS: &[&str] = &[
-        "secret", "token", "auth", "password", "passwd", "key", "ticket", "cookie",
-    ];
-    SENSITIVE_TERMS.iter().any(|term| lower.contains(term))
-}
-
-/// Escapes CR/LF, ESC (`\x1b`), and other ASCII control characters to prevent log forging
-/// and terminal ANSI escape sequence injection.
-pub fn sanitize_log_text(input: &str) -> String {
-    if !input
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0x1b || b == 0x7f || (b < 0x20 && b != b'\t'))
-    {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len() + 16);
-    for ch in input.chars() {
-        match ch {
-            '\r' => out.push_str("\\r"),
-            '\n' => out.push_str("\\n"),
-            '\x1b' => out.push_str("\\x1b"),
-            '\t' => out.push('\t'),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                let _ = write!(&mut out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Redacts `Bearer <token>`, `Basic <b64>`, JSON & Debug-escaped JSON sensitive values,
-/// query/kv tokens (`secret=`, `token=`, `ticket=`, `password=`, `authorization=`),
-/// and Rust Debug struct fields (`secret: Some("...")`) before storing or persisting logs.
-pub fn scrub_secrets(input: &str) -> String {
-    let s1 = scrub_auth_scheme_tokens(input, b"bearer");
-    let s2 = scrub_auth_scheme_tokens(&s1, b"basic");
-    let s3 = scrub_json_secret_values(&s2, false);
-    let s4 = scrub_json_secret_values(&s3, true);
-    let s5 = scrub_debug_struct_secret_fields(&s4);
-    scrub_kv_secret_values(&s5)
-}
-
-fn scrub_auth_scheme_tokens(input: &str, scheme: &[u8]) -> String {
-    let bytes = input.as_bytes();
-    let slen = scheme.len();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-
-    while i + slen < bytes.len() {
-        let prev_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-        if prev_boundary
-            && bytes[i..i + slen].eq_ignore_ascii_case(scheme)
-            && matches!(bytes[i + slen], b' ' | b'\t')
-        {
-            let mut ws_end = i + slen;
-            while ws_end < bytes.len() && matches!(bytes[ws_end], b' ' | b'\t') {
-                ws_end += 1;
-            }
-            let mut tok_end = ws_end;
-            while tok_end < bytes.len() {
-                let b = bytes[tok_end];
-                if b.is_ascii_whitespace()
-                    || matches!(
-                        b,
-                        b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\\' | b'&'
-                    )
-                {
-                    break;
-                }
-                tok_end += 1;
-            }
-            if tok_end > ws_end {
-                out.push_str(&input[copy_from..ws_end]);
-                out.push_str("[REDACTED]");
-                copy_from = tok_end;
-                i = tok_end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if copy_from == 0 {
-        return input.to_string();
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-const SENSITIVE_VALUE_KEYS: &[&[u8]] = &[
-    b"secret",
-    b"token",
-    b"password",
-    b"passwd",
-    b"authorization",
-    b"ticket",
-    b"cookie",
-    b"apikey",
-    b"api_key",
-    b"accesstoken",
-    b"access_token",
-    b"refreshtoken",
-    b"refresh_token",
-    b"bearertoken",
-    b"bearer_token",
-    b"controlsecret",
-    b"control_secret",
-    b"privatekey",
-    b"private_key",
-    b"clientsecret",
-    b"client_secret",
-    b"authtoken",
-    b"auth_token",
-    b"sessiontoken",
-    b"session_token",
-];
-
-fn scrub_json_secret_values(input: &str, debug_escaped: bool) -> String {
-    let bytes = input.as_bytes();
-    let q: &[u8] = if debug_escaped { b"\\\"" } else { b"\"" };
-    let qlen = q.len();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-
-    while i + qlen * 2 < bytes.len() {
-        if bytes[i..].starts_with(q) {
-            let key_start = i + qlen;
-            let mut matched_key_end = None;
-            for &key in SENSITIVE_VALUE_KEYS {
-                let after_key = key_start + key.len();
-                if after_key + qlen <= bytes.len()
-                    && bytes[key_start..after_key].eq_ignore_ascii_case(key)
-                    && bytes[after_key..after_key + qlen] == *q
-                {
-                    matched_key_end = Some(after_key + qlen);
-                    break;
-                }
-            }
-            if let Some(mut j) = matched_key_end {
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b':' {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if j + qlen <= bytes.len() && bytes[j..j + qlen] == *q {
-                        let val_start = j + qlen;
-                        let mut val_end = val_start;
-                        if debug_escaped {
-                            while val_end < bytes.len() {
-                                if bytes[val_end..].starts_with(b"\\\\") {
-                                    val_end += 2;
-                                    continue;
-                                }
-                                if bytes[val_end..].starts_with(b"\\\"") {
-                                    break;
-                                }
-                                val_end += 1;
-                            }
-                        } else {
-                            let mut escaped = false;
-                            while val_end < bytes.len() {
-                                let b = bytes[val_end];
-                                if escaped {
-                                    escaped = false;
-                                } else if b == b'\\' {
-                                    escaped = true;
-                                } else if b == b'"' {
-                                    break;
-                                }
-                                val_end += 1;
-                            }
-                        }
-                        if val_end > val_start {
-                            out.push_str(&input[copy_from..val_start]);
-                            out.push_str("[REDACTED]");
-                            copy_from = val_end;
-                            i = val_end.saturating_add(qlen).min(bytes.len());
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if copy_from == 0 {
-        return input.to_string();
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-fn scrub_debug_struct_secret_fields(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-
-    while i < bytes.len() {
-        let prev_boundary =
-            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if prev_boundary {
-            let mut matched_end = None;
-            for &key in SENSITIVE_VALUE_KEYS {
-                let end = i + key.len();
-                if end < bytes.len() && bytes[i..end].eq_ignore_ascii_case(key) {
-                    matched_end = Some(end);
-                    break;
-                }
-            }
-            if let Some(mut j) = matched_end {
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b':' {
-                    j += 1;
-                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    if j + 5 <= bytes.len() && &bytes[j..j + 5] == b"Some(" {
-                        j += 5;
-                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                            j += 1;
-                        }
-                    }
-                    if j < bytes.len() && bytes[j] == b'"' {
-                        let val_start = j + 1;
-                        let mut val_end = val_start;
-                        let mut escaped = false;
-                        while val_end < bytes.len() {
-                            let b = bytes[val_end];
-                            if escaped {
-                                escaped = false;
-                            } else if b == b'\\' {
-                                escaped = true;
-                            } else if b == b'"' {
-                                break;
-                            }
-                            val_end += 1;
-                        }
-                        if val_end > val_start {
-                            out.push_str(&input[copy_from..val_start]);
-                            out.push_str("[REDACTED]");
-                            copy_from = val_end;
-                            i = val_end.saturating_add(1).min(bytes.len());
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if copy_from == 0 {
-        return input.to_string();
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-fn scrub_kv_secret_values(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    let mut copy_from = 0usize;
-
-    while i < bytes.len() {
-        let prev_boundary =
-            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        if prev_boundary {
-            let mut matched_eq = None;
-            for &key in SENSITIVE_VALUE_KEYS {
-                let end = i + key.len();
-                if end < bytes.len()
-                    && bytes[i..end].eq_ignore_ascii_case(key)
-                    && bytes[end] == b'='
-                {
-                    matched_eq = Some(end + 1);
-                    break;
-                }
-            }
-            if let Some(val_start) = matched_eq {
-                if val_start < bytes.len() {
-                    if matches!(bytes[val_start], b'"' | b'\'') {
-                        let quote = bytes[val_start];
-                        let inner_start = val_start + 1;
-                        let mut val_end = inner_start;
-                        let mut escaped = false;
-                        while val_end < bytes.len() {
-                            let b = bytes[val_end];
-                            if escaped {
-                                escaped = false;
-                            } else if b == b'\\' {
-                                escaped = true;
-                            } else if b == quote {
-                                break;
-                            }
-                            val_end += 1;
-                        }
-                        if val_end > inner_start {
-                            out.push_str(&input[copy_from..inner_start]);
-                            out.push_str("[REDACTED]");
-                            copy_from = val_end;
-                            i = val_end.saturating_add(1).min(bytes.len());
-                            continue;
-                        }
-                    } else {
-                        let mut val_end = val_start;
-                        while val_end < bytes.len() {
-                            let b = bytes[val_end];
-                            if b.is_ascii_whitespace()
-                                || matches!(
-                                    b,
-                                    b'&' | b';' | b',' | b'"' | b'\'' | b')' | b']' | b'}' | b'#'
-                                )
-                            {
-                                break;
-                            }
-                            val_end += 1;
-                        }
-                        if val_end > val_start {
-                            out.push_str(&input[copy_from..val_start]);
-                            out.push_str("[REDACTED]");
-                            copy_from = val_end;
-                            i = val_end;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if copy_from == 0 {
-        return input.to_string();
-    }
-    out.push_str(&input[copy_from..]);
-    out
-}
-
-/// Formats a `SystemTime` as a UTC RFC 3339 timestamp with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
-pub fn format_utc_timestamp(now: SystemTime) -> String {
-    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    format_unix_millis(dur.as_secs(), dur.subsec_millis())
-}
-
-fn format_unix_millis(secs: u64, millis: u32) -> String {
-    let days = (secs / 86_400) as i64;
-    let secs_of_day = secs % 86_400;
-    let hour = secs_of_day / 3_600;
-    let min = (secs_of_day % 3_600) / 60;
-    let sec = secs_of_day % 60;
-
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year, m, d, hour, min, sec, millis
-    )
+    #[serde(default)]
+    pub dropped_count: u64,
 }
 
 /// Rejects Windows UNC (`\\server\share`, `\\?\UNC\...`, `//server/share`) and DeviceNS (`\\.\...`)
@@ -496,7 +110,7 @@ pub fn reject_unsafe_path_prefix(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_abs_env_dir(var: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_abs_env_dir(var: &str) -> Option<PathBuf> {
     let raw = std::env::var(var).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
@@ -513,7 +127,7 @@ fn resolve_abs_env_dir(var: &str) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn unix_passwd_home_dir() -> Option<PathBuf> {
+pub(crate) fn unix_passwd_home_dir() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
@@ -614,13 +228,6 @@ pub fn desktop_app_local_data_dir() -> PathBuf {
     }
 }
 
-/// Formats a `SystemTime` as a filename-safe compact UTC timestamp (`YYYYMMDDTHHMMSSmmmZ`).
-pub fn format_utc_compact_stamp(now: SystemTime) -> String {
-    let dur = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let rfc = format_unix_millis(dur.as_secs(), dur.subsec_millis());
-    rfc.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
-}
-
 /// Resolves the Desktop persistent logs directory for the given elevation state:
 /// - Elevated Windows: admin-private `C:\ProgramData\NetworkHelper\desktop-logs`
 /// - Standard / Unix:  `<local_data_dir>/NetworkHelper Desktop/logs`
@@ -717,12 +324,18 @@ pub fn fallback_user_core_data_dir() -> PathBuf {
 }
 
 /// Returns the known NetworkHelper-Core data directories across system, env-override, and user locations.
+/// When running privileged (elevated on Windows or root on Unix), restricts discovery strictly to the
+/// system data directory so ambient user-owned directories are never consulted.
 pub fn known_core_data_dirs() -> Vec<PathBuf> {
+    let sys_dir = networkhelper_service_protocol::default_system_data_dir();
+    if !is_unprivileged_desktop_process() {
+        return vec![sys_dir];
+    }
     let mut dirs = Vec::new();
     if let Some(env_dir) = resolve_abs_env_dir("NETWORKHELPER_DATA_DIR") {
         dirs.push(env_dir);
     }
-    dirs.push(networkhelper_service_protocol::default_system_data_dir());
+    dirs.push(sys_dir);
 
     #[cfg(target_os = "windows")]
     {
@@ -756,220 +369,34 @@ pub fn known_core_data_dirs() -> Vec<PathBuf> {
 
 #[cfg(target_os = "windows")]
 mod fs_sec {
-    use std::ffi::OsStr;
+    pub use networkhelper_service_protocol::fs_util::{
+        harden_owner_only_path as harden_owner_only_acl, is_allowed_macos_root_symlink,
+        is_reparse_point_if_exists, strip_verbatim_prefix,
+        verify_existing_safe_regular_file as verify_existing_regular_non_hardlink_opt,
+        verify_no_reparse_ancestors,
+    };
     use std::fs::{File, OpenOptions};
-    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
-        SE_FILE_OBJECT,
-    };
-    use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    };
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetFileAttributesW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES,
-        OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
 
-    fn to_wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    pub fn is_reparse_point_if_exists(path: &Path) -> Result<bool, String> {
-        let wide = to_wide_null(path.as_os_str());
-        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
-        if attrs == INVALID_FILE_ATTRIBUTES {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-                return Ok(false);
-            }
-            return Err(format!(
-                "GetFileAttributesW({}) failed with Win32 error {}",
-                path.display(),
-                err
-            ));
-        }
-        Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-    }
-
-    pub fn verify_no_reparse_ancestors(path: &Path) -> Result<(), String> {
-        for anc in path.ancestors() {
-            if anc.parent().is_none() {
-                break;
-            }
-            if is_reparse_point_if_exists(anc)? {
-                return Err(format!(
-                    "refusing reparse point / junction in log path chain: {}",
-                    anc.display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub fn verify_existing_regular_non_hardlink(path: &Path) -> Result<(), String> {
-        let wide = to_wide_null(path.as_os_str());
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                0,
-            )
-        };
-        if raw == 0 || raw == INVALID_HANDLE_VALUE {
-            return Err(format!(
-                "CreateFileW({}) failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
-        unsafe { CloseHandle(raw) };
-        if ok == 0 {
-            return Err(format!(
-                "GetFileInformationByHandle({}) failed: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(format!("refusing reparse point backup {}", path.display()));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err(format!(
-                "refusing directory at backup slot {}",
-                path.display()
-            ));
-        }
-        if info.nNumberOfLinks > 1 {
-            return Err(format!(
-                "refusing hardlinked backup slot {} (links={})",
-                path.display(),
-                info.nNumberOfLinks
-            ));
-        }
-        Ok(())
-    }
-
-    fn current_user_sid_string() -> Option<String> {
-        let s = networkhelper_service_protocol::win_hardening::current_user_sid_string()?;
-        if s.starts_with("S-1-")
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
-        {
-            Some(s)
-        } else {
-            None
-        }
-    }
-
-    fn build_owner_only_sddl(is_dir: bool) -> Option<String> {
-        let sid = current_user_sid_string()?;
-        Some(if is_dir {
-            if sid == "S-1-5-18" || sid == "S-1-5-32-544" {
-                "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string()
-            } else {
-                format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})", sid)
-            }
-        } else if sid == "S-1-5-18" || sid == "S-1-5-32-544" {
-            "D:P(A;;FA;;;SY)(A;;FA;;;BA)".to_string()
-        } else {
-            format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", sid)
-        })
-    }
-
-    /// Best-effort owner-only protected DACL applied DIRECTLY onto an already-open verified handle.
     fn harden_owner_only_acl_on_handle(handle: HANDLE, is_dir: bool) {
-        let Some(sddl) = build_owner_only_sddl(is_dir) else {
-            return;
-        };
-        let wide_sddl = to_wide_null(OsStr::new(&sddl));
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let ok_sd = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        };
-        if ok_sd != 0 && !sd.is_null() {
-            let mut present = 0i32;
-            let mut dacl: *mut ACL = null_mut();
-            let mut defaulted = 0i32;
-            let ok_dacl =
-                unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
-            if ok_dacl != 0 && present != 0 && !dacl.is_null() {
-                let rc = unsafe {
-                    SetSecurityInfo(
-                        handle,
-                        SE_FILE_OBJECT,
-                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                        null_mut(),
-                        null_mut(),
-                        dacl,
-                        null_mut(),
-                    )
-                };
-                let _ = rc == ERROR_SUCCESS;
-            }
-            unsafe { LocalFree(sd as HLOCAL) };
+        if let Some(sddl) =
+            networkhelper_service_protocol::fs_util::build_windows_owner_only_sddl(is_dir)
+        {
+            let _ = networkhelper_service_protocol::win_hardening::apply_sddl_on_handle(
+                handle,
+                &sddl,
+                false,
+                "owner-only",
+            );
         }
-    }
-
-    pub fn is_allowed_macos_root_symlink(
-        _cur: &Path,
-        _target: &Path,
-        _meta: &std::fs::Metadata,
-    ) -> bool {
-        false
-    }
-
-    /// Best-effort owner-only protected DACL (`SYSTEM`, `Administrators`, current user) on Desktop log dirs.
-    pub fn harden_owner_only_acl(path: &Path, is_dir: bool) {
-        let wide_path = to_wide_null(path.as_os_str());
-        let flags = if is_dir {
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
-        } else {
-            FILE_FLAG_OPEN_REPARSE_POINT
-        };
-        let handle = unsafe {
-            CreateFileW(
-                wide_path.as_ptr(),
-                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                null(),
-                OPEN_EXISTING,
-                flags,
-                0,
-            )
-        };
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
-            return;
-        }
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok_info = unsafe { GetFileInformationByHandle(handle, &mut info) };
-        if ok_info != 0 && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
-            harden_owner_only_acl_on_handle(handle, is_dir);
-        }
-        unsafe { CloseHandle(handle) };
     }
 
     pub fn open_log_file_append(path: &Path) -> Result<(File, u64), String> {
@@ -1143,122 +570,20 @@ mod fs_sec {
         }
         Ok(file)
     }
-
-    pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-        let s = path.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{}", rest));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-        path.to_path_buf()
-    }
 }
 
 #[cfg(unix)]
 mod fs_sec {
-    use std::ffi::CString;
+    pub use networkhelper_service_protocol::fs_util::{
+        harden_owner_only_path as harden_owner_only_acl, is_allowed_macos_root_symlink,
+        is_reparse_point_if_exists, strip_verbatim_prefix,
+        verify_existing_safe_regular_file as verify_existing_regular_non_hardlink_opt,
+        verify_no_reparse_ancestors,
+    };
     use std::fs::{File, OpenOptions};
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
-    use std::path::{Path, PathBuf};
-
-    pub fn is_reparse_point_if_exists(path: &Path) -> Result<bool, String> {
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => Ok(meta.file_type().is_symlink()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(format!("stat {}: {}", path.display(), e)),
-        }
-    }
-
-    pub fn is_allowed_macos_root_symlink(
-        cur: &Path,
-        target: &Path,
-        meta: &std::fs::Metadata,
-    ) -> bool {
-        cfg!(target_os = "macos") && meta.uid() == 0 && cur != target
-    }
-
-    pub fn verify_no_reparse_ancestors(path: &Path) -> Result<(), String> {
-        for anc in path.ancestors() {
-            if anc.as_os_str().is_empty() {
-                break;
-            }
-            match std::fs::symlink_metadata(anc) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        // On macOS, root-owned OS compatibility symlinks (/var -> /private/var) are expected in system/temp paths.
-                        if !is_allowed_macos_root_symlink(anc, path, &meta) {
-                            return Err(format!(
-                                "refusing symlink in log path chain: {}",
-                                anc.display()
-                            ));
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("stat ancestor {}: {}", anc.display(), e)),
-            }
-        }
-        Ok(())
-    }
-
-    pub fn verify_existing_regular_non_hardlink(path: &Path) -> Result<(), String> {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("stat backup slot {}: {}", path.display(), e))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlink or non-regular file at backup slot {}",
-                path.display()
-            ));
-        }
-        if meta.nlink() > 1 {
-            return Err(format!(
-                "refusing hardlinked backup slot {} (links={})",
-                path.display(),
-                meta.nlink()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Applies `0700` / `0600` strictly via an `O_NOFOLLOW`-verified file descriptor (never follows
-    /// symlinks and rejects hardlinked regular files).
-    pub fn harden_owner_only_acl(path: &Path, is_dir: bool) {
-        let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
-            return;
-        };
-        let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        if is_dir {
-            flags |= libc::O_DIRECTORY;
-        } else {
-            flags |= libc::O_NONBLOCK;
-        }
-        let fd = unsafe { libc::open(cstr.as_ptr(), flags) };
-        if fd < 0 {
-            return;
-        }
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } == 0 {
-            let kind = st.st_mode & libc::S_IFMT;
-            let safe = if is_dir {
-                kind == libc::S_IFDIR
-            } else {
-                kind == libc::S_IFREG && st.st_nlink <= 1
-            };
-            if safe {
-                let mode: libc::mode_t = if is_dir { 0o700 } else { 0o600 };
-                unsafe {
-                    let _ = libc::fchmod(fd, mode);
-                }
-            }
-        }
-        unsafe {
-            libc::close(fd);
-        }
-    }
+    use std::path::Path;
 
     pub fn open_log_file_append(path: &Path) -> Result<(File, u64), String> {
         verify_no_reparse_ancestors(path)?;
@@ -1311,16 +636,55 @@ mod fs_sec {
         }
         Ok(file)
     }
-
-    pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-        path.to_path_buf()
-    }
 }
 
-/// Best-effort owner-only private directory/file ACL hardening (used by updater staging on Windows).
-#[cfg(target_os = "windows")]
-pub(crate) fn harden_user_private_path(path: &Path, is_dir: bool) {
-    fs_sec::harden_owner_only_acl(path, is_dir);
+/// Ensures `dir` exists as a real non-reparse/non-symlink directory with owner-only private ACLs.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    ensure_private_log_dir(dir)
+}
+
+/// Ensures `dir` exists as a real non-reparse/non-symlink directory without altering ACLs of
+/// existing shared user directories such as `Downloads`.
+pub(crate) fn ensure_safe_dir_no_acl_change(dir: &Path) -> Result<(), String> {
+    reject_unsafe_path_prefix(dir)?;
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "refusing non-absolute or traversal directory: {}",
+            dir.display()
+        ));
+    }
+    fs_sec::verify_no_reparse_ancestors(dir)?;
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        cur.push(comp);
+        if cur.parent().is_none() {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || fs_sec::is_reparse_point_if_exists(&cur)? {
+                    if fs_sec::is_allowed_macos_root_symlink(&cur, dir, &meta)
+                        && std::fs::metadata(&cur).map(|m| m.is_dir()).unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    return Err(format!(
+                        "refusing symlink/reparse directory component {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!("expected directory at {}", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|ce| format!("create dir {}: {}", cur.display(), ce))?;
+            }
+            Err(e) => return Err(format!("stat {}: {}", cur.display(), e)),
+        }
+    }
+    Ok(())
 }
 
 fn ensure_private_log_dir(dir: &Path) -> Result<(), String> {
@@ -1437,22 +801,7 @@ impl RotatingLogFile {
     /// rejecting symlinks, reparse points, directories, and hardlinks (`nNumberOfLinks > 1` / `nlink > 1`).
     /// Returns `Ok(true)` if the slot exists as a safe regular file, `Ok(false)` if absent.
     fn verify_safe_backup_slot(path: &Path) -> Result<bool, String> {
-        if fs_sec::is_reparse_point_if_exists(path)? {
-            return Err(format!("refusing reparse point backup {}", path.display()));
-        }
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("stat backup slot {}: {}", path.display(), e)),
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!(
-                "refusing symlink or non-regular file at backup slot {}",
-                path.display()
-            ));
-        }
-        fs_sec::verify_existing_regular_non_hardlink(path)?;
-        Ok(true)
+        fs_sec::verify_existing_regular_non_hardlink_opt(path)
     }
 
     fn rotate(&mut self) -> Result<(), String> {
@@ -1668,7 +1017,137 @@ impl DesktopLogStore {
             ring_count: self.entries.len(),
             ring_cap: self.cap,
             last_error: sink_err.or_else(|| self.init_error.clone()),
+            dropped_count: 0,
         }
+    }
+}
+
+enum LogWriteMsg {
+    Line(String),
+    Flush(SyncSender<()>),
+}
+
+struct AsyncLogWriterStats {
+    file_path: Option<String>,
+    file_size: AtomicU64,
+    pending_dropped: AtomicU64,
+    total_dropped: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+struct AsyncLogWriter {
+    tx: SyncSender<LogWriteMsg>,
+    stats: Arc<AsyncLogWriterStats>,
+}
+
+impl AsyncLogWriter {
+    fn spawn(
+        cap: usize,
+        mut sink: Option<RotatingLogFile>,
+        init_error: Option<String>,
+        write_stderr: bool,
+    ) -> Self {
+        let (file_path, initial_size) = match &sink {
+            Some(s) => (
+                Some(s.file_path().to_string_lossy().to_string()),
+                s.current_size(),
+            ),
+            None => (None, 0),
+        };
+        let stats = Arc::new(AsyncLogWriterStats {
+            file_path,
+            file_size: AtomicU64::new(initial_size),
+            pending_dropped: AtomicU64::new(0),
+            total_dropped: AtomicU64::new(0),
+            last_error: Mutex::new(init_error),
+        });
+        let (tx, rx) = mpsc::sync_channel::<LogWriteMsg>(cap.max(1));
+        let worker_stats = Arc::clone(&stats);
+        let spawn_res = std::thread::Builder::new()
+            .name("nh-desktop-log-writer".into())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let dropped = worker_stats.pending_dropped.swap(0, Ordering::Relaxed);
+                    if dropped > 0 {
+                        let notice = format!(
+                            "{} [WARN] logging: dropped {} log line(s) because disk writer queue was full\n",
+                            format_utc_timestamp(SystemTime::now()),
+                            dropped
+                        );
+                        if write_stderr {
+                            let _ = std::io::stderr().write_all(notice.as_bytes());
+                        }
+                        if let Some(ref mut s) = sink {
+                            let _ = s.write_line(&notice);
+                            worker_stats
+                                .file_size
+                                .store(s.current_size(), Ordering::Relaxed);
+                        }
+                    }
+                    match msg {
+                        LogWriteMsg::Line(line) => {
+                            if write_stderr {
+                                // Emit ONLY the scrubbed, CRLF/ANSI-escaped line to stderr.
+                                let _ = std::io::stderr().write_all(line.as_bytes());
+                            }
+                            if let Some(ref mut s) = sink {
+                                let res = s.write_line(&line);
+                                worker_stats
+                                    .file_size
+                                    .store(s.current_size(), Ordering::Relaxed);
+                                if let Ok(mut err_guard) = worker_stats.last_error.lock() {
+                                    *err_guard = res
+                                        .err()
+                                        .or_else(|| s.last_error().map(|e| e.to_string()));
+                                }
+                            }
+                        }
+                        LogWriteMsg::Flush(ack) => {
+                            let _ = ack.try_send(());
+                        }
+                    }
+                }
+            });
+        if let Err(err) = spawn_res {
+            if let Ok(mut err_guard) = stats.last_error.lock() {
+                *err_guard = Some(format!(
+                    "failed to spawn desktop log writer thread: {}",
+                    err
+                ));
+            }
+        }
+        Self { tx, stats }
+    }
+
+    fn enqueue(&self, line: String) {
+        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) =
+            self.tx.try_send(LogWriteMsg::Line(line))
+        {
+            self.stats.pending_dropped.fetch_add(1, Ordering::Relaxed);
+            self.stats.total_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self, timeout: Duration) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.try_send(LogWriteMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(timeout);
+        }
+    }
+
+    fn snapshot_meta(&self) -> (Option<String>, u64, Option<String>, u64) {
+        let last_error = self
+            .stats
+            .last_error
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(None);
+        (
+            self.stats.file_path.clone(),
+            self.stats.file_size.load(Ordering::Relaxed),
+            last_error,
+            self.stats.total_dropped.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1694,9 +1173,15 @@ fn format_log_line(entry: &DesktopLogEntry) -> String {
 }
 
 static GLOBAL_STORE: OnceLock<Mutex<DesktopLogStore>> = OnceLock::new();
+static GLOBAL_WRITER: OnceLock<AsyncLogWriter> = OnceLock::new();
+static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
 
 fn global_store() -> &'static Mutex<DesktopLogStore> {
-    GLOBAL_STORE.get_or_init(|| {
+    GLOBAL_STORE.get_or_init(|| Mutex::new(DesktopLogStore::new(DESKTOP_LOG_RING_CAP, None, None)))
+}
+
+fn global_writer() -> &'static AsyncLogWriter {
+    GLOBAL_WRITER.get_or_init(|| {
         let dir = desktop_logs_dir();
         match RotatingLogFile::open(
             dir,
@@ -1704,18 +1189,46 @@ fn global_store() -> &'static Mutex<DesktopLogStore> {
             DESKTOP_LOG_MAX_BYTES,
             DESKTOP_LOG_MAX_BACKUPS,
         ) {
-            Ok(sink) => Mutex::new(DesktopLogStore::new(DESKTOP_LOG_RING_CAP, Some(sink), None)),
-            Err(err) => Mutex::new(DesktopLogStore::new(DESKTOP_LOG_RING_CAP, None, Some(err))),
+            Ok(sink) => AsyncLogWriter::spawn(DESKTOP_LOG_CHANNEL_CAP, Some(sink), None, true),
+            Err(err) => AsyncLogWriter::spawn(DESKTOP_LOG_CHANNEL_CAP, None, Some(err), true),
         }
     })
 }
 
+/// Best-effort flush of queued desktop log lines before process exit.
+#[allow(dead_code)]
+pub fn flush_desktop_logs() {
+    if let Some(writer) = GLOBAL_WRITER.get() {
+        writer.flush(Duration::from_millis(500));
+    }
+}
+
+/// Normalizes a desktop log level to `"debug"`, `"info"`, `"warn"`, or `"error"`.
+pub fn normalize_log_level(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "debug" => Ok("debug"),
+        "info" => Ok("info"),
+        "warn" | "warning" => Ok("warn"),
+        "error" => Ok("error"),
+        other => Err(format!(
+            "unsupported log level '{}' (expected debug, info, warn, or error)",
+            other
+        )),
+    }
+}
+
 /// Returns the current Desktop in-memory log ring and rotating log file metadata.
 pub fn desktop_logs_snapshot() -> DesktopLogsSnapshot {
-    match global_store().lock() {
+    let mut snap = match global_store().lock() {
         Ok(guard) => guard.snapshot(),
         Err(poisoned) => poisoned.into_inner().snapshot(),
-    }
+    };
+    let (file_path, file_size, last_error, dropped_count) = global_writer().snapshot_meta();
+    snap.file_path = file_path;
+    snap.file_size = file_size;
+    snap.last_error = last_error;
+    snap.dropped_count = dropped_count;
+    snap
 }
 
 struct EventFieldVisitor {
@@ -1823,21 +1336,40 @@ impl<S: Subscriber> Layer<S> for DesktopLogLayer {
             }
             Err(_) => return,
         };
-        // Emit ONLY the scrubbed, CRLF/ANSI-escaped line to stderr (never raw unscrubbed events).
-        let _ = std::io::stderr().write_all(formatted_line.as_bytes());
+        // Offload stderr and rotating disk persistence to the bounded background writer thread
+        // so slow disk I/O or rotation never blocks Tokio workers.
+        global_writer().enqueue(formatted_line);
     }
 }
 
-/// Initializes Desktop tracing with scrubbed stderr output plus the bounded in-memory ring & rotating file sink.
-pub fn init_desktop_logging() {
-    // Eagerly initialize the rotating sink so startup events are persisted immediately.
+/// Initializes Desktop tracing with a reloadable log-level filter, in-memory ring, and
+/// background-threaded rotating file + scrubbed stderr sink.
+pub fn init_desktop_logging_with_level(default_level: &str) {
+    // Eagerly initialize the ring and rotating writer so startup events are persisted immediately.
     let _ = global_store();
+    let _ = global_writer();
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let fallback = normalize_log_level(default_level).unwrap_or("info");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(fallback));
+    let (reload_layer, handle) = reload::Layer::new(filter);
+    let _ = RELOAD_HANDLE.set(handle);
     let _ = tracing_subscriber::registry()
-        .with(filter)
+        .with(reload_layer)
         .with(DesktopLogLayer)
         .try_init();
+}
+
+/// Updates the active Desktop tracing log level at runtime.
+pub fn set_desktop_log_level(level: &str) -> Result<String, String> {
+    let normalized = normalize_log_level(level)?;
+    let filter = EnvFilter::try_new(normalized)
+        .map_err(|e| format!("invalid log filter '{}': {}", normalized, e))?;
+    if let Some(handle) = RELOAD_HANDLE.get() {
+        handle
+            .reload(filter)
+            .map_err(|e| format!("failed to reload desktop log level: {}", e))?;
+    }
+    Ok(normalized.to_string())
 }
 
 fn is_forbidden_os_system_dir(path: &Path) -> bool {
@@ -2318,7 +1850,7 @@ fn resolve_windows_explorer_path() -> PathBuf {
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-fn resolve_linux_xdg_open_bin() -> &'static str {
+pub(crate) fn resolve_linux_xdg_open_bin() -> &'static str {
     if Path::new("/usr/bin/xdg-open").is_file() {
         "/usr/bin/xdg-open"
     } else if Path::new("/bin/xdg-open").is_file() {
@@ -2817,5 +2349,55 @@ mod tests {
             desktop_app_local_data_dir_unix_from(true, None, None, None, tmp.clone(), 502),
             tmp.join("NetworkHelper Desktop-502")
         );
+    }
+
+    #[test]
+    fn normalize_log_level_accepts_known_levels_and_rejects_invalid() {
+        assert_eq!(normalize_log_level("DEBUG").unwrap(), "debug");
+        assert_eq!(normalize_log_level(" info ").unwrap(), "info");
+        assert_eq!(normalize_log_level("warn").unwrap(), "warn");
+        assert_eq!(normalize_log_level("WARNING").unwrap(), "warn");
+        assert_eq!(normalize_log_level("Error").unwrap(), "error");
+        assert!(normalize_log_level("trace").is_err());
+        assert!(normalize_log_level("verbose").is_err());
+        assert!(normalize_log_level("").is_err());
+    }
+
+    #[test]
+    fn async_log_writer_persists_lines_and_counts_drops_when_disconnected() {
+        let root = temp_test_dir("async-writer");
+        let logs_dir = root.join("logs");
+        let sink =
+            RotatingLogFile::open(logs_dir.clone(), "desktop.log", 4096, 2).expect("open sink");
+        let writer = AsyncLogWriter::spawn(16, Some(sink), None, false);
+        writer.enqueue("2026-12-06T00:00:00.000Z [INFO] test: hello async\n".into());
+        writer.enqueue("2026-12-06T00:00:00.001Z [WARN] test: second line\n".into());
+        writer.flush(Duration::from_secs(2));
+
+        let (path, size, last_err, dropped) = writer.snapshot_meta();
+        assert!(path.is_some());
+        assert!(size > 0);
+        assert!(last_err.is_none());
+        assert_eq!(dropped, 0);
+        let body = std::fs::read_to_string(logs_dir.join("desktop.log")).unwrap();
+        assert!(body.contains("hello async"));
+        assert!(body.contains("second line"));
+
+        // Verify full bounded channel increments dropped counter without blocking.
+        let (tx, _rx) = mpsc::sync_channel::<LogWriteMsg>(1);
+        let stats = Arc::new(AsyncLogWriterStats {
+            file_path: None,
+            file_size: AtomicU64::new(0),
+            pending_dropped: AtomicU64::new(0),
+            total_dropped: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        });
+        let full_writer = AsyncLogWriter { tx, stats };
+        full_writer.enqueue("line-1\n".into());
+        full_writer.enqueue("line-2\n".into());
+        full_writer.enqueue("line-3\n".into());
+        assert_eq!(full_writer.snapshot_meta().3, 2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

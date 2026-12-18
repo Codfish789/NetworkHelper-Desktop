@@ -2259,13 +2259,13 @@ dependencies = [
  "libc",
  "networkhelper-service-protocol",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2298,6 +2298,7 @@ dependencies = [
 name = "networkhelper-service-protocol"
 version = "1.5.7"
 dependencies = [
+ "libc",
  "serde",
  "windows-sys 0.52.0",
 ]

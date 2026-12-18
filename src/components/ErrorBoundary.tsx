@@ -28,7 +28,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               <h2 className="text-[15px] font-semibold">
                 {translate(locale, "error.renderTitle")}
               </h2>
-              <p className="mt-1.5 text-[12px] text-[var(--muted)] font-mono break-words">
+              <p className="mt-1.5 text-[12px] text-[var(--muted)] font-mono break-words select-text">
                 {message}
               </p>
             </div>

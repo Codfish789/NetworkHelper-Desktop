@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+pub mod fs_util;
+pub mod http_util;
+pub mod log_util;
+#[cfg(unix)]
+pub mod unix_hardening;
 #[cfg(target_os = "windows")]
 pub mod win_hardening;
 
@@ -227,6 +232,13 @@ pub fn windows_roaming_app_data_dir() -> Option<PathBuf> {
     query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
 }
 
+/// Resolves the current user's Downloads directory via Win32 `SHGetKnownFolderPath`
+/// (`FOLDERID_Downloads`).
+#[cfg(target_os = "windows")]
+pub fn windows_downloads_dir() -> Option<PathBuf> {
+    query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
 /// Root/Administrator-owned read-only installation directory for pinned service & core binaries.
 pub fn default_install_bin_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -344,6 +356,15 @@ pub fn default_elevated_desktop_logs_dir() -> PathBuf {
     windows_program_data_dir()
         .join("NetworkHelper")
         .join("desktop-logs")
+}
+
+/// Admin-private Desktop preferences directory used when Desktop runs elevated on Windows
+/// (`C:\ProgramData\NetworkHelper\desktop`).
+#[cfg(target_os = "windows")]
+pub fn default_elevated_desktop_config_dir() -> PathBuf {
+    windows_program_data_dir()
+        .join("NetworkHelper")
+        .join("desktop")
 }
 
 /// Root/Administrator-owned service state directory containing service-manifest.json.

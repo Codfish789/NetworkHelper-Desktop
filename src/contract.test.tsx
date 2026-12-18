@@ -259,7 +259,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("switch", { name: "Auto-Optimize Schedule" }));
+    await user.click(screen.getByRole("switch", { name: "Auto-start" }));
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     expect(saveButtons[0]).toBeEnabled();
     await user.click(saveButtons[0]);
@@ -551,7 +551,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           report: {
             action: "apply",
             success: false,
-            hostsError: "hosts file is read-only",
+            hostsCommitted: false,
+            warnings: ["hosts file is read-only"],
           },
         },
       });
@@ -768,7 +769,9 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         expect.objectContaining({ expectedDigest: "sha256:fresh-digest-2" }),
       );
     });
-    expect(await screen.findByRole("alert")).toHaveTextContent(/hosts syntax error on line 3/);
+    expect(
+      await within(screen.getByRole("main")).findByRole("alert"),
+    ).toHaveTextContent(/hosts syntax error on line 3/);
     expect((editor as HTMLTextAreaElement).value).toContain("bad broken.host");
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
   });
@@ -986,8 +989,10 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("open_logs_folder", { scope: "core" });
     });
 
-    // 4. Clear -> core_clear_logs
+    // 4. Clear -> confirmation dialog -> core_clear_logs
     await user.click(screen.getByRole("button", { name: "Clear" }));
+    const clearDialog = await screen.findByRole("dialog");
+    await user.click(within(clearDialog).getByRole("button", { name: "Clear" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_clear_logs", undefined);
       expect(screen.queryByText("Structured probe trace")).not.toBeInTheDocument();
@@ -1150,7 +1155,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     let restoreOutcome: Record<string, unknown> = {
       action: "restore",
       success: false,
-      hostsError: "hosts file locked by endpoint policy",
+      hostsCommitted: false,
+      warnings: ["hosts file locked by endpoint policy"],
     };
 
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -1606,6 +1612,10 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
             assetName: "NetworkHelper.Desktop_1.6.0_x64-setup.exe",
             assetSize: 18_874_368,
             sha256: sha,
+            checksumProvided: true,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: true,
             canAutoInstall: true,
             checkedAt: "2026-12-10T10:05:00Z",
             noReleaseYet: false,
@@ -1642,7 +1652,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     );
     expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
     expect(await within(dialog).findByText("v1.6.0 available")).toBeInTheDocument();
-    expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/SHA-256 checksum provided/)).toBeInTheDocument();
     // Release notes render strictly as escaped plain text (no <img> element created)
     expect(within(dialog).getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
     expect(dialog.querySelector("img")).toBeNull();
@@ -1679,9 +1689,12 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         version: "1.6.0",
         assetName: "NetworkHelper.Desktop_1.6.0_x64-setup.exe",
         sha256: sha,
-        installerPath: "C:\\Users\\PC\\AppData\\Local\\NetworkHelper Desktop\\updates\\setup.exe",
+        installerPath: "C:\\Users\\Test\\AppData\\Local\\NetworkHelper Desktop\\updates\\setup.exe",
         launched: true,
         shouldExit: true,
+        checksumVerified: true,
+        signatureVerified: false,
+        reusedCached: false,
       });
     });
     expect(
@@ -1726,6 +1739,10 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
             assetName: "NetworkHelper.Desktop_1.6.0_aarch64.dmg",
             assetSize: 18_000_000,
             sha256: sha,
+            checksumProvided: true,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: true,
             canAutoInstall: true,
             checkedAt: "2026-12-10T10:05:00Z",
             noReleaseYet: false,
@@ -1772,6 +1789,9 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         installerPath: "/tmp/setup.dmg",
         launched: true,
         shouldExit: false,
+        checksumVerified: true,
+        signatureVerified: false,
+        reusedCached: false,
       });
     });
     // When shouldExit is false (macOS/Linux), updateInstalling unlocks cleanly!
@@ -1799,6 +1819,10 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
             currentVersion: "1.5.7",
             latestVersion: "1.5.7",
             updateAvailable: false,
+            checksumProvided: false,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: false,
             canAutoInstall: false,
             checkedAt: "2026-12-10T10:05:00Z",
             noReleaseYet: false,
@@ -2175,7 +2199,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     // 1. Initial inputs come from snapshot.config.scheduler (0 and 300), NOT stale stopped runtime values (123 and 456)
     const refreshInput = screen.getByLabelText("Refresh interval (sec)");
     const healthInput = screen.getByLabelText("Health check interval (sec)");
-    const schedSwitch = screen.getByRole("switch", { name: "Auto-Optimize Schedule" });
+    const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
     expect(refreshInput).toHaveValue(0);
     expect(healthInput).toHaveValue(300);
     expect(schedSwitch).toHaveAttribute("aria-checked", "false");
@@ -2347,7 +2371,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Settings" }));
 
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
-    const schedSwitch = screen.getByRole("switch", { name: "Auto-Optimize Schedule" });
+    const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
     const healthInput = screen.getByLabelText("Health check interval (sec)");
 
     // 1. Toggling autoStart alone while stopped preserves unrelated fields and does NOT start the scheduler
@@ -2536,7 +2560,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       action: "manual",
       success: false,
       hostsCommitted: false,
-      hostsError: "hosts write permission denied",
+      warnings: ["hosts write permission denied"],
     };
     await user.type(editor, "\n9.9.9.9 failed-write.example.com");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -2732,6 +2756,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     // Switch to Logs tab and click manual Clear while the incremental query is still in flight
     await user.click(screen.getByRole("tab", { name: "Logs" }));
     await user.click(screen.getByRole("button", { name: "Clear" }));
+    const confirmDialog = await screen.findByRole("dialog");
+    await user.click(within(confirmDialog).getByRole("button", { name: "Clear" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_clear_logs", undefined);
       expect(screen.queryByText("Hydrated log seq 10")).not.toBeInTheDocument();
@@ -2766,5 +2792,538 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
     expect(screen.queryByText("Stale pre-clear incremental entry")).not.toBeInTheDocument();
     expect(screen.getByText("Live log after manual clear")).toBeInTheDocument();
+  });
+
+  it("delays startup update check until ensure_engine_ready settles, honors autoCheckUpdates=false, and shows serviceUpgradeNeeded banner", async () => {
+    let resolveReady!: (v: unknown) => void;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return new Promise((res) => {
+            resolveReady = res;
+          });
+        case "desktop_get_preferences":
+          return {
+            autostart: false,
+            startMinimized: false,
+            closeToTray: true,
+            autoCheckUpdates: false,
+            logLevel: "info",
+          };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+        case "core_logs":
+          return [];
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("ensure_engine_ready", undefined);
+    });
+    // Must not check for updates before ensure_engine_ready finishes
+    expect(invokeMock).not.toHaveBeenCalledWith("check_desktop_update", undefined);
+
+    await act(async () => {
+      resolveReady({
+        ready: true,
+        mode: "service",
+        actionTaken: "connected_service",
+        serviceReachable: true,
+        serviceUpgradeNeeded: true,
+        detail: "ok",
+      });
+    });
+
+    expect(
+      await screen.findByText(/A newer background helper version is available/i),
+    ).toBeInTheDocument();
+    // Must skip silent startup update check because autoCheckUpdates is false
+    expect(invokeMock).not.toHaveBeenCalledWith("check_desktop_update", undefined);
+
+    // Hidden tray-error should be suppressed while visible tray-error shows a toast
+    act(() => {
+      emitTauri("tray-error", { action: "apply", message: "Hidden tray err", hidden: true });
+      emitTauri("tray-error", { action: "apply", message: "Visible tray err", hidden: false });
+    });
+    expect(await screen.findByText(/Visible tray err/)).toBeInTheDocument();
+    expect(screen.queryByText(/Hidden tray err/)).not.toBeInTheDocument();
+  });
+
+  it("handles UpdateModal signatureVerified, Download & Open Installer, reusedCached, and cancel download", async () => {
+    const user = userEvent.setup();
+    let rejectInstall!: (e: Error) => void;
+    let resolveInstall!: (v: unknown) => void;
+    let installAttempt = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(DEMO_SNAPSHOT);
+        case "core_hosts_backups":
+        case "core_logs":
+          return [];
+        case "check_desktop_update":
+          return {
+            currentVersion: "1.5.7",
+            latestVersion: "1.6.1",
+            updateAvailable: true,
+            assetName: "NetworkHelper-1.6.1.dmg",
+            assetSize: 20_000_000,
+            sha256: "a".repeat(64),
+            checksumProvided: true,
+            checksumVerified: true,
+            signatureVerified: true,
+            canDownload: true,
+            canAutoInstall: false,
+            checkedAt: "2026-12-10T10:05:00Z",
+            noReleaseYet: false,
+          };
+        case "download_and_install_update":
+          installAttempt += 1;
+          return new Promise((res, rej) => {
+            resolveInstall = res;
+            rejectInstall = rej;
+          });
+        case "updater_cancel_download":
+          return true;
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    const sidebar = screen.getByRole("complementary");
+    const dlBtn = await within(sidebar).findByRole("button", { name: "Download v1.6.1" });
+    await user.click(dlBtn);
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Signature verified/)).toBeInTheDocument();
+
+    const openBtn = within(dialog).getByRole("button", { name: "Download & Open Installer" });
+    await user.click(openBtn);
+
+    // Cancel during download
+    const cancelBtn = await within(dialog).findByRole("button", { name: "Cancel Download" });
+    await user.click(cancelBtn);
+    expect(invokeMock).toHaveBeenCalledWith("updater_cancel_download", undefined);
+
+    act(() => {
+      emitTauri("update-progress", { stage: "canceled", downloadedBytes: 1000, totalBytes: 20_000_000 });
+    });
+    expect(await within(dialog).findByText("Download canceled")).toBeInTheDocument();
+
+    await act(async () => {
+      rejectInstall(new Error("Update download canceled by user"));
+    });
+    expect(await screen.findByText("Update download canceled")).toBeInTheDocument();
+
+    // Retry and receive reusedCached result
+    await user.click(within(dialog).getByRole("button", { name: "Download & Open Installer" }));
+    expect(installAttempt).toBe(2);
+    await act(async () => {
+      resolveInstall({
+        version: "1.6.1",
+        assetName: "NetworkHelper-1.6.1.dmg",
+        sha256: "a".repeat(64),
+        installerPath: "/tmp/NetworkHelper-1.6.1.dmg",
+        launched: true,
+        shouldExit: false,
+        checksumVerified: true,
+        signatureVerified: true,
+        reusedCached: true,
+      });
+    });
+    expect(await within(dialog).findByText("Reused verified cached installer.")).toBeInTheDocument();
+  });
+
+  it("supports Preview Changes with skipped rules/warnings, rule.probed live updates, and new diagnostics/activity/rules/prefs commands", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.subscriptions = [
+      {
+        id: "sub-1",
+        name: "Community Pack",
+        url: "https://example.com/rules.yaml",
+        enabled: true,
+        updateIntervalSec: 3600,
+        autoApply: false,
+        ruleCount: 2,
+      },
+    ];
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+          return structuredClone(DEMO_BACKUPS);
+        case "core_logs":
+          return [];
+        case "core_start_preview":
+          return {
+            jobId: "prev-1",
+            kind: "preview",
+            status: "running",
+            seq: 1,
+            done: 0,
+            total: 1,
+            startedAt: "2026-12-10T00:00:00Z",
+            updatedAt: "2026-12-10T00:00:00Z",
+          };
+        case "core_preview_subscription":
+          return {
+            subscriptionId: "sub-1",
+            sha256: "deadbeef",
+            incomingRules: 3,
+            addedIds: ["r-new"],
+            updatedIds: ["r-upd"],
+            removedIds: ["r-old"],
+            signatureValid: false,
+            checkedAt: "2026-12-10T00:00:00Z",
+          };
+        case "core_download_ca_cert":
+          return "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+        case "core_download_log_file":
+          return "2026-12-10 INFO hello\n";
+        case "desktop_save_text_file":
+          return "C:\\Downloads\\saved.txt";
+        case "core_resolve_dns":
+          return {
+            domain: "example.com",
+            ips: ["93.184.216.34"],
+            systemFallback: false,
+            stats: [],
+            durationMs: 12,
+          };
+        case "core_clear_dns_cache":
+          return { cleared: true };
+        case "core_proxy_upstreams":
+          return { upstreams: { "github.com": ["140.82.121.4"] } };
+        case "core_proxy_sni_cache":
+          return { entries: [{ host: "github.com", mode: "fragment", expiresAt: "2026-12-10T01:00:00Z" }] };
+        case "core_flush_hosts":
+          return { status: "ok", attempts: 1, successes: 1 };
+        case "core_get_hosts_backup":
+          return {
+            id: DEMO_BACKUPS[0].id,
+            createdAt: DEMO_BACKUPS[0].createdAt,
+            sizeBytes: 32,
+            content: "140.82.121.4 github.com\n",
+          };
+        case "core_restore_hosts":
+          return { action: "restore", success: true, hostsCommitted: true };
+        case "core_reset_state":
+          return { reset: true, backupPath: "state.json.bak" };
+        case "core_list_audit":
+          return [
+            {
+              timestamp: "2026-12-10T00:00:00Z",
+              action: "hosts.apply",
+              actor: "desktop",
+              outcome: "ok",
+              detail: "entries=4",
+            },
+          ];
+        case "core_list_jobs":
+          return [
+            {
+              jobId: "job-hist-1",
+              kind: "probe",
+              status: "completed",
+              seq: 2,
+              done: 2,
+              total: 2,
+              startedAt: "2026-12-10T00:00:00Z",
+              updatedAt: "2026-12-10T00:00:01Z",
+              completedAt: "2026-12-10T00:00:01Z",
+            },
+          ];
+        case "desktop_set_preferences":
+          return {
+            autostart: true,
+            startMinimized: false,
+            closeToTray: true,
+            autoCheckUpdates: true,
+            logLevel: "info",
+          };
+        case "desktop_set_log_level":
+          return "debug";
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    const previewBtn = await screen.findByRole("button", { name: "Preview Changes" });
+    await user.click(previewBtn);
+    expect(invokeMock).toHaveBeenCalledWith("core_start_preview", {
+      ruleIds: undefined,
+      fresh: false,
+      withSpeed: false,
+    });
+
+    act(() => {
+      emitTauri("core-event", {
+        type: "job.completed",
+        payload: {
+          jobId: "prev-1",
+          kind: "preview",
+          source: "desktop",
+          status: "completed",
+          seq: 2,
+          done: 1,
+          total: 1,
+          startedAt: "2026-12-10T00:00:00Z",
+          updatedAt: "2026-12-10T00:00:01Z",
+          report: {
+            planId: "plan-skip-1",
+            createdAt: "2026-12-10T00:00:01Z",
+            expiresAt: "2026-12-10T00:05:01Z",
+            mode: "ip",
+            modes: snap.modes,
+            configVersion: 12,
+            rulesVersion: 8,
+            hostsDigest: "sha256:x",
+            consumed: false,
+            entries: [],
+            changes: [{ action: "add", domain: "github.com", newIp: "140.82.121.4" }],
+            results: [],
+            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
+            skippedNoCandidate: 1,
+            skippedRules: ["discord-voice"],
+            warnings: ["Candidate count dropped >50%; pass force=true to apply."],
+          },
+        },
+      });
+    });
+
+    const previewDialog = await screen.findByRole("dialog");
+    expect(within(previewDialog).getByText(/1 rule\(s\) skipped/i)).toBeInTheDocument();
+    expect(within(previewDialog).getByText("discord-voice")).toBeInTheDocument();
+    expect(within(previewDialog).getByText(/dropped >50%/i)).toBeInTheDocument();
+    expect(within(previewDialog).getByRole("button", { name: "Force Apply" })).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Rules reset & Subscriptions contract
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: /Reset to default GitHub Core/i }));
+    expect(invokeMock).toHaveBeenCalledWith("core_reset_rule", { id: "github-core" });
+    await user.click(screen.getByRole("button", { name: "Reset Built-ins" }));
+    const resetDialog = await screen.findByRole("dialog");
+    await user.click(within(resetDialog).getByRole("button", { name: "Reset Built-ins" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_reset_builtin_rules", undefined);
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    // Default sync sends force: false
+    await user.click(screen.getByRole("button", { name: "Sync" }));
+    expect(invokeMock).toHaveBeenCalledWith("core_sync_subscription", {
+      id: "sub-1",
+      force: false,
+      apply: false,
+    });
+    // Preview with invalid signature blocks Sync & Apply Now and displays added/updated/removed IDs
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    const subPrevDialog = await screen.findByRole("dialog");
+    expect(within(subPrevDialog).getByText("r-new")).toBeInTheDocument();
+    expect(within(subPrevDialog).getByText(/Signature verification failed/i)).toBeInTheDocument();
+    expect(within(subPrevDialog).getByRole("button", { name: "Sync & Apply Now" })).toBeDisabled();
+    await user.keyboard("{Escape}");
+
+    // Edit subscription validates invalid interval (30) and accepts 0 (manual only)
+    await user.click(screen.getByRole("button", { name: "Edit Community Pack" }));
+    const editDialog = await screen.findByRole("dialog");
+    const intervalInput = within(editDialog).getByLabelText("Sync interval (sec)");
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "30");
+    await user.click(within(editDialog).getByRole("button", { name: "Save" }));
+    expect(within(editDialog).getByRole("alert")).toHaveTextContent(/60 and 2592000/);
+    await user.clear(intervalInput);
+    await user.type(intervalInput, "0");
+    await user.click(within(editDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_patch_subscription",
+        expect.objectContaining({
+          id: "sub-1",
+          patch: expect.objectContaining({ updateIntervalSec: 0 }),
+        }),
+      );
+    });
+
+    // Delete with Keep imported rules checked -> removeRules: false
+    await user.click(screen.getByRole("button", { name: "Delete Community Pack" }));
+    const delDialog = await screen.findByRole("dialog");
+    await user.click(within(delDialog).getByRole("checkbox", { name: "Keep imported rules" }));
+    await user.click(within(delDialog).getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_delete_subscription", {
+        id: "sub-1",
+        removeRules: false,
+      });
+    });
+
+    // Proxy download CA PEM
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: "Download PEM" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_download_ca_cert", undefined);
+      expect(invokeMock).toHaveBeenCalledWith(
+        "desktop_save_text_file",
+        expect.objectContaining({ suggestedName: "networkhelper-root-ca.pem" }),
+      );
+    });
+
+    // Activity: rule.probed live update, DNS resolve, proxy diagnostics, flush, backup preview, restore initial, reset state, audit, jobs, download log
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    act(() => {
+      emitTauri("core-event", {
+        type: "rule.probed",
+        payload: {
+          ruleId: "live-rule",
+          ruleName: "Live Probed Rule",
+          status: "no_candidate",
+          reason: "All candidates timed out",
+          selections: [],
+        },
+      });
+    });
+    expect(await screen.findByText("Live Probed Rule")).toBeInTheDocument();
+    expect(screen.getByText("All candidates timed out")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Flush DNS" }));
+    expect(invokeMock).toHaveBeenCalledWith("core_flush_hosts", undefined);
+
+    await user.click(screen.getByRole("button", { name: "Clear DNS Cache" }));
+    expect(invokeMock).toHaveBeenCalledWith("core_clear_dns_cache", undefined);
+
+    await user.type(
+      screen.getByPlaceholderText(/Enter domain to resolve/i),
+      "example.com",
+    );
+    await user.click(screen.getByRole("button", { name: "Resolve" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_resolve_dns", {
+        domain: "example.com",
+        fresh: true,
+      });
+      expect(screen.getByText("93.184.216.34")).toBeInTheDocument();
+    });
+
+    const diagRefreshBtns = screen.getAllByRole("button", { name: "Refresh" });
+    await user.click(diagRefreshBtns[diagRefreshBtns.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_proxy_upstreams", undefined);
+      expect(invokeMock).toHaveBeenCalledWith("core_proxy_sni_cache", undefined);
+    });
+
+    const backupPreviewBtns = screen.getAllByRole("button", { name: /Preview/i });
+    await user.click(backupPreviewBtns[0]);
+    const bakDialog = await screen.findByRole("dialog");
+    expect(within(bakDialog).getByText(/140\.82\.121\.4 github\.com/)).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("core_get_hosts_backup", {
+      backupId: DEMO_BACKUPS[0].id,
+    });
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "Restore Initial Hosts" }));
+    const initDialog = await screen.findByRole("dialog");
+    await user.click(within(initDialog).getByRole("button", { name: "Restore" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_restore_hosts", {
+        fromBackup: false,
+        restoreInitial: true,
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: "Reset State" }));
+    const resetStateDialog = await screen.findByRole("dialog");
+    await user.click(within(resetStateDialog).getByRole("button", { name: "Reset State" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_reset_state", undefined);
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(screen.getByRole("button", { name: "Download Log File" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_download_log_file", undefined);
+    });
+
+    await user.click(screen.getByRole("tab", { name: "Audit" }));
+    expect(await screen.findByText("hosts.apply")).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("core_list_audit", { limit: 200 });
+
+    await user.click(screen.getByRole("tab", { name: "Jobs" }));
+    expect(await screen.findByText(/job-hist-1/)).toBeInTheDocument();
+    expect(invokeMock).toHaveBeenCalledWith("core_list_jobs", undefined);
+
+    // Settings: Desktop prefs, no redundant start/stop after saving speed test / IP update, and dirty nav guard
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("switch", { name: "Launch on sign-in" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "desktop_set_preferences",
+        expect.objectContaining({
+          prefs: expect.objectContaining({ autostart: true }),
+        }),
+      );
+    });
+    await user.selectOptions(screen.getByLabelText("Desktop log level"), "debug");
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_set_log_level", { level: "debug" });
+    });
+
+    // Toggle enabled on speed test & IP auto-update and save: Core auto-reconfigures, so no redundant start/stop calls
+    const speedSwitch = screen.getByRole("switch", { name: "Scheduled Speed Test" });
+    await user.click(speedSwitch);
+    const saveBtns = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveBtns[1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_patch_config",
+        expect.objectContaining({
+          patch: expect.objectContaining({ speedTestSchedule: { enabled: false } }),
+        }),
+      );
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_speed_test_action", { action: "start" });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_speed_test_action", { action: "stop" });
+
+    const ipSwitch = screen.getByRole("switch", { name: "Edge IP Auto-Update" });
+    await user.click(ipSwitch);
+    await user.click(saveBtns[2]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "core_patch_config",
+        expect.objectContaining({
+          patch: expect.objectContaining({ ipAutoUpdate: { enabled: false } }),
+        }),
+      );
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_ip_update_action", { action: "start" });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_ip_update_action", { action: "stop" });
+
+    // Dirty navigation guard
+    await user.click(screen.getByRole("switch", { name: "Auto-start" }));
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    const navDialog = await screen.findByRole("dialog");
+    expect(within(navDialog).getByText("Discard unsaved changes?")).toBeInTheDocument();
+    await user.click(within(navDialog).getByRole("button", { name: "Discard & Leave" }));
+    expect(await screen.findByRole("button", { name: "Preview Changes" })).toBeInTheDocument();
   });
 });

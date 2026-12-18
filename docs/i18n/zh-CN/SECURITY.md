@@ -5,7 +5,7 @@
 ## 安全架构与边界
 
 - **最小权限执行（`asInvoker`）与提权隔离**：桌面端默认以非特权身份运行（Windows 为 `asInvoker`，Linux/macOS 为非 root 用户），并通过经操作系统认证的本地 IPC 将特权操作（系统 Hosts 更新、根证书信任管理以及本地 SNI 代理绑定）委派给内置的 `LocalSystem`/`root` 级 `NetworkHelperService`。WebView 强制执行最小权限能力清单（`src-tauri/capabilities/default.json`，仅允许事件监听）及加固的内容安全策略（`object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`）。如果用户在 Windows 上显式以管理员身份（"Run as administrator"）启动桌面端，应用会将 WebView2 浏览器配置按用户隔离至 `C:\ProgramData\NetworkHelper-WebView\<user_sid>`（父目录 `C:\ProgramData\NetworkHelper-WebView` 由 `SY`/`BA` 所有并启用 `SE_DACL_PROTECTED`，仅向 AppContainer 授予非继承的 `FX` 遍历权限；各用户配置目录由 `SY`/`BA` 所有并启用 `SE_DACL_PROTECTED`，仅向 AppContainer `AC`/`S-1-15-2-2` 授予不含 `WRITE_DAC`/`WRITE_OWNER` 的 Modify/RWXD 权限——不包含中等完整性 `{user_sid}`——且每次启动均执行无修改的子树重解析点/联接点/符号链接校验），同时将提权桌面端日志路由至仅管理员可访问的 `C:\ProgramData\NetworkHelper\desktop-logs`、将提权更新暂存路由至 `C:\ProgramData\NetworkHelper\updates`，保持 `C:\ProgramData\NetworkHelper`（`core`、`service`、`desktop-logs`、`updates`）严格仅限 `SY`/`BA` 访问，并将任何提权回退侧车严格限制为 `--mode service --data-dir <ProgramData\NetworkHelper\core>`。
-- **经校验的软件更新**：更新检查与自动安装程序下载严格硬编码为官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）并强制使用 HTTPS，配合明确的 GitHub 主机白名单（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）、受限重定向跳数、200 MiB 体积上限、非重解析点/非硬链接的本地暂存目录（Windows 提权运行时使用仅管理员可访问的 `C:\ProgramData\NetworkHelper\updates`，且 `.part` 文件启用独占共享模式），在启动任何安装程序前直接于只读锁定句柄（`FILE_SHARE_READ`）上依据官方 `SHA256SUMS*.txt` 执行失败即中止的常量时间 SHA-256 校验并在整个 `ShellExecuteW` 调用期间保持该句柄打开，同时将启动工作目录固定为 `%SystemRoot%\System32`。
+- **经校验的软件更新**：更新检查与自动安装程序下载严格硬编码为官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）并强制使用 HTTPS，配合明确的 GitHub 主机白名单（`api.github.com`、`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`）、受限重定向跳数、200 MiB 体积上限、非重解析点/非硬链接的本地暂存目录（Windows 提权运行时使用仅管理员可访问的 `C:\ProgramData\NetworkHelper\updates`，且 `.part` 文件启用独占共享模式）、过期安装包自动清理、已校验缓存安装包复用、下载取消支持；在启动任何安装程序前直接于只读锁定句柄（`FILE_SHARE_READ`）上依据官方 `SHA256SUMS*.txt` 执行失败即中止的常量时间 SHA-256 校验并在整个 `ShellExecuteW` 调用期间保持该句柄打开；当构建期固定了 `NH_UPDATE_PUBKEY`（32 字节十六进制或 Base64 公钥）且发布流程通过 `secrets.RELEASE_SIGNING_KEY`（`openssl pkeyutl -sign -rawin`）签名时，还会对 `SHA256SUMS*.txt.sig` 执行失败即中止的 Ed25519 签名验证；同时将启动工作目录固定为 `%SystemRoot%\System32`。
 - **每台计算机安装程序与整洁生命周期**：
   - Windows 安装程序以 `perMachine` 模式安装至 `%ProgramFiles%`，防止非特权中等完整性进程在提权前篡改内置侧车二进制。
   - 原生操作系统安装程序（Windows NSIS `NSIS_HOOK_POSTINSTALL` / `NSIS_HOOK_PREUNINSTALL`、Linux `.deb`/`.rpm` `postinst` / `prerm`）在安装或升级时自动部署内置的 `networkhelper-service` 与 `networkhelper-core`，并在卸载软件包时彻底清理 `networkhelper-service`，不遗留孤立的 `SYSTEM`/`root` 守护进程。
@@ -26,7 +26,7 @@
 
 ## 已知传递依赖安全公告
 
-- **`glib 0.18.5`（`GHSA-wrw7-89jp-8q8g` / `RUSTSEC-2024-0429`，仅限 Linux）**：由最新稳定版 Tauri 2（`tauri 2.12.7`）经其 Linux GTK3 技术栈（`gtk 0.18.2`、`webkit2gtk 2.0.2`、`tao`、`wry`、`tray-icon`）传递引入。该不安全性仅涉及 `glib::VariantStrIter`，而 `NetworkHelper-Desktop` 与 Tauri 均未调用该接口，且 CI 中的 `cargo audit` 检查可顺利通过。待稳定版 Tauri 3.x 迁离 `gtk 0.18` 后，该问题将自动消除。
+- **当前无未解决公告（`tauri 2.13.0` / `glib 0.22.11`）**：此前跟踪的仅限 Linux 传递依赖公告 **`glib 0.18.5`（`GHSA-wrw7-89jp-8q8g` / `RUSTSEC-2024-0429`）** 已通过升级至 `tauri 2.13.0`（`glib 0.22.11`、`gtk 0.19.0`、`webkit2gtk 3.1.0`、`tao 0.38.0`、`wry 0.58.2`、`tray-icon 0.27.0`）得到解决。`Cargo.lock` 中已不再包含 `glib 0.18.5`，且 CI 与发布工作流均会运行 `cargo audit`。
 
 ## 报告安全漏洞
 

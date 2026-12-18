@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 /// Metadata about an authenticated local IPC peer process for defense-in-depth logging
@@ -20,53 +19,11 @@ pub fn strict_peer_exe_enforcement_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Returns true if a single path component belongs to the NetworkHelper namespace
-/// (e.g., `NetworkHelper`, `networkhelper`, `networkhelper-core`, `networkhelper-service`).
-pub fn is_networkhelper_owned_component(comp: &OsStr) -> bool {
-    let lower = comp.to_string_lossy().to_ascii_lowercase();
-    lower.starts_with("networkhelper")
-}
-
-/// Returns true if `path` lies at or beneath a `NetworkHelper*` directory component.
-#[allow(dead_code)]
-pub fn is_networkhelper_owned_path(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        Component::Normal(name) => is_networkhelper_owned_component(name),
-        _ => false,
-    })
-}
-
-/// Computes the ordered parent-to-child list of directory segments that belong to NetworkHelper
-/// (starting at the first `NetworkHelper*` component, plus any newly created directories and the leaf)
-/// so ownership reclamation and protected DACLs/permissions harden every owned parent directory.
 #[cfg(test)]
-pub fn owned_hardening_segments(path: &Path, created_segments: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = Vec::new();
-    let mut current = PathBuf::new();
-    let mut inside_owned_tree = false;
-
-    for comp in path.components() {
-        current.push(comp);
-        if current.parent().is_none() {
-            continue;
-        }
-        if let Component::Normal(name) = comp {
-            if is_networkhelper_owned_component(name) {
-                inside_owned_tree = true;
-            }
-        }
-        if (inside_owned_tree || created_segments.iter().any(|c| c == &current))
-            && !out.iter().any(|existing| existing == &current)
-        {
-            out.push(current.clone());
-        }
-    }
-
-    if path.parent().is_some() && !out.iter().any(|existing| existing == path) {
-        out.push(path.to_path_buf());
-    }
-    out
-}
+pub use networkhelper_service_protocol::owned_hardening_segments;
+pub use networkhelper_service_protocol::{
+    is_networkhelper_owned_component, is_networkhelper_owned_path,
+};
 
 /// Evaluates whether a local IPC peer executable resides inside a known privileged/installed
 /// NetworkHelper directory (used for defense-in-depth audit logging and opt-in strict enforcement).
@@ -958,7 +915,7 @@ pub mod unix_sec {
     use super::{apply_unix_metadata_if_drifted, is_trusted_peer_executable, PeerProcessInfo};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::io::RawFd;
     use std::path::{Path, PathBuf};
 
@@ -974,9 +931,9 @@ pub mod unix_sec {
         }
     }
 
-    pub fn current_euid() -> u32 {
-        unsafe { libc::geteuid() }
-    }
+    pub use networkhelper_service_protocol::unix_hardening::{
+        current_euid, verify_root_write_protected,
+    };
 
     /// Thread-safe primary GID lookup using `getpwuid_r` (avoids MT-unsafe `getpwuid`).
     pub fn primary_gid_for_uid(uid: u32) -> Option<u32> {
@@ -1266,73 +1223,6 @@ pub mod unix_sec {
                 gid,
                 std::io::Error::last_os_error()
             ));
-        }
-        Ok(())
-    }
-
-    /// Verifies that `path` and its ancestor directory chain are non-symlink, not group/world writable,
-    /// and owned by root when euid == 0.
-    pub fn verify_root_write_protected(path: &Path) -> Result<(), String> {
-        let euid = current_euid();
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|e| format!("stat {}: {}", path.display(), e))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing symlink path {}", path.display()));
-        }
-        let mode = meta.mode();
-        if (mode & 0o022) != 0 {
-            return Err(format!(
-                "path {} has insecure write permissions ({:o})",
-                path.display(),
-                mode & 0o777
-            ));
-        }
-        if euid == 0 && meta.uid() != 0 {
-            return Err(format!(
-                "path {} must be owned by root (found uid={})",
-                path.display(),
-                meta.uid()
-            ));
-        }
-
-        // Walk strict ancestors to block parent directory symlink/rename hijacking.
-        for anc in path.ancestors().skip(1) {
-            if anc.as_os_str().is_empty() {
-                break;
-            }
-            let ameta = std::fs::symlink_metadata(anc)
-                .map_err(|e| format!("stat ancestor {}: {}", anc.display(), e))?;
-            if ameta.file_type().is_symlink() {
-                // On macOS, root-owned OS compatibility symlinks (/var -> /private/var) are permitted
-                // only if owned by root; any non-root symlink in an ancestor is always rejected.
-                if ameta.uid() != 0 || cfg!(not(target_os = "macos")) {
-                    return Err(format!("refusing symlink ancestor {}", anc.display()));
-                }
-                continue;
-            }
-            let amode = ameta.mode();
-            if euid == 0 {
-                if ameta.uid() != 0 {
-                    return Err(format!(
-                        "ancestor {} must be owned by root (found uid={})",
-                        anc.display(),
-                        ameta.uid()
-                    ));
-                }
-                if (amode & 0o022) != 0 {
-                    return Err(format!(
-                        "ancestor {} has insecure write permissions ({:o})",
-                        anc.display(),
-                        amode & 0o777
-                    ));
-                }
-            } else if (amode & 0o022) != 0 && (amode & 0o1000) == 0 {
-                return Err(format!(
-                    "ancestor {} has insecure non-sticky write permissions ({:o})",
-                    anc.display(),
-                    amode & 0o777
-                ));
-            }
         }
         Ok(())
     }
