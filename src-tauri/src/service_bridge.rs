@@ -1045,12 +1045,8 @@ fn detect_locked_appdata_fallback_dir() -> Option<PathBuf> {
     {
         return None;
     }
-    let appdata = std::env::var("APPDATA").ok()?;
-    let trimmed = appdata.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let default_user_dir = PathBuf::from(trimmed).join("networkhelper-core");
+    let appdata = networkhelper_service_protocol::windows_roaming_app_data_dir()?;
+    let default_user_dir = appdata.join("networkhelper-core");
     if has_unreadable_core_files(&default_user_dir) {
         Some(crate::logging::fallback_user_core_data_dir())
     } else {
@@ -1295,6 +1291,402 @@ fn is_privileged_pipe_owner_sid(sid: &str) -> bool {
     sid == "S-1-5-18" || sid == "S-1-5-32-544"
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_endpoint_requires_privileged_peer_with_elevation(
+    endpoint: &str,
+    process_elevated: bool,
+) -> bool {
+    let trimmed = endpoint.trim();
+    if trimmed.eq_ignore_ascii_case(r"\\.\pipe\networkhelper-service")
+        || trimmed.eq_ignore_ascii_case(r"\\.\pipe\networkhelper-core")
+    {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if trimmed.eq_ignore_ascii_case(&default_service_ipc_endpoint()) {
+            return true;
+        }
+        if networkhelper_service_protocol::default_core_ipc_path()
+            .map(|p| trimmed.eq_ignore_ascii_case(&p))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    process_elevated
+}
+
+#[cfg(target_os = "windows")]
+fn windows_endpoint_requires_privileged_peer(endpoint: &str) -> bool {
+    windows_endpoint_requires_privileged_peer_with_elevation(endpoint, is_process_elevated())
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsPipeServerProcessProbe {
+    Inspected {
+        token_user_sid: String,
+        token_owner_sid: Option<String>,
+        is_elevated: bool,
+        in_administrators_group: bool,
+    },
+    AccessDenied,
+    Unavailable(u32),
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn sid_ptr_to_string(psid: *mut std::ffi::c_void) -> Option<String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+
+    if psid.is_null() {
+        return None;
+    }
+    let mut wide_ptr: *mut u16 = null_mut();
+    if ConvertSidToStringSidW(psid, &mut wide_ptr) == 0 || wide_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while *wide_ptr.add(len) != 0 {
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
+    LocalFree(wide_ptr as HLOCAL);
+    Some(s)
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_pipe_server_process(server_pid: u32) -> WindowsPipeServerProcessProbe {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TokenGroups, TokenOwner, TokenUser,
+        SID_AND_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const SE_GROUP_ENABLED: u32 = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY: u32 = 0x0000_0010;
+
+    unsafe {
+        let proc_handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid);
+        if proc_handle == 0 || proc_handle == INVALID_HANDLE_VALUE {
+            let err = GetLastError();
+            return if err == ERROR_ACCESS_DENIED {
+                WindowsPipeServerProcessProbe::AccessDenied
+            } else {
+                WindowsPipeServerProcessProbe::Unavailable(err)
+            };
+        }
+
+        let mut token: HANDLE = INVALID_HANDLE_VALUE;
+        let ok_tok = OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token);
+        let tok_err = if ok_tok == 0 { GetLastError() } else { 0 };
+        CloseHandle(proc_handle);
+        if ok_tok == 0 || token == 0 || token == INVALID_HANDLE_VALUE {
+            return if tok_err == ERROR_ACCESS_DENIED {
+                WindowsPipeServerProcessProbe::AccessDenied
+            } else {
+                WindowsPipeServerProcessProbe::Unavailable(tok_err)
+            };
+        }
+
+        // 1. TokenUser SID
+        let mut user_len = 0u32;
+        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut user_len);
+        if (user_len as usize) < std::mem::size_of::<TOKEN_USER>() {
+            let err = GetLastError();
+            CloseHandle(token);
+            return WindowsPipeServerProcessProbe::Unavailable(err);
+        }
+        let user_words = (user_len as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut user_buf = vec![0usize; user_words];
+        let mut user_ret = 0u32;
+        if GetTokenInformation(
+            token,
+            TokenUser,
+            user_buf.as_mut_ptr() as *mut _,
+            user_len,
+            &mut user_ret,
+        ) == 0
+            || (user_ret as usize) < std::mem::size_of::<TOKEN_USER>()
+        {
+            let err = GetLastError();
+            CloseHandle(token);
+            return WindowsPipeServerProcessProbe::Unavailable(err);
+        }
+        let user = std::ptr::read_unaligned(user_buf.as_ptr() as *const TOKEN_USER);
+        let Some(token_user_sid) = sid_ptr_to_string(user.User.Sid) else {
+            CloseHandle(token);
+            return WindowsPipeServerProcessProbe::Unavailable(0);
+        };
+
+        // 2. TokenElevation
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut elev_ret = 0u32;
+        let is_elevated = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut _ as *mut _,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut elev_ret,
+        ) != 0
+            && elev.TokenIsElevated != 0;
+
+        // 3. TokenOwner SID (optional)
+        let mut owner_len = 0u32;
+        GetTokenInformation(token, TokenOwner, null_mut(), 0, &mut owner_len);
+        let token_owner_sid = if (owner_len as usize) >= std::mem::size_of::<TOKEN_OWNER>() {
+            let owner_words = (owner_len as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut owner_buf = vec![0usize; owner_words];
+            let mut owner_ret = 0u32;
+            if GetTokenInformation(
+                token,
+                TokenOwner,
+                owner_buf.as_mut_ptr() as *mut _,
+                owner_len,
+                &mut owner_ret,
+            ) != 0
+                && (owner_ret as usize) >= std::mem::size_of::<TOKEN_OWNER>()
+            {
+                let owner = std::ptr::read_unaligned(owner_buf.as_ptr() as *const TOKEN_OWNER);
+                sid_ptr_to_string(owner.Owner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // 4. TokenGroups: check for enabled BUILTIN\Administrators (S-1-5-32-544)
+        let mut in_administrators_group = false;
+        let mut grp_len = 0u32;
+        GetTokenInformation(token, TokenGroups, null_mut(), 0, &mut grp_len);
+        if (grp_len as usize) >= std::mem::size_of::<u32>() {
+            let grp_words = (grp_len as usize).div_ceil(std::mem::size_of::<usize>());
+            let mut grp_buf = vec![0usize; grp_words];
+            let mut grp_ret = 0u32;
+            if GetTokenInformation(
+                token,
+                TokenGroups,
+                grp_buf.as_mut_ptr() as *mut _,
+                grp_len,
+                &mut grp_ret,
+            ) != 0
+                && (grp_ret as usize) >= std::mem::size_of::<u32>()
+            {
+                let group_count = std::ptr::read_unaligned(grp_buf.as_ptr() as *const u32) as usize;
+                let base_ptr = grp_buf.as_ptr() as *const TOKEN_GROUPS;
+                let first_group_ptr =
+                    std::ptr::addr_of!((*base_ptr).Groups) as *const SID_AND_ATTRIBUTES;
+                let buf_end = (grp_buf.as_ptr() as usize) + (grp_ret as usize);
+                for i in 0..group_count {
+                    let entry_ptr = first_group_ptr.add(i);
+                    if (entry_ptr as usize) + std::mem::size_of::<SID_AND_ATTRIBUTES>() > buf_end {
+                        break;
+                    }
+                    let entry = std::ptr::read_unaligned(entry_ptr);
+                    if (entry.Attributes & SE_GROUP_ENABLED) != 0
+                        && (entry.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0
+                        && sid_ptr_to_string(entry.Sid).as_deref() == Some("S-1-5-32-544")
+                    {
+                        in_administrators_group = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        CloseHandle(token);
+        WindowsPipeServerProcessProbe::Inspected {
+            token_user_sid,
+            token_owner_sid,
+            is_elevated,
+            in_administrators_group,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_service_pid_scm(service_name: &str) -> Option<u32> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_STATUS_PROCESS,
+    };
+
+    let wide_name: Vec<u16> = OsStr::new(service_name)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm == 0 {
+            return None;
+        }
+        let svc = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc == 0 {
+            CloseServiceHandle(scm);
+            return None;
+        }
+        let mut status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+        let mut needed: u32 = 0;
+        let ok = QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            &mut status as *mut _ as *mut u8,
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        );
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok != 0 && status.dwProcessId != 0 {
+            Some(status.dwProcessId)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn evaluate_windows_pipe_server_identity(
+    endpoint: &str,
+    server_pid: u32,
+    owner_sid: &str,
+    require_privileged: bool,
+    current_user_sid: Option<&str>,
+    process_probe: &WindowsPipeServerProcessProbe,
+    scm_service_pid: Option<u32>,
+) -> Result<(), String> {
+    if server_pid == 0 {
+        return Err(format!(
+            "refusing Named Pipe server on {} with invalid PID 0",
+            endpoint
+        ));
+    }
+    let is_service_pipe = endpoint
+        .trim()
+        .eq_ignore_ascii_case(r"\\.\pipe\networkhelper-service");
+
+    if require_privileged {
+        if !is_privileged_pipe_owner_sid(owner_sid) {
+            return Err(format!(
+                "refusing untrusted Named Pipe server on {} owned by non-privileged SID {}",
+                endpoint, owner_sid
+            ));
+        }
+        match process_probe {
+            WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid,
+                token_owner_sid,
+                is_elevated,
+                in_administrators_group,
+            } => {
+                let token_privileged = token_user_sid == "S-1-5-18"
+                    || (*is_elevated
+                        && (*in_administrators_group
+                            || token_owner_sid.as_deref() == Some("S-1-5-32-544")));
+                if !token_privileged {
+                    return Err(format!(
+                        "refusing non-privileged Named Pipe server process pid={} (user={}, elevated={}) on {}",
+                        server_pid, token_user_sid, is_elevated, endpoint
+                    ));
+                }
+                if is_service_pipe {
+                    if let Some(expected_pid) = scm_service_pid {
+                        if expected_pid != server_pid {
+                            return Err(format!(
+                                "refusing Named Pipe server pid={} on {}: does not match NetworkHelperService SCM PID {}",
+                                server_pid, endpoint, expected_pid
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            WindowsPipeServerProcessProbe::AccessDenied => {
+                if is_service_pipe {
+                    if let Some(expected_pid) = scm_service_pid {
+                        if expected_pid != server_pid {
+                            return Err(format!(
+                                "refusing Named Pipe server pid={} on {}: does not match NetworkHelperService SCM PID {}",
+                                server_pid, endpoint, expected_pid
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            WindowsPipeServerProcessProbe::Unavailable(code) => Err(format!(
+                "unable to verify privileged Named Pipe server pid={} on {} (Win32 error {})",
+                server_pid, endpoint, code
+            )),
+        }
+    } else {
+        let allowed_sid =
+            |sid: &str| is_privileged_pipe_owner_sid(sid) || current_user_sid == Some(sid);
+        if !allowed_sid(owner_sid) {
+            return Err(format!(
+                "refusing untrusted Named Pipe server on {} owned by foreign SID {}",
+                endpoint, owner_sid
+            ));
+        }
+        match process_probe {
+            WindowsPipeServerProcessProbe::Inspected { token_user_sid, .. } => {
+                if !allowed_sid(token_user_sid) {
+                    return Err(format!(
+                        "refusing untrusted Named Pipe server pid={} on {} running as foreign user SID {}",
+                        server_pid, endpoint, token_user_sid
+                    ));
+                }
+                Ok(())
+            }
+            WindowsPipeServerProcessProbe::AccessDenied => Ok(()),
+            WindowsPipeServerProcessProbe::Unavailable(code) => Err(format!(
+                "unable to verify Named Pipe server pid={} on {} (Win32 error {})",
+                server_pid, endpoint, code
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn verify_windows_pipe_server_process(
+    endpoint: &str,
+    server_pid: u32,
+    owner_sid: &str,
+    require_privileged: bool,
+) -> Result<(), String> {
+    let probe = probe_windows_pipe_server_process(server_pid);
+    let current_user_sid = networkhelper_service_protocol::win_hardening::current_user_sid_string();
+    let scm_pid = if require_privileged
+        && endpoint
+            .trim()
+            .eq_ignore_ascii_case(r"\\.\pipe\networkhelper-service")
+    {
+        query_windows_service_pid_scm(networkhelper_service_protocol::SERVICE_NAME)
+    } else {
+        None
+    };
+    evaluate_windows_pipe_server_identity(
+        endpoint,
+        server_pid,
+        owner_sid,
+        require_privileged,
+        current_user_sid.as_deref(),
+        &probe,
+        scm_pid,
+    )
+}
+
 #[cfg(target_os = "windows")]
 fn query_windows_pipe_server_identity(
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -1424,7 +1816,7 @@ async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, Se
         loop {
             match open_windows_named_pipe_client_raw(endpoint) {
                 Ok(raw_handle) => {
-                    let (_server_pid, owner_sid) =
+                    let (server_pid, owner_sid) =
                         match query_windows_pipe_server_identity(raw_handle, endpoint) {
                             Ok(id) => id,
                             Err(err) => {
@@ -1432,12 +1824,15 @@ async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, Se
                                 return Err(ServiceIpcError::Other(err));
                             }
                         };
-                    if !is_privileged_pipe_owner_sid(&owner_sid) {
+                    let require_privileged = windows_endpoint_requires_privileged_peer(endpoint);
+                    if let Err(err) = verify_windows_pipe_server_process(
+                        endpoint,
+                        server_pid,
+                        &owner_sid,
+                        require_privileged,
+                    ) {
                         unsafe { CloseHandle(raw_handle) };
-                        return Err(ServiceIpcError::Other(format!(
-                            "refusing untrusted Named Pipe server on {} owned by non-privileged SID {}",
-                            endpoint, owner_sid
-                        )));
+                        return Err(ServiceIpcError::Other(err));
                     }
                     let client = unsafe {
                         NamedPipeClient::from_raw_handle(raw_handle as *mut std::ffi::c_void)
@@ -1546,6 +1941,50 @@ pub(crate) async fn ipc_http_exchange_with_headers(
         .map_err(ServiceIpcError::into_string)
 }
 
+fn build_http1_ipc_request(
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<String, String> {
+    if method.is_empty()
+        || method
+            .chars()
+            .any(|c| !c.is_ascii() || c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err("invalid IPC request method".into());
+    }
+    if !path.starts_with('/')
+        || path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err("invalid IPC request path".into());
+    }
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    for (k, v) in extra_headers {
+        if k.is_empty()
+            || k.chars().any(|c| {
+                !c.is_ascii() || c.is_whitespace() || c == ':' || c.is_control() || c == '\0'
+            })
+        {
+            return Err("invalid IPC request header name".into());
+        }
+        if v.chars().any(|c| c.is_control() || c == '\0') {
+            return Err("invalid IPC request header value".into());
+        }
+        req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if !body.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    Ok(req)
+}
+
 async fn http1_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     method: &str,
@@ -1553,22 +1992,7 @@ async fn http1_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
     extra_headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<RawIpcResponse, String> {
-    if path.contains('\r') || path.contains('\n') {
-        return Err("invalid IPC request path".into());
-    }
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAccept: application/json\r\n"
-    );
-    for (k, v) in extra_headers {
-        if !k.contains('\r') && !k.contains('\n') && !v.contains('\r') && !v.contains('\n') {
-            req.push_str(&format!("{}: {}\r\n", k, v));
-        }
-    }
-    if !body.is_empty() {
-        req.push_str("Content-Type: application/json\r\n");
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
+    let req = build_http1_ipc_request(method, path, extra_headers, body)?;
 
     stream
         .write_all(req.as_bytes())
@@ -2087,7 +2511,8 @@ mod tests {
         }
         drop(_server);
 
-        // connect_local_ipc_detailed MUST accept only privileged owners (SY/BA) and reject user-owned pipes!
+        // Non-service user-sidecar pipe owned by the current user MUST be accepted when non-elevated
+        // (and when elevated, requires a privileged server owner + elevated admin/SYSTEM token).
         let pipe_name_2 = format!(
             r"\\.\pipe\networkhelper-pipe-verify2-{}",
             std::process::id()
@@ -2096,21 +2521,266 @@ mod tests {
         opts2.first_pipe_instance(true).reject_remote_clients(true);
         let _server2 = opts2.create(&pipe_name_2).expect("second test pipe");
         let connect_res = connect_local_ipc_detailed(&pipe_name_2).await;
-        if is_privileged_pipe_owner_sid(&owner_sid) {
+        if !is_process_elevated() || is_privileged_pipe_owner_sid(&owner_sid) {
             assert!(
                 connect_res.is_ok(),
-                "privileged pipe owner {} should be accepted: {:?}",
+                "same-user sidecar pipe (elevated={}, owner={}) should be accepted: {:?}",
+                is_process_elevated(),
                 owner_sid,
                 connect_res
             );
         } else {
             let err =
-                connect_res.expect_err("unprivileged pipe owner must be rejected fail-closed");
+                connect_res.expect_err("unprivileged pipe owner must be rejected when elevated");
             assert!(
                 err.into_string().contains("non-privileged SID"),
                 "expected untrusted pipe owner error"
             );
         }
+        drop(_server2);
+
+        // Live server-process check: privileged requirement MUST reject the current non-elevated user process!
+        if !is_process_elevated() {
+            let err = verify_windows_pipe_server_process(
+                r"\\.\pipe\networkhelper-service",
+                std::process::id(),
+                "S-1-5-32-544",
+                true,
+            )
+            .expect_err("non-elevated process must fail privileged server process verification");
+            assert!(
+                err.contains("non-privileged Named Pipe server process"),
+                "unexpected error: {}",
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn windows_pipe_endpoint_and_server_process_identity_policy_enforces_privilege_and_scm_pid() {
+        // Privileged endpoint classification (case-insensitive service/core pipes + elevated client)
+        assert!(windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\pipe\networkhelper-service",
+            false
+        ));
+        assert!(windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\PIPE\NetworkHelper-Service",
+            false
+        ));
+        assert!(windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\pipe\networkhelper-core",
+            false
+        ));
+        assert!(windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\pipe\NETWORKHELPER-CORE",
+            false
+        ));
+        assert!(!windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\pipe\networkhelper-core-user-1234",
+            false
+        ));
+        assert!(windows_endpoint_requires_privileged_peer_with_elevation(
+            r"\\.\pipe\networkhelper-core-user-1234",
+            true
+        ));
+
+        let alice = "S-1-5-21-1000-2000-3000-1001";
+        let bob = "S-1-5-21-1000-2000-3000-1002";
+
+        // 1. Privileged pipe: accepts SYSTEM and elevated Administrators, rejects non-elevated spoofer even if owner is BA.
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            4242,
+            "S-1-5-18",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: "S-1-5-18".into(),
+                token_owner_sid: Some("S-1-5-18".into()),
+                is_elevated: true,
+                in_administrators_group: true,
+            },
+            Some(4242),
+        )
+        .is_ok());
+
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-core",
+            5151,
+            "S-1-5-32-544",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: alice.into(),
+                token_owner_sid: Some("S-1-5-32-544".into()),
+                is_elevated: true,
+                in_administrators_group: true,
+            },
+            None,
+        )
+        .is_ok());
+
+        // Non-elevated spoofer must be rejected immediately when OpenProcess succeeds!
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            7777,
+            "S-1-5-32-544",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: alice.into(),
+                token_owner_sid: Some(alice.into()),
+                is_elevated: false,
+                in_administrators_group: false,
+            },
+            None,
+        )
+        .is_err());
+
+        // Non-privileged owner SID must fail closed on privileged pipes.
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            4242,
+            alice,
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::AccessDenied,
+            Some(4242),
+        )
+        .is_err());
+
+        // AccessDenied (non-elevated client -> SYSTEM service) succeeds when owner is SY/BA and SCM PID matches (or SCM unavailable).
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            4242,
+            "S-1-5-18",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::AccessDenied,
+            Some(4242),
+        )
+        .is_ok());
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            4242,
+            "S-1-5-18",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::AccessDenied,
+            None,
+        )
+        .is_ok());
+        // Mismatched SCM PID on networkhelper-service MUST be rejected!
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-service",
+            9999,
+            "S-1-5-18",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::AccessDenied,
+            Some(4242),
+        )
+        .is_err());
+        // Unexpected OpenProcess error fails closed.
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-core",
+            4242,
+            "S-1-5-18",
+            true,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Unavailable(87),
+            None,
+        )
+        .is_err());
+
+        // 2. Non-privileged user sidecar pipe: allows same user or SY/BA, rejects foreign user owner or process.
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-core-user-1",
+            3131,
+            alice,
+            false,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: alice.into(),
+                token_owner_sid: Some(alice.into()),
+                is_elevated: false,
+                in_administrators_group: false,
+            },
+            None,
+        )
+        .is_ok());
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-core-user-1",
+            3131,
+            bob,
+            false,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: bob.into(),
+                token_owner_sid: Some(bob.into()),
+                is_elevated: false,
+                in_administrators_group: false,
+            },
+            None,
+        )
+        .is_err());
+        assert!(evaluate_windows_pipe_server_identity(
+            r"\\.\pipe\networkhelper-core-user-1",
+            3131,
+            alice,
+            false,
+            Some(alice),
+            &WindowsPipeServerProcessProbe::Inspected {
+                token_user_sid: bob.into(),
+                token_owner_sid: Some(bob.into()),
+                is_elevated: false,
+                in_administrators_group: false,
+            },
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn build_http1_ipc_request_rejects_smuggling_whitespace_control_and_nul_chars() {
+        assert!(build_http1_ipc_request(
+            "GET",
+            "/api/v1/info",
+            &[("Authorization", "Bearer valid-token-123")],
+            b""
+        )
+        .is_ok());
+        assert!(build_http1_ipc_request("GET /evil", "/api/v1/info", &[], b"").is_err());
+        assert!(build_http1_ipc_request("GET\0", "/api/v1/info", &[], b"").is_err());
+        assert!(build_http1_ipc_request("", "/api/v1/info", &[], b"").is_err());
+        assert!(build_http1_ipc_request("GET", "/api/v1/info HTTP/1.1", &[], b"").is_err());
+        assert!(build_http1_ipc_request("GET", "/api/v1/info\r\nX-Injected: 1", &[], b"").is_err());
+        assert!(build_http1_ipc_request("GET", "/api/v1/info\0", &[], b"").is_err());
+        assert!(build_http1_ipc_request("GET", "relative/path", &[], b"").is_err());
+        assert!(
+            build_http1_ipc_request("GET", "/api/v1/info", &[("Bad:Name", "ok")], b"").is_err()
+        );
+        assert!(
+            build_http1_ipc_request("GET", "/api/v1/info", &[("Bad Name", "ok")], b"").is_err()
+        );
+        assert!(build_http1_ipc_request(
+            "GET",
+            "/api/v1/info",
+            &[("Authorization", "Bearer abc\0def")],
+            b""
+        )
+        .is_err());
+        assert!(build_http1_ipc_request(
+            "GET",
+            "/api/v1/info",
+            &[("Authorization", "Bearer abc\r\nInjected: 1")],
+            b""
+        )
+        .is_err());
+        assert!(
+            build_http1_ipc_request("GET", "/api/v1/info", &[("X-Test", "val\x1b[31m")], b"")
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "windows")]

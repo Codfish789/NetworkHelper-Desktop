@@ -290,7 +290,7 @@ export function LogsTab({
         setLogBaseVersion(result.baseVersion);
         setLogBaseValues(result.baseValues);
         setLogConflictFields(result.conflictingFields);
-      } else if (result?.status === "saved") {
+      } else if (result?.status === "partial" || result?.status === "saved") {
         setLogBaseVersion(result.version);
         setLogBaseValues(result.values);
         setLogConflictFields([]);

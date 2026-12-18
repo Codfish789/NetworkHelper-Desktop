@@ -197,19 +197,16 @@ pub mod win {
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LUID,
+        ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
-        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, LookupPrivilegeValueW,
+        AclSizeInformation, GetAce, GetAclInformation, GetSecurityDescriptorControl,
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-        LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW,
@@ -218,12 +215,11 @@ pub mod win {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
         INVALID_FILE_ATTRIBUTES, MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, READ_CONTROL,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     const ACCESS_ALLOWED_ACE_TYPE: u32 = 0;
@@ -335,38 +331,6 @@ pub mod win {
             } else {
                 Some(PathBuf::from(s))
             }
-        }
-    }
-
-    /// Best-effort enable of a Windows privilege on the current process token (e.g. SeTakeOwnershipPrivilege
-    /// or SeRestorePrivilege) so elevated installs can atomically reclaim ownership of squatted directories.
-    fn try_enable_privilege(name: &str) {
-        unsafe {
-            let mut token: HANDLE = INVALID_HANDLE_VALUE;
-            if OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-                &mut token,
-            ) == 0
-            {
-                return;
-            }
-            let wide_name = to_wide_null(OsStr::new(name));
-            let mut luid = LUID {
-                LowPart: 0,
-                HighPart: 0,
-            };
-            if LookupPrivilegeValueW(null(), wide_name.as_ptr(), &mut luid) != 0 {
-                let tp = TOKEN_PRIVILEGES {
-                    PrivilegeCount: 1,
-                    Privileges: [LUID_AND_ATTRIBUTES {
-                        Luid: luid,
-                        Attributes: SE_PRIVILEGE_ENABLED,
-                    }],
-                };
-                AdjustTokenPrivileges(token, 0, &tp, 0, null_mut(), null_mut());
-            }
-            CloseHandle(token);
         }
     }
 
@@ -582,6 +546,9 @@ pub mod win {
         }
     }
 
+    /// Maximum concurrent kernel Named Pipe instances (32 active connections + 1 standby listener).
+    pub const SERVICE_PIPE_MAX_INSTANCES: usize = 33;
+
     /// Creates a Tokio `NamedPipeServer` using a protected SDDL security descriptor + Medium Integrity label.
     pub fn create_secured_pipe(
         pipe_name: &str,
@@ -609,7 +576,8 @@ pub mod win {
         };
         let mut opts = tokio::net::windows::named_pipe::ServerOptions::new();
         opts.first_pipe_instance(first_instance)
-            .reject_remote_clients(true);
+            .reject_remote_clients(true)
+            .max_instances(SERVICE_PIPE_MAX_INSTANCES);
         let res = unsafe {
             opts.create_with_security_attributes_raw(
                 pipe_name,
@@ -622,174 +590,16 @@ pub mod win {
 
     /// Applies both a privileged Owner SID (SYSTEM or Built-in Administrators) and a protected DACL
     /// from an SDDL string onto an existing non-reparse, non-hardlinked file or directory via
-    /// handle-based `SetSecurityInfo` (eliminating path-based TOCTOU).
-    /// Falls back to two-step handle-verified ownership-reclaim + DACL-replace if a squatted
-    /// object denies `WRITE_DAC`.
+    /// `SetKernelObjectSecurity` (delegated to `networkhelper_service_protocol::win_hardening`,
+    /// avoiding `SetSecurityInfo`/`ntmarta` tree propagation and path-based TOCTOU).
     fn apply_protected_sddl_typed(
         path: &Path,
         dir_sddl: &str,
         file_sddl: &str,
     ) -> Result<(), String> {
-        verify_no_reparse_ancestors(path)?;
-
-        try_enable_privilege("SeTakeOwnershipPrivilege");
-        try_enable_privilege("SeRestorePrivilege");
-        try_enable_privilege("SeBackupPrivilege");
-
-        let owner_sddl = if current_user_sid_string().as_deref() == Some("S-1-5-18") {
-            "S-1-5-18"
-        } else {
-            "S-1-5-32-544"
-        };
-        let wide_owner = to_wide_null(OsStr::new(owner_sddl));
-        let mut owner_psid = null_mut();
-        if unsafe { ConvertStringSidToSidW(wide_owner.as_ptr(), &mut owner_psid) } == 0
-            || owner_psid.is_null()
-        {
-            return Err(format!("resolve privileged owner SID {}", owner_sddl));
-        }
-
-        let res = (|| -> Result<(), String> {
-            // Try opening a single non-reparse handle with WRITE_OWNER | WRITE_DAC | FILE_READ_ATTRIBUTES.
-            match open_verified_handle(
-                path,
-                READ_CONTROL | WRITE_OWNER | WRITE_DAC | FILE_READ_ATTRIBUTES,
-                SHARE_ALL,
-                true,
-            ) {
-                Ok((handle, info)) => {
-                    let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    let sddl = if is_dir { dir_sddl } else { file_sddl };
-                    let (sd, dacl) = parse_sddl_dacl(path, sddl)?;
-                    let rc = unsafe {
-                        SetSecurityInfo(
-                            handle.0,
-                            SE_FILE_OBJECT,
-                            OWNER_SECURITY_INFORMATION
-                                | DACL_SECURITY_INFORMATION
-                                | PROTECTED_DACL_SECURITY_INFORMATION,
-                            owner_psid,
-                            null_mut(),
-                            dacl,
-                            null_mut(),
-                        )
-                    };
-                    unsafe { LocalFree(sd as HLOCAL) };
-                    if rc == ERROR_SUCCESS {
-                        return Ok(());
-                    }
-                    // Fall through to two-step ownership reclaim if combined write was rejected.
-                }
-                Err(open_err) => {
-                    // Fail immediately if the target itself is a reparse point or hardlink.
-                    if open_err.starts_with("refusing ") {
-                        return Err(open_err);
-                    }
-                }
-            }
-
-            // Two-step reclaim when an unprivileged squatter stripped WRITE_DAC:
-            // 1. Open non-reparse handle with WRITE_OWNER, record NTFS file ID, reclaim owner.
-            let (owner_handle, info1) =
-                open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
-            let rc_owner = unsafe {
-                SetSecurityInfo(
-                    owner_handle.0,
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    owner_psid,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                )
-            };
-            drop(owner_handle);
-            if rc_owner != ERROR_SUCCESS {
-                return Err(format!(
-                    "SetSecurityInfo(OWNER, {}) failed with Win32 error {}",
-                    path.display(),
-                    rc_owner
-                ));
-            }
-
-            // 2. Reopen non-reparse handle with WRITE_DAC (implicitly granted to the new owner),
-            // verify the exact same NTFS volume + file index, then apply the protected DACL.
-            let (dacl_handle, info2) = open_verified_handle(
-                path,
-                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
-                SHARE_ALL,
-                true,
-            )?;
-            if info2.dwVolumeSerialNumber != info1.dwVolumeSerialNumber
-                || info2.nFileIndexHigh != info1.nFileIndexHigh
-                || info2.nFileIndexLow != info1.nFileIndexLow
-            {
-                return Err(format!(
-                    "object identity changed during ACL hardening of {} (TOCTOU detected)",
-                    path.display()
-                ));
-            }
-            let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            let sddl = if is_dir { dir_sddl } else { file_sddl };
-            let (sd, dacl) = parse_sddl_dacl(path, sddl)?;
-            let rc_dacl = unsafe {
-                SetSecurityInfo(
-                    dacl_handle.0,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null_mut(),
-                )
-            };
-            unsafe { LocalFree(sd as HLOCAL) };
-            if rc_dacl != ERROR_SUCCESS {
-                return Err(format!(
-                    "SetSecurityInfo(DACL, {}) failed with Win32 error {}",
-                    path.display(),
-                    rc_dacl
-                ));
-            }
-            Ok(())
-        })();
-
-        unsafe { LocalFree(owner_psid as HLOCAL) };
-        res
-    }
-
-    fn parse_sddl_dacl(
-        path: &Path,
-        sddl: &str,
-    ) -> Result<(PSECURITY_DESCRIPTOR, *mut ACL), String> {
-        let wide_sddl = to_wide_null(OsStr::new(sddl));
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(format!(
-                "parse SDDL for {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        let mut dacl_present = 0i32;
-        let mut dacl: *mut ACL = null_mut();
-        let mut dacl_defaulted = 0i32;
-        let got = unsafe {
-            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
-        };
-        if got == 0 || dacl_present == 0 || dacl.is_null() {
-            unsafe { LocalFree(sd as HLOCAL) };
-            return Err(format!("extract DACL for {}", path.display()));
-        }
-        Ok((sd, dacl))
+        networkhelper_service_protocol::win_hardening::apply_custom_protected_sddl(
+            path, dir_sddl, file_sddl, "service",
+        )
     }
 
     #[cfg(test)]
@@ -1015,7 +825,7 @@ pub mod win {
         sddl: &str,
         require_strict: bool,
     ) -> Result<(), String> {
-        use windows_sys::Win32::Security::GetSecurityDescriptorOwner;
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
         let wide_sddl = to_wide_null(OsStr::new(sddl));
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         let ok = unsafe {
@@ -1356,7 +1166,8 @@ pub mod unix_sec {
                 fchown_fd(fd.0, uid, gid)?;
             }
         }
-        if (mode_to_u32(st.st_mode) & 0o777) != target_mode {
+        // Include SUID/SGID/sticky bits so special-mode drift is always detected and stripped.
+        if (mode_to_u32(st.st_mode) & 0o7777) != target_mode {
             fchmod_fd(fd.0, target_mode)?;
         }
         Ok(())
@@ -1549,7 +1360,8 @@ fn unix_harden_needed(
     current_gid: u32,
     is_root: bool,
 ) -> (bool, bool) {
-    let needs_chmod = (current_mode & 0o777) != target_mode;
+    // Mask with 0o7777 (not 0o777) so SUID/SGID/sticky drift is detected and stripped.
+    let needs_chmod = (current_mode & 0o7777) != target_mode;
     let needs_chown = is_root && (current_uid != 0 || current_gid != 0);
     (needs_chmod, needs_chown)
 }
@@ -2126,5 +1938,32 @@ mod tests {
         );
         assert!(res.is_ok());
         assert_eq!(*order.borrow(), vec!["chown", "chmod"]);
+    }
+
+    #[test]
+    fn unix_harden_needed_detects_suid_sgid_and_sticky_special_mode_bits() {
+        assert_eq!(unix_harden_needed(0o4755, 0o755, 0, 0, true), (true, false));
+        assert_eq!(
+            unix_harden_needed(0o104755, 0o755, 0, 0, true),
+            (true, false)
+        );
+        assert_eq!(unix_harden_needed(0o2700, 0o700, 0, 0, true), (true, false));
+        assert_eq!(
+            unix_harden_needed(0o42700, 0o700, 0, 0, true),
+            (true, false)
+        );
+        assert_eq!(unix_harden_needed(0o1755, 0o755, 0, 0, true), (true, false));
+        assert_eq!(
+            unix_harden_needed(0o41755, 0o755, 0, 0, true),
+            (true, false)
+        );
+        assert_eq!(
+            unix_harden_needed(0o100755, 0o755, 0, 0, true),
+            (false, false)
+        );
+        assert_eq!(
+            unix_harden_needed(0o40700, 0o700, 0, 0, true),
+            (false, false)
+        );
     }
 }

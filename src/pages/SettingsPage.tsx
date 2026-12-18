@@ -446,6 +446,17 @@ export function SettingsPage({
                         setSchedHealthDraft(String(result.mergedDraft.healthCheckSec));
                         setSchedConflictFields(result.conflictingFields);
                         setSchedDirty(true);
+                      } else if (result?.status === "partial") {
+                        setSchedBaseVersion(result.version);
+                        setSchedBaseValues(result.values);
+                        setSchedAutoStart(result.values.autoStart);
+                        setSchedIntervalDraft(String(result.values.refreshIntervalSec));
+                        setSchedHealthDraft(String(result.values.healthCheckSec));
+                        setSchedConflictFields([]);
+                        setSchedError(
+                          t("toast.settingsSavedRuntimeFailed", { error: result.error }),
+                        );
+                        setSchedDirty(true);
                       } else if (result?.status === "saved") {
                         setSchedBaseVersion(result.version);
                         setSchedBaseValues(result.values);
@@ -667,6 +678,17 @@ export function SettingsPage({
                       setSpeedApply(result.mergedDraft.applyOnSuccess);
                       setSpeedConflictFields(result.conflictingFields);
                       setSpeedDirty(true);
+                    } else if (result?.status === "partial") {
+                      setSpeedBaseVersion(result.version);
+                      setSpeedBaseValues(result.values);
+                      setSpeedEnabled(result.values.enabled);
+                      setSpeedIntervalDraft(String(result.values.intervalSec));
+                      setSpeedApply(result.values.applyOnSuccess);
+                      setSpeedConflictFields([]);
+                      setSpeedError(
+                        t("toast.settingsSavedRuntimeFailed", { error: result.error }),
+                      );
+                      setSpeedDirty(true);
                     } else if (result?.status === "saved") {
                       setSpeedBaseVersion(result.version);
                       setSpeedBaseValues(result.values);
@@ -870,6 +892,20 @@ export function SettingsPage({
                       setIpProbe(result.mergedDraft.probeOnUpdate);
                       setIpApply(result.mergedDraft.applyOnUpdate);
                       setIpConflictFields(result.conflictingFields);
+                      setIpDirty(true);
+                    } else if (result?.status === "partial") {
+                      setIpBaseVersion(result.version);
+                      setIpBaseValues(result.values);
+                      setIpEnabled(result.values.enabled);
+                      setIpIntervalDraft(String(result.values.intervalSec));
+                      setIpAttemptsDraft(String(result.values.attemptsPerInterval));
+                      setIpBackoffDraft(String(result.values.retryBackoffSec));
+                      setIpProbe(result.values.probeOnUpdate);
+                      setIpApply(result.values.applyOnUpdate);
+                      setIpConflictFields([]);
+                      setIpError(
+                        t("toast.settingsSavedRuntimeFailed", { error: result.error }),
+                      );
                       setIpDirty(true);
                     } else if (result?.status === "saved") {
                       setIpBaseVersion(result.version);

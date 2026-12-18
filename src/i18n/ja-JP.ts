@@ -325,6 +325,7 @@ export const jaJP: TranslationMap = {
   "toast.automationSaved": "自動化設定を保存しました",
   "toast.schedulerUpdated": "スケジュール状態を更新しました",
   "toast.settingsConflict": "設定が競合しました（{fields}）。確認して再度保存すると上書きされます。",
+  "toast.settingsSavedRuntimeFailed": "設定を保存しましたが、実行時の適用に失敗しました: {error}",
   "toast.jobCanceled": "タスクを停止しました",
   "toast.appliedSuccess": "変更を適用しました",
   "toast.appliedPartial": "警告付きで適用されました: {detail}",

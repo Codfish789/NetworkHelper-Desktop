@@ -208,6 +208,45 @@ pub struct CoreClient {
 
 const SSE_HEALTHY_MIN_DURATION: Duration = Duration::from_secs(5);
 const SSE_BACKOFF_JITTER_MAX_MS: u64 = 250;
+/// Minimum spacing between `warn!` logs for repeated SSE auth rejections (HTTP 401/403), so a
+/// misconfigured secret is visible in logs without flooding them on every reconnect attempt.
+const SSE_AUTH_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Returns true when an SSE HTTP status indicates an authentication/authorization rejection.
+fn is_sse_auth_rejection(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
+/// Pure rate limiter for SSE auth-rejection warnings. Time is injected via `Instant` arguments so
+/// the policy is deterministic and unit-testable.
+#[derive(Debug, Default)]
+struct SseAuthWarnLimiter {
+    last_warned_at: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl SseAuthWarnLimiter {
+    /// Records an auth rejection observed at `now`. Returns `Some(suppressed_since_last_warn)` when
+    /// a warning should be emitted, or `None` when it must be suppressed (within the interval).
+    fn on_rejection(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last_warned_at {
+            Some(prev) if now.saturating_duration_since(prev) < SSE_AUTH_WARN_INTERVAL => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last_warned_at = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+
+    /// Clears limiter state after a successful connection so a fresh auth failure warns at once.
+    fn reset(&mut self) {
+        self.last_warned_at = None;
+        self.suppressed = 0;
+    }
+}
 
 /// Computes the next SSE reconnect backoff. Resets to 1s ONLY when the stream stayed open
 /// continuously for at least 5 seconds (ignoring `received_event`, since Core emits an initial
@@ -863,6 +902,7 @@ impl CoreClient {
             let mut backoff_secs: u64 = 1;
             let mut reconnect_attempt: u64 = 0;
             let mut log_next_connect_info = true;
+            let mut auth_warn_limiter = SseAuthWarnLimiter::default();
 
             loop {
                 let ep = self.refresh_discovered_endpoint().await;
@@ -872,6 +912,7 @@ impl CoreClient {
                         cursor = 0;
                         last_instance_id = None;
                         log_next_connect_info = true;
+                        auth_warn_limiter.reset();
                     }
                     last_ep_key = Some(ep_key);
                 }
@@ -911,6 +952,7 @@ impl CoreClient {
                                     &mut last_instance_id,
                                     || {
                                         connected_at = Some(std::time::Instant::now());
+                                        auth_warn_limiter.reset();
                                         if log_next_connect_info {
                                             info!("Connected to NetworkHelper-Core SSE event stream via local IPC");
                                             log_next_connect_info = false;
@@ -938,14 +980,24 @@ impl CoreClient {
                                         log_next_connect_info = true;
                                     }
                                     Ok(SseStreamExit::Closed) => {
+                                        let mut logged_healthy_close = false;
                                         if let Some(started) = connected_at {
                                             let elapsed = started.elapsed();
                                             if elapsed >= SSE_HEALTHY_MIN_DURATION {
                                                 log_next_connect_info = true;
+                                                logged_healthy_close = true;
+                                                info!(
+                                                    uptime_secs = elapsed.as_secs(),
+                                                    cursor,
+                                                    transport = "ipc",
+                                                    "Core SSE stream closed by server; reconnecting"
+                                                );
                                             }
                                             stream_outcome = Some((elapsed, received_event));
                                         }
-                                        debug!("Core IPC SSE stream closed by server");
+                                        if !logged_healthy_close {
+                                            debug!("Core IPC SSE stream closed by server");
+                                        }
                                     }
                                     Err(err) => {
                                         if let Some(started) = connected_at {
@@ -954,7 +1006,7 @@ impl CoreClient {
                                                 log_next_connect_info = true;
                                             }
                                         }
-                                        debug!("Core IPC SSE stream ended: {}", err);
+                                        warn!("Core IPC SSE stream ended: {}", err);
                                     }
                                 }
                             } else if let Some(Ok(Err(e))) = connect_res {
@@ -1029,6 +1081,7 @@ impl CoreClient {
                             let connected_at = std::time::Instant::now();
                             let mut received_event = false;
                             let mut closed_by_server = false;
+                            auth_warn_limiter.reset();
                             if log_next_connect_info {
                                 info!("Connected to NetworkHelper-Core SSE event stream");
                                 log_next_connect_info = false;
@@ -1080,7 +1133,6 @@ impl CoreClient {
                                     }
                                     Ok(None) => {
                                         closed_by_server = true;
-                                        debug!("Core SSE stream closed by server");
                                         break;
                                     }
                                     Err(_) => {
@@ -1095,6 +1147,16 @@ impl CoreClient {
                                     log_next_connect_info = true;
                                 }
                                 if closed_by_server {
+                                    if elapsed >= SSE_HEALTHY_MIN_DURATION {
+                                        info!(
+                                            uptime_secs = elapsed.as_secs(),
+                                            cursor,
+                                            transport = "http",
+                                            "Core SSE stream closed by server; reconnecting"
+                                        );
+                                    } else {
+                                        debug!("Core SSE stream closed by server");
+                                    }
                                     stream_outcome = Some((elapsed, received_event));
                                 } else if elapsed >= SSE_HEALTHY_MIN_DURATION {
                                     backoff_secs = 1;
@@ -1102,7 +1164,19 @@ impl CoreClient {
                             }
                         }
                         Ok(Ok(resp)) => {
-                            debug!("Core SSE returned HTTP {}", resp.status().as_u16());
+                            let status = resp.status().as_u16();
+                            if is_sse_auth_rejection(status) {
+                                match auth_warn_limiter.on_rejection(std::time::Instant::now()) {
+                                    Some(suppressed) => warn!(
+                                        status,
+                                        suppressed_since_last_warn = suppressed,
+                                        "Core SSE request rejected (unauthorized); check the Core API secret"
+                                    ),
+                                    None => debug!("Core SSE returned HTTP {}", status),
+                                }
+                            } else {
+                                debug!("Core SSE returned HTTP {}", status);
+                            }
                         }
                         Ok(Err(e)) => {
                             debug!("Core SSE connect retry: {}", e);
@@ -2000,5 +2074,25 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sse_auth_warn_limiter_rate_limits_401_403_and_resets_after_connect() {
+        assert!(is_sse_auth_rejection(401));
+        assert!(is_sse_auth_rejection(403));
+        assert!(!is_sse_auth_rejection(404));
+        assert!(!is_sse_auth_rejection(500));
+
+        let mut limiter = SseAuthWarnLimiter::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(limiter.on_rejection(t0), Some(0));
+        assert_eq!(limiter.on_rejection(t0 + Duration::from_secs(10)), None);
+        assert_eq!(limiter.on_rejection(t0 + Duration::from_secs(59)), None);
+        assert_eq!(limiter.on_rejection(t0 + SSE_AUTH_WARN_INTERVAL), Some(2));
+        limiter.reset();
+        assert_eq!(
+            limiter.on_rejection(t0 + SSE_AUTH_WARN_INTERVAL + Duration::from_secs(1)),
+            Some(0)
+        );
     }
 }

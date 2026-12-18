@@ -19,7 +19,28 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
+
+fn is_service_does_not_exist_error(err: &windows_service::Error) -> bool {
+    matches!(
+        err,
+        windows_service::Error::Winapi(io_err)
+            if io_err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST)
+    )
+}
+
+fn classify_open_service_error(err: &windows_service::Error) -> Result<(), String> {
+    if is_service_does_not_exist_error(err) {
+        Ok(())
+    } else {
+        Err(format!(
+            "open Windows service '{}' failed: {}",
+            SERVICE_NAME,
+            format_scm_error(err)
+        ))
+    }
+}
 
 fn is_service_marked_for_delete_error(err: &windows_service::Error) -> bool {
     matches!(
@@ -85,11 +106,12 @@ fn check_conflicting_tui_task() -> Result<(), String> {
 }
 
 fn stop_existing_service(manager: &ServiceManager) -> Result<(), String> {
-    let Ok(service) = manager.open_service(
+    let service = match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
-    ) else {
-        return Ok(());
+    ) {
+        Ok(svc) => svc,
+        Err(err) => return classify_open_service_error(&err),
     };
 
     if let Ok(st) = service.query_status() {
@@ -110,11 +132,12 @@ fn stop_existing_service(manager: &ServiceManager) -> Result<(), String> {
 }
 
 fn stop_and_delete_existing(manager: &ServiceManager) -> Result<(), String> {
-    let Ok(service) = manager.open_service(
+    let service = match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    ) else {
-        return Ok(());
+    ) {
+        Ok(svc) => svc,
+        Err(err) => return classify_open_service_error(&err),
     };
 
     if let Ok(st) = service.query_status() {
@@ -148,10 +171,10 @@ fn stop_and_delete_existing(manager: &ServiceManager) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut purged = false;
     while Instant::now() < deadline {
-        if manager
-            .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS)
-            .is_err()
-        {
+        if matches!(
+            manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS),
+            Err(ref err) if is_service_does_not_exist_error(err)
+        ) {
             purged = true;
             break;
         }
@@ -286,6 +309,11 @@ pub fn install_service(
 }
 
 pub fn uninstall_service() -> Result<(), String> {
+    if !crate::security::win::is_process_elevated() {
+        return Err(
+            "Administrator privileges are required to uninstall NetworkHelperService".into(),
+        );
+    }
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| {
             format!(
@@ -427,6 +455,20 @@ mod tests {
         let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
         assert!(is_service_marked_for_delete_error(&marked));
         assert!(!is_service_marked_for_delete_error(&denied));
+    }
+
+    #[test]
+    fn open_service_error_classifier_only_treats_1060_as_absent_and_propagates_access_denied() {
+        let absent = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1060));
+        let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
+        let other = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(1062));
+        assert!(classify_open_service_error(&absent).is_ok());
+        assert!(classify_open_service_error(&denied).is_err());
+        assert!(classify_open_service_error(&other).is_err());
+        if !crate::security::win::is_process_elevated() {
+            let err = uninstall_service().expect_err("non-elevated uninstall must fail");
+            assert!(err.contains("Administrator privileges"));
+        }
     }
 
     #[test]

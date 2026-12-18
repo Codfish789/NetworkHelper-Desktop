@@ -171,52 +171,24 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Verify draft release and required platform assets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Verify draft release, required platform assets, and SHA256SUMS contents
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,tagName,assets | node -e '
-            const fs = require("node:fs");
-            const expectedTag = (process.env.RELEASE_TAG || "").trim();
-            const release = JSON.parse(fs.readFileSync(0, "utf8"));
-            const required = [
-              { label: "Windows installer (*.exe)", test: (n) => /\.exe$/i.test(n) },
-              { label: "SHA256SUMS-x86_64-pc-windows-msvc.txt", test: (n) => n === "SHA256SUMS-x86_64-pc-windows-msvc.txt" },
-              { label: "macOS installer (*.dmg)", test: (n) => /\.dmg$/i.test(n) },
-              { label: "SHA256SUMS-aarch64-apple-darwin.txt", test: (n) => n === "SHA256SUMS-aarch64-apple-darwin.txt" },
-              { label: "Linux AppImage (*.AppImage)", test: (n) => /\.AppImage$/.test(n) },
-              { label: "Linux Debian package (*.deb)", test: (n) => /\.deb$/i.test(n) },
-              { label: "Linux RPM package (*.rpm)", test: (n) => /\.rpm$/i.test(n) },
-              { label: "SHA256SUMS-x86_64-unknown-linux-gnu.txt", test: (n) => n === "SHA256SUMS-x86_64-unknown-linux-gnu.txt" },
-            ];
-            const errors = [];
-            if (!expectedTag) errors.push("Expected RELEASE_TAG is empty.");
-            const actualTag = typeof release.tagName === "string" ? release.tagName.trim() : "";
-            if (expectedTag && actualTag !== expectedTag) {
-              errors.push(`Release tag mismatch: expected ${expectedTag}, got ${actualTag || "<empty>"}`);
-            }
-            if (release.isDraft !== true) {
-              errors.push(`Release ${actualTag || expectedTag} is not in draft state (isDraft=${String(release.isDraft)})`);
-            }
-            const validAssets = (Array.isArray(release.assets) ? release.assets : []).filter(
-              (a) => a && typeof a.name === "string" && a.name.trim() !== "" && (typeof a.size !== "number" || a.size > 0)
-            );
-            const missing = required
-              .filter((req) => !validAssets.some((a) => req.test(a.name.trim())))
-              .map((req) => req.label);
-            if (missing.length > 0) {
-              errors.push(`Missing required release assets (${missing.length}): ${missing.join(", ")}`);
-            }
-            if (errors.length > 0) {
-              for (const msg of errors) console.error(msg);
-              console.error("Leaving release in draft state.");
-              process.exit(1);
-            }
-            console.log(`Verified draft release ${expectedTag} on ${process.env.GH_REPO} (${validAssets.length} assets).`);
-          '
+          SUMS_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SUMS_DIR"' EXIT
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --pattern 'SHA256SUMS-*.txt' --dir "$SUMS_DIR"
+          gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,tagName,assets \
+            | node scripts/verify-release-assets.mjs "$RELEASE_TAG" --checksums-dir "$SUMS_DIR"
       - name: Publish Draft GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

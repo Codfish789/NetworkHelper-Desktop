@@ -1203,46 +1203,20 @@ fn emit_progress(app: &AppHandle, stage: &str, downloaded_bytes: u64, total_byte
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_windows_system32_dir_from(
-    sys_dir: Option<&std::ffi::OsStr>,
-    system_root: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    let parse_safe_win_dir = |raw: &std::ffi::OsStr| -> Option<PathBuf> {
+fn resolve_windows_system32_dir_from(sys_dir: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(raw) = sys_dir {
         let s = raw.to_string_lossy();
         let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-            return None;
+        if !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_control()) {
+            let p = PathBuf::from(trimmed);
+            if networkhelper_service_protocol::win_hardening::validate_local_disk_path(&p).is_ok()
+                && reject_unsafe_path_prefix(&p).is_ok()
+            {
+                return p;
+            }
         }
-        let p = PathBuf::from(trimmed);
-        let is_win_abs = p.is_absolute()
-            || (trimmed.len() >= 3
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                && trimmed.as_bytes()[1] == b':'
-                && matches!(trimmed.as_bytes()[2], b'\\' | b'/'));
-        let has_parent = p.components().any(|c| matches!(c, Component::ParentDir))
-            || trimmed.split(['\\', '/']).any(|seg| seg == "..");
-        let safe_prefix = !trimmed.starts_with(r"\\") && !trimmed.starts_with("//");
-        if !is_win_abs || has_parent || !safe_prefix {
-            return None;
-        }
-        #[cfg(target_os = "windows")]
-        if reject_unsafe_path_prefix(&p).is_err() {
-            return None;
-        }
-        Some(p)
-    };
-
-    if let Some(sys) = sys_dir.and_then(parse_safe_win_dir) {
-        return Some(sys);
     }
-    if let Some(root) = system_root.and_then(parse_safe_win_dir) {
-        let trimmed = root.to_string_lossy();
-        return Some(PathBuf::from(format!(
-            r"{}\System32",
-            trimmed.trim_end_matches(['\\', '/'])
-        )));
-    }
-    None
+    PathBuf::from(r"C:\Windows\System32")
 }
 
 #[cfg(target_os = "windows")]
@@ -1258,9 +1232,8 @@ fn resolve_windows_system32_dir() -> Option<PathBuf> {
     } else {
         None
     };
-    let env_root = std::env::var_os("SystemRoot");
-    let cand = resolve_windows_system32_dir_from(api_dir.as_deref(), env_root.as_deref())?;
-    if update_fs::is_reparse_point_if_exists(&cand).unwrap_or(true) {
+    let cand = resolve_windows_system32_dir_from(api_dir.as_deref());
+    if update_fs::verify_no_reparse_ancestors(&cand).is_err() {
         return None;
     }
     if std::fs::symlink_metadata(&cand)
@@ -1465,12 +1438,19 @@ pub(crate) async fn download_and_install_update(
     let download_url = validate_github_https_url(&asset.browser_download_url)?;
 
     let dir = updates_dir();
-    ensure_private_updates_dir(&dir)?;
-
     let part_path = dir.join(format!("{}.part", sanitized_name));
     let final_path = dir.join(&sanitized_name);
 
-    let mut file = update_fs::create_new_part_file(&part_path)?;
+    // Offload blocking directory ACL hardening and exclusive `.part` file creation off Tokio workers.
+    let dir_for_prep = dir.clone();
+    let part_for_prep = part_path.clone();
+    let initial_file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        ensure_private_updates_dir(&dir_for_prep)?;
+        update_fs::create_new_part_file(&part_for_prep)
+    })
+    .await
+    .map_err(|e| format!("prepare update directory task failed: {}", e))??;
+    let mut file_opt = Some(initial_file);
     let expected_total = if asset.size > 0 {
         Some(asset.size)
     } else {
@@ -1523,8 +1503,19 @@ pub(crate) async fn download_and_install_update(
             if downloaded > MAX_INSTALLER_BYTES {
                 return Err("installer download exceeded 200 MiB safety limit".into());
             }
-            file.write_all(&chunk)
-                .map_err(|e| format!("failed writing installer file: {}", e))?;
+            let Some(mut f) = file_opt.take() else {
+                return Err("internal updater error: missing staging file handle".into());
+            };
+            let chunk_for_write = chunk.clone();
+            let written_file =
+                tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+                    f.write_all(&chunk_for_write)
+                        .map_err(|e| format!("failed writing installer file: {}", e))?;
+                    Ok(f)
+                })
+                .await
+                .map_err(|e| format!("installer write task failed: {}", e))??;
+            file_opt = Some(written_file);
             hasher.update(&chunk);
 
             let pct = total_bytes
@@ -1537,11 +1528,6 @@ pub(crate) async fn download_and_install_update(
             }
         }
 
-        file.flush()
-            .and_then(|_| file.sync_all())
-            .map_err(|e| format!("failed syncing downloaded installer: {}", e))?;
-        drop(file);
-
         emit_progress(
             app,
             "verifying",
@@ -1550,31 +1536,70 @@ pub(crate) async fn download_and_install_update(
         );
         let stream_sha256 = hex::encode(hasher.finalize());
         if !ct_eq_bytes(stream_sha256.as_bytes(), expected_sha256.as_bytes()) {
+            drop(file_opt.take());
             return Err(format!(
                 "SHA-256 verification failed for '{}' (expected {}, got {})",
                 sanitized_name, expected_sha256, stream_sha256
             ));
         }
 
-        update_fs::verify_no_reparse_ancestors(&final_path)?;
-        if update_fs::verify_existing_safe_regular_file(&final_path)? {
-            std::fs::remove_file(&final_path).map_err(|e| {
-                format!("remove previous installer {}: {}", final_path.display(), e)
-            })?;
-        }
-        std::fs::rename(&part_path, &final_path).map_err(|e| {
-            format!(
-                "finalize verified installer {}: {}",
-                final_path.display(),
-                e
-            )
-        })?;
-        renamed_to_final = true;
-        // Re-open `final_path` strictly read-locked (`FILE_SHARE_READ` only on Windows,
-        // `O_NOFOLLOW` on Unix), verify handle metadata (`nNumberOfLinks == 1`, non-reparse),
-        // and re-hash directly from that open handle to eliminate post-rename TOCTOU.
-        let (verified_handle, verified_sha256) =
-            update_fs::open_and_verify_final_installer(&final_path, &expected_sha256)?;
+        // Offload fsync, rename, and full post-rename handle-locked SHA-256 verification off Tokio workers.
+        let Some(mut f) = file_opt.take() else {
+            return Err("internal updater error: missing staging file handle".into());
+        };
+        let part_for_fin = part_path.clone();
+        let final_for_fin = final_path.clone();
+        let expected_for_fin = expected_sha256.clone();
+        let (did_rename, fin_res) = tokio::task::spawn_blocking(
+            move || -> (bool, Result<(std::fs::File, String), String>) {
+                if let Err(e) = f.flush().and_then(|_| f.sync_all()) {
+                    return (
+                        false,
+                        Err(format!("failed syncing downloaded installer: {}", e)),
+                    );
+                }
+                drop(f);
+                if let Err(e) = update_fs::verify_no_reparse_ancestors(&final_for_fin) {
+                    return (false, Err(e));
+                }
+                match update_fs::verify_existing_safe_regular_file(&final_for_fin) {
+                    Ok(true) => {
+                        if let Err(e) = std::fs::remove_file(&final_for_fin) {
+                            return (
+                                false,
+                                Err(format!(
+                                    "remove previous installer {}: {}",
+                                    final_for_fin.display(),
+                                    e
+                                )),
+                            );
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(e) => return (false, Err(e)),
+                }
+                if let Err(e) = std::fs::rename(&part_for_fin, &final_for_fin) {
+                    return (
+                        false,
+                        Err(format!(
+                            "finalize verified installer {}: {}",
+                            final_for_fin.display(),
+                            e
+                        )),
+                    );
+                }
+                // Re-open `final_path` strictly read-locked (`FILE_SHARE_READ` only on Windows,
+                // `O_NOFOLLOW` on Unix), verify handle metadata (`nNumberOfLinks == 1`, non-reparse),
+                // and re-hash directly from that open handle to eliminate post-rename TOCTOU.
+                let res =
+                    update_fs::open_and_verify_final_installer(&final_for_fin, &expected_for_fin);
+                (true, res)
+            },
+        )
+        .await
+        .map_err(|e| format!("installer verification task failed: {}", e))?;
+        renamed_to_final = did_rename;
+        let (verified_handle, verified_sha256) = fin_res?;
         Ok((verified_handle, verified_sha256, downloaded))
     }
     .await;
@@ -1582,7 +1607,13 @@ pub(crate) async fn download_and_install_update(
     let (verified_handle, actual_sha256, downloaded_bytes) = match download_res {
         Ok(ok) => ok,
         Err(err) => {
-            cleanup_failed_update_artifact(&part_path, &final_path, renamed_to_final);
+            drop(file_opt);
+            let part_for_clean = part_path.clone();
+            let final_for_clean = final_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_failed_update_artifact(&part_for_clean, &final_for_clean, renamed_to_final);
+            })
+            .await;
             warn!(
                 error = %err,
                 renamed_to_final,
@@ -1595,7 +1626,14 @@ pub(crate) async fn download_and_install_update(
     emit_progress(app, "installing", downloaded_bytes, Some(downloaded_bytes));
     // Keep `verified_handle` open (blocking writes & deletes on Windows) across installer launch
     // AND, when Desktop is exiting to run the installer, retain it inside `exit_guard` until exit!
-    let (launched, should_exit) = launch_verified_installer(&final_path, &dir, silent)?;
+    // Offload blocking `ShellExecuteW` / launcher spawn to Tokio's blocking pool.
+    let final_for_launch = final_path.clone();
+    let dir_for_launch = dir.clone();
+    let (launched, should_exit) = tokio::task::spawn_blocking(move || {
+        launch_verified_installer(&final_for_launch, &dir_for_launch, silent)
+    })
+    .await
+    .map_err(|e| format!("installer launch task failed: {}", e))??;
 
     info!(
         repo = OFFICIAL_GITHUB_REPO,
@@ -1842,27 +1880,25 @@ mod tests {
         assert_eq!(user_dir, desktop_app_local_data_dir().join("updates"));
         assert_ne!(elev_dir, user_dir);
 
-        // 2. System32 resolution prefers OS GetSystemDirectoryW, rejects UNC/traversal, falls back cleanly.
+        // 2. System32 resolution uses GetSystemDirectoryW with fixed C:\Windows\System32 fallback
+        //    (never consulting mutable SystemRoot env), rejecting UNC/traversal/ADS/trailing-dot.
         assert_eq!(
-            resolve_windows_system32_dir_from(
-                Some(std::ffi::OsStr::new(r"C:\Windows\system32")),
-                Some(std::ffi::OsStr::new(r"D:\FakeRoot"))
-            ),
-            Some(PathBuf::from(r"C:\Windows\system32"))
+            resolve_windows_system32_dir_from(Some(std::ffi::OsStr::new(r"C:\Windows\system32"))),
+            PathBuf::from(r"C:\Windows\system32")
         );
         assert_eq!(
-            resolve_windows_system32_dir_from(
-                Some(std::ffi::OsStr::new(r"\\attacker\share\sys32")),
-                Some(std::ffi::OsStr::new(r"C:\Windows"))
-            ),
-            Some(PathBuf::from(r"C:\Windows\System32"))
+            resolve_windows_system32_dir_from(Some(std::ffi::OsStr::new(
+                r"\\attacker\share\sys32"
+            ))),
+            PathBuf::from(r"C:\Windows\System32")
         );
         assert_eq!(
-            resolve_windows_system32_dir_from(
-                Some(std::ffi::OsStr::new(r"C:\Windows\..\Evil")),
-                Some(std::ffi::OsStr::new(r"\\attacker\root"))
-            ),
-            None
+            resolve_windows_system32_dir_from(Some(std::ffi::OsStr::new(r"C:\Windows\..\Evil"))),
+            PathBuf::from(r"C:\Windows\System32")
+        );
+        assert_eq!(
+            resolve_windows_system32_dir_from(None),
+            PathBuf::from(r"C:\Windows\System32")
         );
         assert!(
             resolve_windows_system32_dir().is_some(),

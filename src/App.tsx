@@ -21,14 +21,11 @@ import {
   buildLoggingPatch,
   buildSchedulerPatch,
   buildSpeedTestPatch,
-  diffFields,
+  executeConfigGroupSaveWithRebase,
   extractIpAutoUpdateSettings,
   extractLoggingSettings,
   extractSchedulerSettings,
   extractSpeedTestSettings,
-  hasDiff,
-  isVersionConflictError,
-  reconcileConfigConflict,
   type ConfigGroupSubmission,
   type ConfigSaveResult,
   type IpAutoUpdateSettingsValues,
@@ -119,113 +116,15 @@ export function App() {
       latestSnapshot: CoreSnapshot;
     }) => Promise<void>;
   }): Promise<ConfigSaveResult<T>> {
-    let curBaseVersion = opts.submission.baseVersion;
-    let curBase = opts.submission.baseValues;
-    let curDraft = opts.submission.draftValues;
-
-    for (let attempt = 0; attempt <= MAX_CONFIG_CONFLICT_REBASES; attempt++) {
-      const diff = diffFields(curBase, curDraft);
-      if (!hasDiff(diff)) {
-        const latest = (await ctrl.fetchLatestSnapshot()) ?? ctrl.snapshotRef.current;
-        return {
-          status: "saved",
-          version: latest?.configVersion ?? curBaseVersion,
-          values: latest ? opts.extract(latest) : curDraft,
-        };
-      }
-
-      const patchBody = opts.buildPatch(diff);
-      const payload: Record<string, unknown> = {
-        expectedVersion: curBaseVersion,
-        ...patchBody,
-      };
-
-      try {
-        await desktopClient.patchConfig(payload);
-        const latest = (await ctrl.fetchLatestSnapshot()) ?? ctrl.snapshotRef.current;
-        if (opts.afterPatch && latest) {
-          await opts.afterPatch({
-            diff,
-            appliedValues: curDraft,
-            latestSnapshot: latest,
-          });
-          await ctrl.fetchLatestSnapshot();
-        }
-        const finalSnap = ctrl.snapshotRef.current ?? latest;
-        ctrl.pushToast("success", t(opts.successToastKey));
-        return {
-          status: "saved",
-          version: finalSnap?.configVersion ?? curBaseVersion + 1,
-          values: finalSnap ? opts.extract(finalSnap) : curDraft,
-        };
-      } catch (err) {
-        if (!isVersionConflictError(err)) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
-          throw err;
-        }
-
-        const freshSnap = await ctrl.fetchLatestSnapshot();
-        if (!freshSnap) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
-          throw err;
-        }
-
-        const remoteVersion = freshSnap.configVersion;
-        const remoteValues = opts.extract(freshSnap);
-        const reconciled = reconcileConfigConflict(curBase, curDraft, remoteValues);
-
-        if (reconciled.kind === "conflict") {
-          const fieldsText = reconciled.conflictingFields
-            .map((f) => t(opts.fieldLabels[f]))
-            .join(", ");
-          ctrl.pushToast("warn", t("toast.settingsConflict", { fields: fieldsText }));
-          return {
-            status: "conflict",
-            baseVersion: remoteVersion,
-            baseValues: remoteValues,
-            mergedDraft: reconciled.mergedDraft,
-            conflictingFields: reconciled.conflictingFields,
-          };
-        }
-
-        if (reconciled.kind === "noop") {
-          ctrl.pushToast("success", t(opts.successToastKey));
-          return {
-            status: "saved",
-            version: remoteVersion,
-            values: remoteValues,
-          };
-        }
-
-        if (opts.validateRebased) {
-          const invalidKey = opts.validateRebased(reconciled.mergedDraft);
-          if (invalidKey) {
-            ctrl.pushToast("error", t(invalidKey));
-            return {
-              status: "conflict",
-              baseVersion: remoteVersion,
-              baseValues: remoteValues,
-              mergedDraft: reconciled.mergedDraft,
-              conflictingFields: Object.keys(reconciled.retryDiff) as (keyof T)[],
-            };
-          }
-        }
-
-        if (remoteVersion === curBaseVersion || attempt === MAX_CONFIG_CONFLICT_REBASES) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ctrl.pushToast("error", t("toast.actionFailed", { error: msg }));
-          throw err;
-        }
-
-        curBaseVersion = remoteVersion;
-        curBase = remoteValues;
-        curDraft = reconciled.mergedDraft;
-      }
-    }
-
-    throw new Error("Configuration conflict retry limit exceeded");
+    return executeConfigGroupSaveWithRebase<T, TranslationKey>({
+      ...opts,
+      patchConfig: (payload) => desktopClient.patchConfig(payload),
+      fetchLatestSnapshot: () => ctrl.fetchLatestSnapshot(),
+      getCurrentSnapshot: () => ctrl.snapshotRef.current,
+      pushToast: (tone, msg) => ctrl.pushToast(tone, msg),
+      translate: (key, vars) => t(key, vars),
+      maxRebases: MAX_CONFIG_CONFLICT_REBASES,
+    });
   }
 
   const copyToClipboard = async (text: string, successToast: string) => {
@@ -1237,9 +1136,15 @@ export function App() {
                           await desktopClient.schedulerAction("stop");
                           return;
                         }
+                        const isRuntimeRetry = Object.keys(diff).length === 0;
+                        const intervalDrifted =
+                          latestSnapshot.scheduler.refreshIntervalSec !==
+                            appliedValues.refreshIntervalSec ||
+                          latestSnapshot.scheduler.healthCheckSec !== appliedValues.healthCheckSec;
                         if (
                           diff.refreshIntervalSec !== undefined ||
-                          diff.healthCheckSec !== undefined
+                          diff.healthCheckSec !== undefined ||
+                          (isRuntimeRetry && intervalDrifted)
                         ) {
                           await desktopClient.schedulerAction("stop");
                           await desktopClient.schedulerAction("start", {
@@ -1311,9 +1216,15 @@ export function App() {
                       buildPatch: buildSpeedTestPatch,
                       fieldLabels: SPEED_FIELD_LABELS,
                       successToastKey: "toast.automationSaved",
-                      afterPatch: async ({ diff }) => {
-                        if (diff.enabled !== undefined) {
-                          await desktopClient.speedTestAction(diff.enabled ? "start" : "stop");
+                      afterPatch: async ({ diff, appliedValues, latestSnapshot }) => {
+                        const isRuntimeRetry = Object.keys(diff).length === 0;
+                        const currentlyRunning = Boolean(latestSnapshot.speedTestSchedule?.running);
+                        if (
+                          diff.enabled !== undefined ||
+                          (isRuntimeRetry && currentlyRunning !== appliedValues.enabled)
+                        ) {
+                          const target = diff.enabled ?? appliedValues.enabled;
+                          await desktopClient.speedTestAction(target ? "start" : "stop");
                         }
                       },
                     });
@@ -1391,9 +1302,15 @@ export function App() {
                       buildPatch: buildIpAutoUpdatePatch,
                       fieldLabels: IP_FIELD_LABELS,
                       successToastKey: "toast.automationSaved",
-                      afterPatch: async ({ diff }) => {
-                        if (diff.enabled !== undefined) {
-                          await desktopClient.ipUpdateAction(diff.enabled ? "start" : "stop");
+                      afterPatch: async ({ diff, appliedValues, latestSnapshot }) => {
+                        const isRuntimeRetry = Object.keys(diff).length === 0;
+                        const currentlyRunning = Boolean(latestSnapshot.ipAutoUpdate?.running);
+                        if (
+                          diff.enabled !== undefined ||
+                          (isRuntimeRetry && currentlyRunning !== appliedValues.enabled)
+                        ) {
+                          const target = diff.enabled ?? appliedValues.enabled;
+                          await desktopClient.ipUpdateAction(target ? "start" : "stop");
                         }
                       },
                     });

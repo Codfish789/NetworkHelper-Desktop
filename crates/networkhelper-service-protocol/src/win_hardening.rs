@@ -9,15 +9,15 @@ use windows_sys::Win32::Foundation::{
     HLOCAL, INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorSacl,
-    GetTokenInformation, LookupPrivilegeValueW, TokenElevation, TokenUser, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    GetTokenInformation, LookupPrivilegeValueW, SetKernelObjectSecurity, TokenElevation, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, SE_PRIVILEGE_ENABLED,
     SYSTEM_MANDATORY_LABEL_ACE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
     TOKEN_QUERY, TOKEN_USER,
@@ -62,6 +62,9 @@ const ANCESTOR_HIJACK_MASK: u32 = FILE_DELETE_CHILD
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 const ADMIN_PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// Non-inheritable top-level quarantine SDDL (no `OICI`) so locking a squatted directory never
+/// triggers inheritance propagation into unvalidated children before renaming it aside.
+const ADMIN_PRIVATE_QUARANTINE_DIR_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 const ADMIN_PRIVATE_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
 struct OwnedHandle(HANDLE);
@@ -97,6 +100,12 @@ pub fn validate_local_disk_path(path: &Path) -> Result<(), String> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.chars().any(|c| c.is_control()) {
         return Err("path is empty or contains control characters".into());
+    }
+    if crate::has_unsafe_windows_path_segments(&raw) {
+        return Err(format!(
+            "refusing unsafe Windows path segment (traversal, trailing dot/space, or ADS): {}",
+            path.display()
+        ));
     }
     if !path.is_absolute() {
         return Err(format!("refusing non-absolute path: {}", path.display()));
@@ -454,30 +463,131 @@ fn rename_dir_to_quarantine(path: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+fn privileged_owner_sddl_alias() -> &'static str {
+    if current_user_sid_string().as_deref() == Some("S-1-5-18") {
+        "SY"
+    } else {
+        "BA"
+    }
+}
+
+fn set_owner_on_handle(handle: HANDLE, owner_alias: &str, label: &str) -> Result<(), String> {
+    let owner_sddl = format!("O:{}", owner_alias);
+    let wide = to_wide_null(OsStr::new(&owner_sddl));
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let ok_sd = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            null_mut(),
+        )
+    };
+    if ok_sd == 0 || sd.is_null() {
+        return Err(format!(
+            "parse owner SDDL {} for {}: {}",
+            owner_alias,
+            label,
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ok = unsafe { SetKernelObjectSecurity(handle, OWNER_SECURITY_INFORMATION, sd) };
+    let err = if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    unsafe { LocalFree(sd as HLOCAL) };
+    if ok == 0 {
+        return Err(format!(
+            "SetKernelObjectSecurity({} OWNER) failed with Win32 error {}",
+            label, err
+        ));
+    }
+    Ok(())
+}
+
+/// Applies a protected SDDL (DACL, optional Mandatory Integrity Label SACL, and optional
+/// privileged `SY`/`BA` owner) strictly onto a single already-open verified kernel handle via
+/// `SetKernelObjectSecurity` (`NtSetSecurityObject`).
+///
+/// Unlike `SetSecurityInfo`, `SetKernelObjectSecurity` performs ZERO `ntmarta` child enumeration
+/// or `OICI` inheritance propagation — avoiding unvalidated child traversal and local Win32
+/// `ERROR_ACCESS_DENIED` (5) DoS when a squatted child denies `WRITE_DAC`. Callers handle safe
+/// non-reparse/non-hardlink recursion explicitly.
+pub fn apply_sddl_on_handle(
+    handle: HANDLE,
+    sddl: &str,
+    set_owner: bool,
+    label: &str,
+) -> Result<(), String> {
+    let full_sddl = if set_owner && !sddl.starts_with("O:") {
+        format!("O:{}{}", privileged_owner_sddl_alias(), sddl)
+    } else {
+        sddl.to_string()
+    };
+    let (sd, _dacl, sacl) = parse_sddl_security_descriptor(label, &full_sddl)?;
+    let mut info_flags = DACL_SECURITY_INFORMATION;
+    if set_owner {
+        info_flags |= OWNER_SECURITY_INFORMATION;
+    }
+    if !sacl.is_null() {
+        info_flags |= LABEL_SECURITY_INFORMATION;
+    }
+    let ok = unsafe { SetKernelObjectSecurity(handle, info_flags, sd) };
+    let err = if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    unsafe { LocalFree(sd as HLOCAL) };
+    if ok == 0 {
+        return Err(format!(
+            "SetKernelObjectSecurity({}) failed with Win32 error {}",
+            label, err
+        ));
+    }
+    Ok(())
+}
+
 /// Quarantines a pre-created directory owned by a non-privileged SID:
 /// 1. Acquires a strictly exclusive `dwShareMode = 0` handle (requesting `DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE`
 ///    so NT kernel `IoCheckShareAccess` ALWAYS detects any attacker-held open handle -> fail closed on
 ///    `ERROR_SHARING_VIOLATION`!).
-/// 2. Locks the squatted directory's owner + DACL to `SY`/`BA`-only so no non-admin can reopen it.
+/// 2. Locks strictly the top-level squatted directory handle using a non-inheritable protected SDDL
+///    (`D:P(A;;FA;;;SY)(A;;FA;;;BA)`, no `OICI`) via `SetKernelObjectSecurity` so `ntmarta` performs
+///    zero child enumeration or propagation before renaming.
 /// 3. Renames the squatted directory aside to a randomized `.quarantine.*` sibling so the caller can
 ///    atomically create a brand-new NTFS directory object with `CreateDirectoryW` + protected SDDL.
 fn quarantine_squatted_dir(path: &Path) -> Result<PathBuf, String> {
-    verify_no_reparse_ancestors(path)?;
-    try_enable_privilege("SeTakeOwnershipPrivilege");
-    try_enable_privilege("SeRestorePrivilege");
-    try_enable_privilege("SeBackupPrivilege");
+    quarantine_squatted_dir_with_sddl(path, ADMIN_PRIVATE_QUARANTINE_DIR_SDDL, true)
+}
 
-    let excl_access = DELETE
+fn quarantine_squatted_dir_with_sddl(
+    path: &Path,
+    dir_sddl: &str,
+    set_owner: bool,
+) -> Result<PathBuf, String> {
+    verify_no_reparse_ancestors(path)?;
+    if set_owner {
+        try_enable_privilege("SeTakeOwnershipPrivilege");
+        try_enable_privilege("SeRestorePrivilege");
+        try_enable_privilege("SeBackupPrivilege");
+    }
+
+    let mut excl_access = DELETE
         | FILE_LIST_DIRECTORY
         | FILE_ADD_FILE
         | READ_CONTROL
         | WRITE_DAC
-        | WRITE_OWNER
         | FILE_READ_ATTRIBUTES;
+    if set_owner {
+        excl_access |= WRITE_OWNER;
+    }
 
     let excl_handle = match open_exclusive_dir_handle(path, excl_access) {
         Ok((handle, _info)) => {
-            apply_admin_private_acl_on_handle(handle.0, true)?;
+            apply_sddl_on_handle(handle.0, dir_sddl, set_owner, "quarantine")?;
             handle
         }
         Err((code, msg)) if code == ERROR_SHARING_VIOLATION => {
@@ -487,10 +597,11 @@ fn quarantine_squatted_dir(path: &Path) -> Result<PathBuf, String> {
                 msg
             ));
         }
-        Err((code, msg)) if code == ERROR_ACCESS_DENIED => {
-            // Squatter stripped Administrators rights from the DACL: reclaim ownership and lock to
-            // SY/BA first so Administrators can run the exclusive `dwShareMode = 0` handle check.
-            apply_admin_private_acl(path)?;
+        Err((code, msg)) if code == ERROR_ACCESS_DENIED && set_owner => {
+            // Squatter stripped Administrators rights from the DACL: reclaim ownership and lock the
+            // top-level directory strictly with non-inheritable SY/BA-only SDDL via
+            // SetKernelObjectSecurity first, then run the exclusive `dwShareMode = 0` check.
+            apply_custom_protected_sddl(path, dir_sddl, ADMIN_PRIVATE_FILE_SDDL, "quarantine")?;
             match open_exclusive_dir_handle(
                 path,
                 DELETE | FILE_LIST_DIRECTORY | FILE_ADD_FILE | READ_CONTROL | FILE_READ_ATTRIBUTES,
@@ -516,7 +627,7 @@ fn quarantine_squatted_dir(path: &Path) -> Result<PathBuf, String> {
         Err((_code, msg)) => return Err(msg),
     };
 
-    // Release our exclusive handle immediately after locking the directory to SY/BA-only, then
+    // Release our exclusive handle immediately after locking the directory, then
     // rename the squatted directory aside so no pre-planted children or Low-IL SACLs remain.
     drop(excl_handle);
     rename_dir_to_quarantine(path)
@@ -679,61 +790,18 @@ pub fn verify_non_reparse_no_hardlink(path: &Path) -> Result<bool, String> {
 }
 
 /// Applies privileged owner (`SY` or `BA`) + protected `SY`/`BA`-only DACL directly to an already-open
-/// verified file or directory handle (zero path TOCTOU).
+/// verified file or directory handle via `SetKernelObjectSecurity` (zero path TOCTOU, zero child walk).
 pub fn apply_admin_private_acl_on_handle(handle: HANDLE, is_dir: bool) -> Result<(), String> {
     try_enable_privilege("SeTakeOwnershipPrivilege");
     try_enable_privilege("SeRestorePrivilege");
     try_enable_privilege("SeBackupPrivilege");
-
-    let owner_sddl = if current_user_sid_string().as_deref() == Some("S-1-5-18") {
-        "S-1-5-18"
-    } else {
-        "S-1-5-32-544"
-    };
-    let wide_owner = to_wide_null(OsStr::new(owner_sddl));
-    let mut owner_psid = null_mut();
-    if unsafe { ConvertStringSidToSidW(wide_owner.as_ptr(), &mut owner_psid) } == 0
-        || owner_psid.is_null()
-    {
-        return Err(format!("resolve privileged owner SID {}", owner_sddl));
-    }
 
     let sddl = if is_dir {
         ADMIN_PRIVATE_DIR_SDDL
     } else {
         ADMIN_PRIVATE_FILE_SDDL
     };
-    let res = (|| -> Result<(), String> {
-        let (sd, dacl, sacl) = parse_sddl_security_descriptor("<handle>", sddl)?;
-        let mut info_flags = OWNER_SECURITY_INFORMATION
-            | DACL_SECURITY_INFORMATION
-            | PROTECTED_DACL_SECURITY_INFORMATION;
-        if !sacl.is_null() {
-            info_flags |= LABEL_SECURITY_INFORMATION;
-        }
-        let rc = unsafe {
-            SetSecurityInfo(
-                handle,
-                SE_FILE_OBJECT,
-                info_flags,
-                owner_psid,
-                null_mut(),
-                dacl,
-                sacl,
-            )
-        };
-        unsafe { LocalFree(sd as HLOCAL) };
-        if rc != ERROR_SUCCESS {
-            return Err(format!(
-                "SetSecurityInfo(handle) failed with Win32 error {}",
-                rc
-            ));
-        }
-        Ok(())
-    })();
-
-    unsafe { LocalFree(owner_psid as HLOCAL) };
-    res
+    apply_sddl_on_handle(handle, sddl, true, "<handle>")
 }
 
 /// Applies privileged owner (`SY` or `BA`) + protected `SY`/`BA`-only DACL onto an existing
@@ -1482,7 +1550,11 @@ fn build_elevated_webview_sddl(is_dir: bool) -> String {
     }
 }
 
-fn apply_custom_protected_sddl(
+/// Applies privileged owner (`SY` or `BA`) + protected DACL (+ optional Mandatory Integrity Label
+/// SACL) strictly onto the single verified handle for `path` via `SetKernelObjectSecurity` (no
+/// `ntmarta` tree propagation), falling back to two-step ownership reclaim + NTFS file-ID verified
+/// DACL replacement if a squatted object denies `WRITE_DAC`.
+pub fn apply_custom_protected_sddl(
     path: &Path,
     dir_sddl: &str,
     file_sddl: &str,
@@ -1493,133 +1565,56 @@ fn apply_custom_protected_sddl(
     try_enable_privilege("SeRestorePrivilege");
     try_enable_privilege("SeBackupPrivilege");
 
-    let owner_sddl = if current_user_sid_string().as_deref() == Some("S-1-5-18") {
-        "S-1-5-18"
-    } else {
-        "S-1-5-32-544"
-    };
-    let wide_owner = to_wide_null(OsStr::new(owner_sddl));
-    let mut owner_psid = null_mut();
-    if unsafe { ConvertStringSidToSidW(wide_owner.as_ptr(), &mut owner_psid) } == 0
-        || owner_psid.is_null()
-    {
-        return Err(format!("resolve privileged owner SID {}", owner_sddl));
+    let owner_alias = privileged_owner_sddl_alias();
+    let path_label = format!("{}, {}", label, path.display());
+
+    match open_verified_handle(
+        path,
+        READ_CONTROL | WRITE_OWNER | WRITE_DAC | FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        true,
+    ) {
+        Ok((handle, info)) => {
+            let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let sddl = if is_dir { dir_sddl } else { file_sddl };
+            if apply_sddl_on_handle(handle.0, sddl, true, &path_label).is_ok() {
+                return Ok(());
+            }
+        }
+        Err(open_err) => {
+            if open_err.starts_with("refusing ") {
+                return Err(open_err);
+            }
+        }
     }
 
-    let res = (|| -> Result<(), String> {
-        match open_verified_handle(
-            path,
-            READ_CONTROL | WRITE_OWNER | WRITE_DAC | FILE_READ_ATTRIBUTES,
-            SHARE_ALL,
-            true,
-        ) {
-            Ok((handle, info)) => {
-                let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                let sddl = if is_dir { dir_sddl } else { file_sddl };
-                let (sd, dacl, sacl) =
-                    parse_sddl_security_descriptor(&path.display().to_string(), sddl)?;
-                let mut info_flags = OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION;
-                if !sacl.is_null() {
-                    info_flags |= LABEL_SECURITY_INFORMATION;
-                }
-                let rc = unsafe {
-                    SetSecurityInfo(
-                        handle.0,
-                        SE_FILE_OBJECT,
-                        info_flags,
-                        owner_psid,
-                        null_mut(),
-                        dacl,
-                        sacl,
-                    )
-                };
-                unsafe { LocalFree(sd as HLOCAL) };
-                if rc == ERROR_SUCCESS {
-                    return Ok(());
-                }
-            }
-            Err(open_err) => {
-                if open_err.starts_with("refusing ") {
-                    return Err(open_err);
-                }
-            }
-        }
+    // Two-step fallback for squatted directories where an unprivileged user stripped
+    // WRITE_DAC/READ_CONTROL from Administrators: reclaim ownership first, then verify
+    // NTFS volume + file ID on reopen before applying the protected DACL (+ label SACL).
+    let (owner_handle, info1) =
+        open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
+    set_owner_on_handle(owner_handle.0, owner_alias, &path_label)?;
+    drop(owner_handle);
 
-        // Two-step fallback for squatted directories where an unprivileged user stripped
-        // WRITE_DAC/READ_CONTROL from Administrators: reclaim ownership first, then verify
-        // NTFS volume + file ID on reopen before applying the protected DACL (+ label SACL).
-        let (owner_handle, info1) =
-            open_verified_handle(path, WRITE_OWNER | FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
-        let rc_owner = unsafe {
-            SetSecurityInfo(
-                owner_handle.0,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                owner_psid,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        drop(owner_handle);
-        if rc_owner != ERROR_SUCCESS {
-            return Err(format!(
-                "SetSecurityInfo({} OWNER, {}) failed with Win32 error {}",
-                label,
-                path.display(),
-                rc_owner
-            ));
-        }
-
-        let (dacl_handle, info2) = open_verified_handle(
-            path,
-            READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
-            SHARE_ALL,
-            true,
-        )?;
-        if info2.dwVolumeSerialNumber != info1.dwVolumeSerialNumber
-            || info2.nFileIndexHigh != info1.nFileIndexHigh
-            || info2.nFileIndexLow != info1.nFileIndexLow
-        {
-            return Err(format!(
-                "object identity changed during {} ACL hardening of {} (TOCTOU detected)",
-                label,
-                path.display()
-            ));
-        }
-        let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        let sddl = if is_dir { dir_sddl } else { file_sddl };
-        let (sd, dacl, sacl) = parse_sddl_security_descriptor(&path.display().to_string(), sddl)?;
-        let mut info_flags = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-        if !sacl.is_null() {
-            info_flags |= LABEL_SECURITY_INFORMATION;
-        }
-        let rc_dacl = unsafe {
-            SetSecurityInfo(
-                dacl_handle.0,
-                SE_FILE_OBJECT,
-                info_flags,
-                null_mut(),
-                null_mut(),
-                dacl,
-                sacl,
-            )
-        };
-        unsafe { LocalFree(sd as HLOCAL) };
-        if rc_dacl != ERROR_SUCCESS {
-            return Err(format!(
-                "SetSecurityInfo({} DACL, {}) failed with Win32 error {}",
-                label,
-                path.display(),
-                rc_dacl
-            ));
-        }
-        Ok(())
-    })();
-    unsafe { LocalFree(owner_psid as HLOCAL) };
-    res
+    let (dacl_handle, info2) = open_verified_handle(
+        path,
+        READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+        SHARE_ALL,
+        true,
+    )?;
+    if info2.dwVolumeSerialNumber != info1.dwVolumeSerialNumber
+        || info2.nFileIndexHigh != info1.nFileIndexHigh
+        || info2.nFileIndexLow != info1.nFileIndexLow
+    {
+        return Err(format!(
+            "object identity changed during {} ACL hardening of {} (TOCTOU detected)",
+            label,
+            path.display()
+        ));
+    }
+    let is_dir = (info2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    let sddl = if is_dir { dir_sddl } else { file_sddl };
+    apply_sddl_on_handle(dacl_handle.0, sddl, false, &path_label)
 }
 
 fn apply_webview_parent_acl(path: &Path) -> Result<(), String> {
@@ -1704,6 +1699,12 @@ mod tests {
         assert!(validate_local_disk_path(Path::new(r"\\.\C:\ProgramData")).is_err());
         assert!(validate_local_disk_path(Path::new(r"C:\ProgramData\..\Windows")).is_err());
         assert!(validate_local_disk_path(Path::new(r"relative\dir")).is_err());
+        assert!(validate_local_disk_path(Path::new(r"C:\ProgramData\NetworkHelper.")).is_err());
+        assert!(validate_local_disk_path(Path::new(r"C:\ProgramData\NetworkHelper ")).is_err());
+        assert!(
+            validate_local_disk_path(Path::new(r"C:\ProgramData\NetworkHelper \core")).is_err()
+        );
+        assert!(validate_local_disk_path(Path::new(r"C:\ProgramData\NetworkHelper:ads")).is_err());
     }
 
     #[test]
@@ -1762,26 +1763,8 @@ mod tests {
                 true,
             )
             .expect("open handle with READ_CONTROL | WRITE_DAC");
-            let (sd, dacl, _sacl) =
-                parse_sddl_security_descriptor(&target.display().to_string(), sddl).unwrap();
-            let rc = unsafe {
-                SetSecurityInfo(
-                    handle.0,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null_mut(),
-                )
-            };
-            unsafe { LocalFree(sd as HLOCAL) };
-            assert_eq!(
-                rc,
-                ERROR_SUCCESS,
-                "SetSecurityInfo(DACL|PROTECTED) must succeed on {} when handle has READ_CONTROL",
-                target.display()
-            );
+            apply_sddl_on_handle(handle.0, sddl, false, &target.display().to_string())
+                .expect("SetKernelObjectSecurity(DACL) must succeed on verified handle");
 
             let mut out_sd: PSECURITY_DESCRIPTOR = null_mut();
             let qrc = unsafe {
@@ -1807,11 +1790,146 @@ mod tests {
             assert_ne!(
                 ctrl & SE_DACL_PROTECTED,
                 0,
-                "SE_DACL_PROTECTED must be set on {}",
+                "SE_DACL_PROTECTED must be preserved on {}",
                 target.display()
             );
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kernel_object_security_sets_protected_oici_and_quarantines_without_traversing_locked_child()
+    {
+        use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+
+        let sid = current_user_sid_string().expect("current user SID");
+        let root = temp_dir("no-ntmarta-walk");
+        let parent = root.join("NetworkHelper-Squat");
+        let locked_child = parent.join("locked-child");
+        std::fs::create_dir_all(&locked_child).unwrap();
+
+        let read_sddl = |p: &Path| -> (u16, String) {
+            let (h, _) =
+                open_verified_handle(p, READ_CONTROL | FILE_READ_ATTRIBUTES, SHARE_ALL, true)
+                    .expect("open for READ_CONTROL");
+            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+            let rc = unsafe {
+                GetSecurityInfo(
+                    h.0,
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    &mut sd,
+                )
+            };
+            assert_eq!(rc, ERROR_SUCCESS);
+            let mut ctrl = 0u16;
+            let mut rev = 0u32;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorControl(sd, &mut ctrl, &mut rev) },
+                0
+            );
+            let mut s_ptr: *mut u16 = null_mut();
+            let mut s_len = 0u32;
+            assert_ne!(
+                unsafe {
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                        sd,
+                        SDDL_REVISION_1,
+                        DACL_SECURITY_INFORMATION,
+                        &mut s_ptr,
+                        &mut s_len,
+                    )
+                },
+                0
+            );
+            let text = unsafe {
+                let mut len = 0usize;
+                while *s_ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let out = String::from_utf16_lossy(std::slice::from_raw_parts(s_ptr, len));
+                LocalFree(s_ptr as HLOCAL);
+                LocalFree(sd as HLOCAL);
+                out
+            };
+            (ctrl, text)
+        };
+
+        // 1. Place a restricted DACL on the child denying WRITE_DAC (0x00040000) to current user
+        //    (and NOT protected from inheritance so ntmarta's SetSecurityInfo propagation would try
+        //    to open & rewrite the child's DACL!).
+        let deny_child_sddl = format!(
+            "D:(D;;0x00040000;;;{})(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x001301bf;;;{})",
+            sid, sid
+        );
+        {
+            let (ch, _) = open_verified_handle(
+                &locked_child,
+                READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                true,
+            )
+            .expect("open child for WRITE_DAC");
+            apply_sddl_on_handle(ch.0, &deny_child_sddl, false, "lock child").unwrap();
+        }
+        let (_child_ctrl_before, child_sddl_before) = read_sddl(&locked_child);
+
+        // 2. Apply protected OICI DACL (+ Medium-IL SACL) onto `parent` via `apply_sddl_on_handle`.
+        //    Must succeed without Win32 Error 5, preserve SE_DACL_PROTECTED + OICI ACEs on parent,
+        //    AND leave `locked_child`'s DACL completely untouched (zero ntmarta child walk).
+        let parent_oici_sddl = format!(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})S:(ML;OICI;NW;;;ME)",
+            sid
+        );
+        {
+            let (ph, _) = open_verified_handle(
+                &parent,
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                true,
+            )
+            .expect("open parent");
+            apply_sddl_on_handle(ph.0, &parent_oici_sddl, false, "parent oici")
+                .expect("apply_sddl_on_handle must succeed even with locked child");
+        }
+        let (parent_ctrl, parent_sddl_after) = read_sddl(&parent);
+        assert_ne!(
+            parent_ctrl & SE_DACL_PROTECTED,
+            0,
+            "SE_DACL_PROTECTED must be set"
+        );
+        assert!(
+            parent_sddl_after.contains("OICI"),
+            "parent DACL must retain OICI inheritance flags for future children: {}",
+            parent_sddl_after
+        );
+        let (_child_ctrl_after, child_sddl_after) = read_sddl(&locked_child);
+        assert_eq!(
+            child_sddl_after, child_sddl_before,
+            "SetKernelObjectSecurity must NOT traverse or mutate existing child DACL"
+        );
+
+        // 3. Quarantine the squatted directory with non-inheritable SDDL while locked child exists.
+        assert!(!ADMIN_PRIVATE_QUARANTINE_DIR_SDDL.contains("OICI"));
+        let quarantine_test_sddl = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{})", sid);
+        let quarantined = quarantine_squatted_dir_with_sddl(&parent, &quarantine_test_sddl, false)
+            .expect("quarantine_squatted_dir must succeed even with locked child");
+        assert!(!parent.exists());
+        assert!(quarantined.is_dir());
+
+        // Restore child DACL before removing temp directory.
+        let restore_sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})", sid);
+        let q_child = quarantined.join("locked-child");
+        if let Ok((ch, _)) =
+            open_verified_handle(&q_child, WRITE_DAC | FILE_READ_ATTRIBUTES, SHARE_ALL, true)
+        {
+            let _ = apply_sddl_on_handle(ch.0, &restore_sddl, false, "restore child");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

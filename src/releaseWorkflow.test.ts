@@ -4,9 +4,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { verifyDraftReleaseAssets } from "../scripts/verify-release-assets.mjs";
+import { parseSha256SumsText, verifyDraftReleaseAssets } from "../scripts/verify-release-assets.mjs";
 
 const REPO_ROOT = path.resolve(__dirname, "..");
+const VERIFY_SCRIPT = path.join(REPO_ROOT, "scripts", "verify-release-assets.mjs");
+
+function makeCompleteChecksums(): Record<string, string> {
+  return {
+    // Include GitHub space-to-dot asset name normalization for Windows installer.
+    "SHA256SUMS-x86_64-pc-windows-msvc.txt": `${"a".repeat(64)}  NetworkHelper Desktop_1.5.7_x64-setup.exe\n`,
+    "SHA256SUMS-aarch64-apple-darwin.txt": `${"b".repeat(64)} *./NetworkHelper.Desktop_1.5.7_aarch64.dmg\n`,
+    "SHA256SUMS-x86_64-unknown-linux-gnu.txt": [
+      `${"c".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.AppImage`,
+      `${"d".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.deb`,
+      `${"e".repeat(64)}  NetworkHelper.Desktop_1.5.7-1.x86_64.rpm`,
+    ].join("\n"),
+  };
+}
 
 function makeCompleteRelease(tag = "v1.5.7") {
   return {
@@ -67,7 +81,7 @@ describe("release workflow pre-publish verification", () => {
     expect(tagRes.errors.join("\n")).toMatch(/tag mismatch/i);
   });
 
-  it("configures publish-release with GH_REPO, explicit --repo flags, and a working inline asset gate outside a git repo", () => {
+  it("configures publish-release with checkout (persist-credentials: false) and runs verify-release-assets.mjs on downloaded SHA256SUMS", () => {
     const workflow = fs.readFileSync(
       path.join(REPO_ROOT, ".github", "workflows", "release.yml"),
       "utf8",
@@ -76,56 +90,117 @@ describe("release workflow pre-publish verification", () => {
     expect(publishIdx).toBeGreaterThan(-1);
     const publishJob = workflow.slice(publishIdx);
 
+    expect(publishJob).toMatch(/uses:\s*actions\/checkout@/);
+    expect(publishJob).toContain("persist-credentials: false");
     expect(publishJob).toContain("GH_REPO: ${{ github.repository }}");
+    expect(publishJob).toContain(
+      `gh release download "$RELEASE_TAG" --repo "$GH_REPO" --pattern 'SHA256SUMS-*.txt' --dir "$SUMS_DIR"`,
+    );
     expect(publishJob).toContain('gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,tagName,assets');
+    expect(publishJob).toContain(
+      'node scripts/verify-release-assets.mjs "$RELEASE_TAG" --checksums-dir "$SUMS_DIR"',
+    );
     expect(publishJob).toContain('gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false');
 
-    // Extract and run the exact inline Node verification script from publish-release inside an empty non-git directory
-    const scriptMatch = publishJob.match(/node -e '([\s\S]*?)'\r?\n\s*- name: Publish Draft GitHub Release/);
-    expect(scriptMatch, "publish-release inline verification script must exist").not.toBeNull();
-    const inlineScript = scriptMatch![1];
+    // Run --self-test dry-run check.
+    const selfOut = execFileSync(process.execPath, [VERIFY_SCRIPT, "--self-test"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    expect(selfOut).toContain("Self-test passed.");
 
-    const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "nh-release-verify-"));
+    const sumsDir = fs.mkdtempSync(path.join(os.tmpdir(), "nh-release-sums-"));
     try {
-      const okOut = execFileSync(process.execPath, ["-e", inlineScript], {
-        cwd: emptyDir,
-        encoding: "utf8",
-        input: JSON.stringify(makeCompleteRelease("v1.5.7")),
-        env: {
-          ...process.env,
-          RELEASE_TAG: "v1.5.7",
-          GH_REPO: "Codfish789/NetworkHelper-Desktop",
-        },
-      });
-      expect(okOut).toContain("Verified draft release v1.5.7 on Codfish789/NetworkHelper-Desktop");
+      const checksums = makeCompleteChecksums();
+      for (const [name, content] of Object.entries(checksums)) {
+        fs.writeFileSync(path.join(sumsDir, name), content, "utf8");
+      }
 
-      const incomplete = makeCompleteRelease("v1.5.7");
-      incomplete.assets = incomplete.assets.filter((a) => !a.name.endsWith(".dmg"));
+      const okOut = execFileSync(
+        process.execPath,
+        [VERIFY_SCRIPT, "v1.5.7", "--checksums-dir", sumsDir],
+        {
+          cwd: REPO_ROOT,
+          encoding: "utf8",
+          input: JSON.stringify(makeCompleteRelease("v1.5.7")),
+        },
+      );
+      expect(okOut).toContain("Verified draft release v1.5.7");
+      expect(okOut).toContain("5 SHA-256 checksummed installers");
+
+      // Drop RPM entry from Linux SHA256SUMS -> must fail before un-drafting.
+      fs.writeFileSync(
+        path.join(sumsDir, "SHA256SUMS-x86_64-unknown-linux-gnu.txt"),
+        [
+          `${"c".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.AppImage`,
+          `${"d".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.deb`,
+        ].join("\n"),
+        "utf8",
+      );
       let failStderr = "";
       let exitCode = 0;
       try {
-        execFileSync(process.execPath, ["-e", inlineScript], {
-          cwd: emptyDir,
-          encoding: "utf8",
-          input: JSON.stringify(incomplete),
-          env: {
-            ...process.env,
-            RELEASE_TAG: "v1.5.7",
-            GH_REPO: "Codfish789/NetworkHelper-Desktop",
+        execFileSync(
+          process.execPath,
+          [VERIFY_SCRIPT, "v1.5.7", "--checksums-dir", sumsDir],
+          {
+            cwd: REPO_ROOT,
+            encoding: "utf8",
+            input: JSON.stringify(makeCompleteRelease("v1.5.7")),
+            stdio: ["pipe", "pipe", "pipe"],
           },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
+        );
       } catch (err: unknown) {
         const e = err as { status?: number; stderr?: string };
         exitCode = e.status ?? 1;
         failStderr = String(e.stderr ?? "");
       }
       expect(exitCode).toBe(1);
-      expect(failStderr).toContain("macOS installer (*.dmg)");
+      expect(failStderr).toContain("NetworkHelper.Desktop_1.5.7-1.x86_64.rpm");
       expect(failStderr).toContain("Leaving release in draft state.");
     } finally {
-      fs.rmSync(emptyDir, { recursive: true, force: true });
+      fs.rmSync(sumsDir, { recursive: true, force: true });
     }
+  });
+
+  it("validates SHA256SUMS content strictly (rejects malformed hashes, empty manifests, and conflicting duplicates)", () => {
+    expect(parseSha256SumsText("", "SHA256SUMS.txt").ok).toBe(false);
+    expect(parseSha256SumsText("# comment only\n", "SHA256SUMS.txt").ok).toBe(false);
+    expect(parseSha256SumsText("deadbeef  app.exe\n", "SHA256SUMS.txt").ok).toBe(false);
+    expect(
+      parseSha256SumsText(
+        `${"a".repeat(64)}  NetworkHelper Desktop_1.5.7.exe\n${"b".repeat(64)}  NetworkHelper.Desktop_1.5.7.exe\n`,
+        "SHA256SUMS.txt",
+      ).ok,
+    ).toBe(false);
+
+    const release = makeCompleteRelease("v1.5.7");
+    const validSums = makeCompleteChecksums();
+    const okRes = verifyDraftReleaseAssets(release, "v1.5.7", {
+      checksums: validSums,
+      requireChecksums: true,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.verifiedInstallers["NetworkHelper.Desktop_1.5.7_x64-setup.exe"]).toBe(
+      "a".repeat(64),
+    );
+
+    const badRes = verifyDraftReleaseAssets(release, "v1.5.7", {
+      checksums: {
+        ...validSums,
+        "SHA256SUMS-aarch64-apple-darwin.txt": "zzzz  NetworkHelper.Desktop_1.5.7_aarch64.dmg\n",
+      },
+      requireChecksums: true,
+    });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.errors.join("\n")).toMatch(/Malformed SHA-256 entry/i);
+
+    const missingManifestRes = verifyDraftReleaseAssets(release, "v1.5.7", {
+      checksums: {},
+      requireChecksums: true,
+    });
+    expect(missingManifestRes.ok).toBe(false);
+    expect(missingManifestRes.errors.join("\n")).toMatch(/Missing downloaded checksum manifest/i);
   });
 
   it("reports actionable diagnostics in stage-sidecars.mjs when a pinned Core release is unavailable", () => {

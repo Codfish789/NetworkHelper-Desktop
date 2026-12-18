@@ -325,6 +325,7 @@ export const zhCN: TranslationMap = {
   "toast.automationSaved": "自动化配置已保存",
   "toast.schedulerUpdated": "排程状态已更新",
   "toast.settingsConflict": "设置存在冲突（{fields}），请检查后再次保存以覆盖。",
+  "toast.settingsSavedRuntimeFailed": "设置已保存，但运行时应用失败：{error}",
   "toast.jobCanceled": "任务已停止",
   "toast.appliedSuccess": "优化已应用",
   "toast.appliedPartial": "已应用（含警告）：{detail}",

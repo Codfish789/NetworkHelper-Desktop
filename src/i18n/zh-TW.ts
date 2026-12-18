@@ -325,6 +325,7 @@ export const zhTW: TranslationMap = {
   "toast.automationSaved": "自動化設定已儲存",
   "toast.schedulerUpdated": "排程狀態已更新",
   "toast.settingsConflict": "設定發生衝突（{fields}），請檢視後再次儲存以覆寫。",
+  "toast.settingsSavedRuntimeFailed": "設定已儲存，但執行時套用失敗：{error}",
   "toast.jobCanceled": "任務已停止",
   "toast.appliedSuccess": "變更已套用",
   "toast.appliedPartial": "已套用（含警告）：{detail}",

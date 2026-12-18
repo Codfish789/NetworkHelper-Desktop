@@ -512,10 +512,85 @@ fn resolve_abs_env_dir(var: &str) -> Option<PathBuf> {
     Some(p)
 }
 
+#[cfg(unix)]
+fn unix_passwd_home_dir() -> Option<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid = unsafe { libc::geteuid() };
+    let mut buf_len = 16 * 1024usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == 0 {
+            if res.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            if bytes.is_empty() || bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                return None;
+            }
+            let p = PathBuf::from(OsStr::from_bytes(bytes));
+            if reject_unsafe_path_prefix(&p).is_err()
+                || !p.is_absolute()
+                || p.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return None;
+            }
+            return Some(p);
+        }
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        return None;
+    }
+}
+
+#[cfg(any(unix, test))]
+fn desktop_app_local_data_dir_unix_from(
+    is_macos: bool,
+    xdg_data_home: Option<PathBuf>,
+    env_home: Option<PathBuf>,
+    passwd_home: Option<PathBuf>,
+    temp_dir: PathBuf,
+    uid: u32,
+) -> PathBuf {
+    let home = env_home.or(passwd_home);
+    if is_macos {
+        if let Some(h) = home {
+            return h
+                .join("Library")
+                .join("Application Support")
+                .join("NetworkHelper Desktop");
+        }
+    } else {
+        if let Some(xdg) = xdg_data_home {
+            return xdg.join("NetworkHelper Desktop");
+        }
+        if let Some(h) = home {
+            return h.join(".local").join("share").join("NetworkHelper Desktop");
+        }
+    }
+    // Scope any shared-temp fallback by UID so distinct local users never collide.
+    temp_dir.join(format!("NetworkHelper Desktop-{}", uid))
+}
+
 /// Returns the platform-standard local data directory root for NetworkHelper Desktop:
 /// - Windows: `%LOCALAPPDATA%\NetworkHelper Desktop`
-/// - macOS:   `$HOME/Library/Application Support/NetworkHelper Desktop`
-/// - Linux:   `$XDG_DATA_HOME/NetworkHelper Desktop` or `$HOME/.local/share/NetworkHelper Desktop`
+/// - macOS:   `$HOME` (or `getpwuid_r`) `/Library/Application Support/NetworkHelper Desktop`
+/// - Linux:   `$XDG_DATA_HOME/NetworkHelper Desktop` or `$HOME` (or `getpwuid_r`) `/.local/share/NetworkHelper Desktop`
+/// - Unix fallback when home is unavailable: `<temp>/NetworkHelper Desktop-<uid>`
 pub fn desktop_app_local_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
@@ -524,19 +599,18 @@ pub fn desktop_app_local_data_dir() -> PathBuf {
             .unwrap_or_else(std::env::temp_dir);
         base.join("NetworkHelper Desktop")
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
-        let base = resolve_abs_env_dir("HOME")
-            .map(|h| h.join("Library").join("Application Support"))
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("NetworkHelper Desktop")
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let base = resolve_abs_env_dir("XDG_DATA_HOME")
-            .or_else(|| resolve_abs_env_dir("HOME").map(|h| h.join(".local").join("share")))
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("NetworkHelper Desktop")
+        #[allow(clippy::unnecessary_cast)]
+        let uid = unsafe { libc::geteuid() as u32 };
+        desktop_app_local_data_dir_unix_from(
+            cfg!(target_os = "macos"),
+            resolve_abs_env_dir("XDG_DATA_HOME"),
+            resolve_abs_env_dir("HOME"),
+            unix_passwd_home_dir(),
+            std::env::temp_dir(),
+            uid,
+        )
     }
 }
 
@@ -2689,5 +2763,59 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unix_local_data_dir_uses_passwd_home_and_scopes_temp_fallback_by_uid() {
+        let tmp = PathBuf::from("/tmp");
+        assert_eq!(
+            desktop_app_local_data_dir_unix_from(
+                false,
+                Some(PathBuf::from("/home/alice/.xdg")),
+                Some(PathBuf::from("/home/alice")),
+                Some(PathBuf::from("/home/passwd")),
+                tmp.clone(),
+                1001,
+            ),
+            PathBuf::from("/home/alice/.xdg").join("NetworkHelper Desktop")
+        );
+        // Falls back to getpwuid_r home when HOME is unset.
+        assert_eq!(
+            desktop_app_local_data_dir_unix_from(
+                false,
+                None,
+                None,
+                Some(PathBuf::from("/home/passwd")),
+                tmp.clone(),
+                1001,
+            ),
+            PathBuf::from("/home/passwd")
+                .join(".local")
+                .join("share")
+                .join("NetworkHelper Desktop")
+        );
+        assert_eq!(
+            desktop_app_local_data_dir_unix_from(
+                true,
+                None,
+                None,
+                Some(PathBuf::from("/Users/passwd")),
+                tmp.clone(),
+                501,
+            ),
+            PathBuf::from("/Users/passwd")
+                .join("Library")
+                .join("Application Support")
+                .join("NetworkHelper Desktop")
+        );
+        // Scopes temp fallback with UID when neither env nor passwd home exists.
+        assert_eq!(
+            desktop_app_local_data_dir_unix_from(false, None, None, None, tmp.clone(), 1001),
+            tmp.join("NetworkHelper Desktop-1001")
+        );
+        assert_eq!(
+            desktop_app_local_data_dir_unix_from(true, None, None, None, tmp.clone(), 502),
+            tmp.join("NetworkHelper Desktop-502")
+        );
     }
 }

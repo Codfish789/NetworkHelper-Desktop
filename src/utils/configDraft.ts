@@ -41,6 +41,12 @@ export type ConfigSaveResult<T extends object> =
       values: T;
     }
   | {
+      status: "partial";
+      version: number;
+      values: T;
+      error: string;
+    }
+  | {
       status: "conflict";
       baseVersion: number;
       baseValues: T;
@@ -273,4 +279,206 @@ export function buildLoggingPatch(
   if (diff.logLevel !== undefined) patch.logLevel = diff.logLevel;
   if (diff.logFileEnabled !== undefined) patch.logFileEnabled = diff.logFileEnabled;
   return patch;
+}
+
+export interface SaveConfigGroupOptions<T extends object, TKey extends string = string> {
+  submission: ConfigGroupSubmission<T>;
+  extract: (snap: CoreSnapshot) => T;
+  buildPatch: (diff: Partial<T>) => Record<string, unknown>;
+  fieldLabels: Record<keyof T, TKey>;
+  successToastKey: TKey;
+  validateRebased?: (merged: T) => TKey | null;
+  afterPatch?: (ctx: {
+    diff: Partial<T>;
+    appliedValues: T;
+    latestSnapshot: CoreSnapshot;
+  }) => Promise<void>;
+  patchConfig: (payload: Record<string, unknown>) => Promise<unknown>;
+  fetchLatestSnapshot: () => Promise<CoreSnapshot | null | undefined>;
+  getCurrentSnapshot: () => CoreSnapshot | null | undefined;
+  pushToast: (tone: "success" | "warn" | "error" | "info", message: string) => void;
+  translate: (
+    key:
+      | TKey
+      | "toast.actionFailed"
+      | "toast.settingsConflict"
+      | "toast.settingsSavedRuntimeFailed",
+    vars?: Record<string, string | number>,
+  ) => string;
+  maxRebases?: number;
+}
+
+/**
+ * Saves a configuration group with optimistic-concurrency 3-way conflict rebasing.
+ *
+ * Guarantees:
+ * - Once `patchConfig` commits, `baseVersion`/`baseValues` are synced to the committed snapshot
+ *   BEFORE invoking `afterPatch` so a runtime-apply failure returns `status: "partial"` with the
+ *   fresh committed version rather than leaving a stale `baseVersion` or throwing.
+ * - Retrying when `diff` is empty (after a partial runtime-apply failure) or when a stale retry
+ *   hits `VERSION_CONFLICT` with `reconcileConfigConflict().kind === "noop"` still executes
+ *   `afterPatch` so live runtime state is reconciled instead of silently skipped.
+ */
+export async function executeConfigGroupSaveWithRebase<
+  T extends object,
+  TKey extends string = string,
+>(opts: SaveConfigGroupOptions<T, TKey>): Promise<ConfigSaveResult<T>> {
+  const maxRebases = opts.maxRebases ?? 3;
+  let curBaseVersion = opts.submission.baseVersion;
+  let curBase = opts.submission.baseValues;
+  let curDraft = opts.submission.draftValues;
+
+  const runAfterPatch = async (
+    diff: Partial<T>,
+    appliedValues: T,
+    latestSnapshot: CoreSnapshot | null | undefined,
+    fallbackVersion: number,
+    fallbackValues: T,
+    emitSuccessToast: boolean,
+  ): Promise<ConfigSaveResult<T>> => {
+    if (opts.afterPatch && latestSnapshot) {
+      try {
+        await opts.afterPatch({
+          diff,
+          appliedValues,
+          latestSnapshot,
+        });
+        await opts.fetchLatestSnapshot().catch(() => null);
+      } catch (afterErr) {
+        const msg = afterErr instanceof Error ? afterErr.message : String(afterErr);
+        opts.pushToast("warn", opts.translate("toast.settingsSavedRuntimeFailed", { error: msg }));
+        const refreshed =
+          (await opts.fetchLatestSnapshot().catch(() => null)) ??
+          opts.getCurrentSnapshot() ??
+          latestSnapshot;
+        return {
+          status: "partial",
+          version: refreshed?.configVersion ?? fallbackVersion,
+          values: refreshed ? opts.extract(refreshed) : fallbackValues,
+          error: msg,
+        };
+      }
+    }
+    const finalSnap = opts.getCurrentSnapshot() ?? latestSnapshot;
+    if (emitSuccessToast) {
+      opts.pushToast("success", opts.translate(opts.successToastKey));
+    }
+    return {
+      status: "saved",
+      version: finalSnap?.configVersion ?? fallbackVersion,
+      values: finalSnap ? opts.extract(finalSnap) : fallbackValues,
+    };
+  };
+
+  for (let attempt = 0; attempt <= maxRebases; attempt++) {
+    const diff = diffFields(curBase, curDraft);
+    if (!hasDiff(diff)) {
+      const latest = (await opts.fetchLatestSnapshot()) ?? opts.getCurrentSnapshot();
+      const committedVersion = latest?.configVersion ?? curBaseVersion;
+      const committedValues = latest ? opts.extract(latest) : curDraft;
+      curBaseVersion = committedVersion;
+      curBase = committedValues;
+      return runAfterPatch(
+        diff,
+        curDraft,
+        latest,
+        committedVersion,
+        committedValues,
+        Boolean(opts.afterPatch && latest),
+      );
+    }
+
+    const patchBody = opts.buildPatch(diff);
+    const payload: Record<string, unknown> = {
+      expectedVersion: curBaseVersion,
+      ...patchBody,
+    };
+
+    let patchSucceeded = false;
+    try {
+      await opts.patchConfig(payload);
+      patchSucceeded = true;
+    } catch (err) {
+      if (!isVersionConflictError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opts.pushToast("error", opts.translate("toast.actionFailed", { error: msg }));
+        throw err;
+      }
+
+      const freshSnap = await opts.fetchLatestSnapshot();
+      if (!freshSnap) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opts.pushToast("error", opts.translate("toast.actionFailed", { error: msg }));
+        throw err;
+      }
+
+      const remoteVersion = freshSnap.configVersion;
+      const remoteValues = opts.extract(freshSnap);
+      const reconciled = reconcileConfigConflict(curBase, curDraft, remoteValues);
+
+      if (reconciled.kind === "conflict") {
+        const fieldsText = reconciled.conflictingFields
+          .map((f) => opts.translate(opts.fieldLabels[f]))
+          .join(", ");
+        opts.pushToast("warn", opts.translate("toast.settingsConflict", { fields: fieldsText }));
+        return {
+          status: "conflict",
+          baseVersion: remoteVersion,
+          baseValues: remoteValues,
+          mergedDraft: reconciled.mergedDraft,
+          conflictingFields: reconciled.conflictingFields,
+        };
+      }
+
+      if (reconciled.kind === "noop") {
+        const prevBase = curBase;
+        curBaseVersion = remoteVersion;
+        curBase = remoteValues;
+        return runAfterPatch(
+          diffFields(prevBase, remoteValues),
+          remoteValues,
+          freshSnap,
+          remoteVersion,
+          remoteValues,
+          true,
+        );
+      }
+
+      if (opts.validateRebased) {
+        const invalidKey = opts.validateRebased(reconciled.mergedDraft);
+        if (invalidKey) {
+          opts.pushToast("error", opts.translate(invalidKey));
+          return {
+            status: "conflict",
+            baseVersion: remoteVersion,
+            baseValues: remoteValues,
+            mergedDraft: reconciled.mergedDraft,
+            conflictingFields: Object.keys(reconciled.retryDiff) as (keyof T)[],
+          };
+        }
+      }
+
+      if (remoteVersion === curBaseVersion || attempt === maxRebases) {
+        const msg = err instanceof Error ? err.message : String(err);
+        opts.pushToast("error", opts.translate("toast.actionFailed", { error: msg }));
+        throw err;
+      }
+
+      curBaseVersion = remoteVersion;
+      curBase = remoteValues;
+      curDraft = reconciled.mergedDraft;
+    }
+
+    if (patchSucceeded) {
+      const latest =
+        (await opts.fetchLatestSnapshot().catch(() => null)) ?? opts.getCurrentSnapshot();
+      const committedVersion = latest?.configVersion ?? curBaseVersion + 1;
+      const committedValues = latest ? opts.extract(latest) : curDraft;
+      curBaseVersion = committedVersion;
+      curBase = committedValues;
+      return runAfterPatch(diff, curDraft, latest, committedVersion, committedValues, true);
+    }
+  }
+
+  throw new Error("Configuration conflict retry limit exceeded");
 }

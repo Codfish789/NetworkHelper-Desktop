@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { DEMO_SNAPSHOT } from "../services/demoData";
 import {
   buildIpAutoUpdatePatch,
@@ -6,12 +6,14 @@ import {
   buildSchedulerPatch,
   buildSpeedTestPatch,
   diffFields,
+  executeConfigGroupSaveWithRebase,
   extractIpAutoUpdateSettings,
   extractLoggingSettings,
   extractSchedulerSettings,
   extractSpeedTestSettings,
   reconcileConfigConflict,
   type LoggingSettingsValues,
+  type SpeedTestSettingsValues,
 } from "./configDraft";
 
 describe("configDraft diffing, extraction, and 3-way conflict reconciliation", () => {
@@ -143,5 +145,126 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
       logLevel: "info",
       logFileEnabled: true,
     });
+  });
+
+  it("syncs baseVersion on afterPatch failure and retries afterPatch on empty diff and noop conflict", async () => {
+    const initialSnap = structuredClone(DEMO_SNAPSHOT);
+    initialSnap.configVersion = 12;
+    initialSnap.config = {
+      ...initialSnap.config,
+      speedTestSchedule: { enabled: false, intervalSec: 3600, applyOnSuccess: false },
+    };
+    initialSnap.speedTestSchedule = {
+      ...initialSnap.speedTestSchedule!,
+      enabled: false,
+      running: false,
+      intervalSec: 3600,
+      applyOnSuccess: false,
+    };
+
+    let serverSnap = structuredClone(initialSnap);
+    const toasts: { tone: string; message: string }[] = [];
+    const patchConfig = vi.fn(async (payload: Record<string, unknown>) => {
+      if (payload.expectedVersion !== serverSnap.configVersion) {
+        throw new Error("[VERSION_CONFLICT] stale version");
+      }
+      serverSnap = structuredClone(serverSnap);
+      serverSnap.configVersion += 1;
+      serverSnap.config = {
+        ...serverSnap.config,
+        speedTestSchedule: {
+          ...(serverSnap.config?.speedTestSchedule as Record<string, unknown>),
+          ...(payload.speedTestSchedule as Record<string, unknown>),
+        },
+      };
+      serverSnap.speedTestSchedule = {
+        ...serverSnap.speedTestSchedule!,
+        enabled: Boolean((serverSnap.config.speedTestSchedule as { enabled: boolean }).enabled),
+      };
+    });
+    const fetchLatestSnapshot = vi.fn(async () => structuredClone(serverSnap));
+    const afterPatch = vi
+      .fn<
+        (ctx: {
+          diff: Partial<SpeedTestSettingsValues>;
+          appliedValues: SpeedTestSettingsValues;
+        }) => Promise<void>
+      >()
+      // 1st attempt: patchConfig succeeds (v12 -> v13), afterPatch throws VERSION_CONFLICT-like runtime error.
+      .mockRejectedValueOnce(new Error("VERSION_CONFLICT in runtime worker"))
+      // 2nd attempt (retry with synced baseVersion=13, empty diff): succeeds.
+      .mockResolvedValueOnce(undefined)
+      // 3rd attempt (stale caller baseVersion=12 -> noop conflict): succeeds.
+      .mockResolvedValueOnce(undefined);
+
+    const baseOpts = {
+      extract: extractSpeedTestSettings,
+      buildPatch: buildSpeedTestPatch,
+      fieldLabels: {
+        enabled: "enabled",
+        intervalSec: "intervalSec",
+        applyOnSuccess: "applyOnSuccess",
+      } as Record<keyof SpeedTestSettingsValues, string>,
+      successToastKey: "toast.automationSaved",
+      afterPatch,
+      patchConfig,
+      fetchLatestSnapshot,
+      getCurrentSnapshot: () => serverSnap,
+      pushToast: (tone: string, message: string) => toasts.push({ tone, message }),
+      translate: (key: string, vars?: Record<string, string | number>) =>
+        vars ? `${key}:${JSON.stringify(vars)}` : key,
+    };
+
+    const baseValues: SpeedTestSettingsValues = {
+      enabled: false,
+      intervalSec: 3600,
+      applyOnSuccess: false,
+    };
+    const draftValues: SpeedTestSettingsValues = {
+      enabled: true,
+      intervalSec: 3600,
+      applyOnSuccess: false,
+    };
+
+    // 1. patchConfig commits v13, afterPatch fails -> returns `partial` with updated version 13 (never stale 12, never re-patches).
+    const res1 = await executeConfigGroupSaveWithRebase({
+      ...baseOpts,
+      submission: { baseVersion: 12, baseValues, draftValues },
+    });
+    expect(patchConfig).toHaveBeenCalledTimes(1);
+    expect(afterPatch).toHaveBeenCalledTimes(1);
+    expect(res1).toEqual({
+      status: "partial",
+      version: 13,
+      values: draftValues,
+      error: "VERSION_CONFLICT in runtime worker",
+    });
+    expect(toasts[0]?.tone).toBe("warn");
+    expect(toasts[0]?.message).toContain("toast.settingsSavedRuntimeFailed");
+
+    // 2. Retry with synced baseVersion=13 & matching baseValues/draftValues -> skips patchConfig, STILL runs afterPatch!
+    const res2 = await executeConfigGroupSaveWithRebase({
+      ...baseOpts,
+      submission: { baseVersion: 13, baseValues: draftValues, draftValues },
+    });
+    expect(patchConfig).toHaveBeenCalledTimes(1);
+    expect(afterPatch).toHaveBeenCalledTimes(2);
+    expect(res2).toEqual({ status: "saved", version: 13, values: draftValues });
+    expect(toasts[1]).toEqual({ tone: "success", message: "toast.automationSaved" });
+
+    // 3. Stale caller with baseVersion=12 hits VERSION_CONFLICT -> reconcile returns `noop` -> STILL runs afterPatch!
+    const res3 = await executeConfigGroupSaveWithRebase({
+      ...baseOpts,
+      submission: { baseVersion: 12, baseValues, draftValues },
+    });
+    expect(patchConfig).toHaveBeenCalledTimes(2);
+    expect(afterPatch).toHaveBeenCalledTimes(3);
+    expect(afterPatch).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        diff: { enabled: true },
+        appliedValues: draftValues,
+      }),
+    );
+    expect(res3).toEqual({ status: "saved", version: 13, values: draftValues });
   });
 });

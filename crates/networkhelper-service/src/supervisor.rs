@@ -568,7 +568,9 @@ impl CoreSupervisor {
                 // Fallback to local IPC shutdown (critical on Windows when Core runs in IPC-only mode).
                 if !api_shutdown_sent {
                     if let Some(ref ipc_path) = endpoint.ipc_path {
-                        if send_ipc_shutdown(ipc_path, endpoint.secret.as_deref()).await {
+                        if send_ipc_shutdown(ipc_path, endpoint.secret.as_deref(), expected_pid)
+                            .await
+                        {
                             api_shutdown_sent = true;
                         }
                     }
@@ -762,9 +764,176 @@ fn is_valid_local_ipc_path(raw: &str) -> bool {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn verify_windows_shutdown_pipe_peer(
+    server_pid: u32,
+    expected_pid: Option<u32>,
+    owner_sid: &str,
+) -> Result<(), String> {
+    if server_pid == 0 {
+        return Err("Named Pipe server reported invalid PID 0".into());
+    }
+    if owner_sid != "S-1-5-18" && owner_sid != "S-1-5-32-544" {
+        return Err(format!(
+            "Named Pipe owned by non-privileged SID {}",
+            owner_sid
+        ));
+    }
+    if let Some(exp) = expected_pid {
+        if server_pid != exp {
+            return Err(format!(
+                "Named Pipe server PID {} does not match supervised Core PID {}",
+                server_pid, exp
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn verify_unix_shutdown_peer(
+    peer_uid: u32,
+    peer_pid: Option<u32>,
+    expected_pid: Option<u32>,
+) -> Result<(), String> {
+    if peer_uid != 0 {
+        return Err(format!("Unix IPC peer has non-root UID {}", peer_uid));
+    }
+    if let Some(exp) = expected_pid {
+        if peer_pid != Some(exp) {
+            return Err(format!(
+                "Unix IPC peer PID {:?} does not match supervised Core PID {}",
+                peer_pid, exp
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_verified_windows_shutdown_pipe(
+    ipc_path: &str,
+    expected_pid: Option<u32>,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use tokio::net::windows::named_pipe::NamedPipeClient;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, ERROR_SUCCESS, HLOCAL, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+
+    let wide: Vec<u16> = OsStr::new(ipc_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            crate::security::win::SERVICE_PIPE_CLIENT_ACCESS_MASK,
+            0,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            0,
+        )
+    };
+    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateFileW({}) failed: {}",
+            ipc_path,
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let mut server_pid: u32 = 0;
+    if unsafe { GetNamedPipeServerProcessId(raw, &mut server_pid) } == 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { CloseHandle(raw) };
+        return Err(format!(
+            "GetNamedPipeServerProcessId({}) failed: {}",
+            ipc_path, err
+        ));
+    }
+
+    let mut owner_sid = null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetSecurityInfo(
+            raw,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != ERROR_SUCCESS || sd.is_null() || owner_sid.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd as HLOCAL) };
+        }
+        unsafe { CloseHandle(raw) };
+        return Err(format!(
+            "GetSecurityInfo(OWNER, {}) failed with Win32 error {}",
+            ipc_path, rc
+        ));
+    }
+
+    let owner_str = unsafe {
+        let mut wide_ptr: *mut u16 = null_mut();
+        let out = if ConvertSidToStringSidW(owner_sid, &mut wide_ptr) != 0 && !wide_ptr.is_null() {
+            let mut len = 0usize;
+            while *wide_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr, len));
+            LocalFree(wide_ptr as HLOCAL);
+            Some(s)
+        } else {
+            None
+        };
+        LocalFree(sd as HLOCAL);
+        out
+    };
+    let Some(owner_str) = owner_str else {
+        unsafe { CloseHandle(raw) };
+        return Err(format!(
+            "unable to decode Named Pipe owner SID on {}",
+            ipc_path
+        ));
+    };
+
+    if let Err(reason) = verify_windows_shutdown_pipe_peer(server_pid, expected_pid, &owner_str) {
+        unsafe { CloseHandle(raw) };
+        return Err(reason);
+    }
+
+    unsafe { NamedPipeClient::from_raw_handle(raw as *mut std::ffi::c_void) }
+        .map_err(|e| format!("attach verified shutdown pipe handle ({}): {}", ipc_path, e))
+}
+
 /// Sends a best-effort graceful `POST /api/v1/shutdown` over local Named Pipe (Windows)
 /// or Unix Domain Socket (Unix) so Core can shut down cleanly in IPC-only mode.
-async fn send_ipc_shutdown(ipc_path: &str, secret: Option<&str>) -> bool {
+/// Strictly authenticates the peer's OS owner SID/UID and supervised PID BEFORE writing
+/// any bytes (preventing Bearer control secret leakage to local spoofers).
+async fn send_ipc_shutdown(
+    ipc_path: &str,
+    secret: Option<&str>,
+    expected_pid: Option<u32>,
+) -> bool {
     if !is_valid_local_ipc_path(ipc_path) {
         return false;
     }
@@ -772,7 +941,7 @@ async fn send_ipc_shutdown(ipc_path: &str, secret: Option<&str>) -> bool {
         "POST /api/v1/shutdown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-NH-Control: 1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n",
     );
     if let Some(sec) = secret {
-        if !sec.is_empty() && !sec.contains('\r') && !sec.contains('\n') {
+        if !sec.is_empty() && !sec.chars().any(|c| c.is_control()) {
             req.push_str(&format!("Authorization: Bearer {}\r\n", sec));
         }
     }
@@ -781,12 +950,18 @@ async fn send_ipc_shutdown(ipc_path: &str, secret: Option<&str>) -> bool {
     let fut = async move {
         #[cfg(target_os = "windows")]
         {
-            use tokio::net::windows::named_pipe::ClientOptions;
-            const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
-            const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
-            let mut opts = ClientOptions::new();
-            opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
-            let mut stream = opts.open(ipc_path).ok()?;
+            let mut stream = match open_verified_windows_shutdown_pipe(ipc_path, expected_pid) {
+                Ok(s) => s,
+                Err(reason) => {
+                    warn!(
+                        ipc_path,
+                        ?expected_pid,
+                        error = %reason,
+                        "Refused to send IPC shutdown secret over unverified Windows Named Pipe"
+                    );
+                    return Some(false);
+                }
+            };
             stream.write_all(req.as_bytes()).await.ok()?;
             stream.flush().await.ok()?;
             let mut resp = [0u8; 256];
@@ -796,7 +971,40 @@ async fn send_ipc_shutdown(ipc_path: &str, secret: Option<&str>) -> bool {
         }
         #[cfg(unix)]
         {
+            let Some(parent) = Path::new(ipc_path).parent() else {
+                warn!(
+                    ipc_path,
+                    "Refusing Unix IPC shutdown path without parent directory"
+                );
+                return Some(false);
+            };
+            if let Err(err) = crate::security::unix_sec::verify_root_write_protected(parent) {
+                warn!(
+                    ipc_path,
+                    parent = %parent.display(),
+                    error = %err,
+                    "Refused Unix IPC shutdown: socket parent directory failed root write-protection check"
+                );
+                return Some(false);
+            }
             let mut stream = tokio::net::UnixStream::connect(ipc_path).await.ok()?;
+            let cred = match stream.peer_cred() {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!(ipc_path, error = %e, "Refused Unix IPC shutdown: peer_cred failed");
+                    return Some(false);
+                }
+            };
+            let peer_pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+            if let Err(reason) = verify_unix_shutdown_peer(cred.uid(), peer_pid, expected_pid) {
+                warn!(
+                    ipc_path,
+                    ?expected_pid,
+                    error = %reason,
+                    "Refused to send IPC shutdown secret over unverified Unix socket"
+                );
+                return Some(false);
+            }
             stream.write_all(req.as_bytes()).await.ok()?;
             stream.flush().await.ok()?;
             let mut resp = [0u8; 256];
@@ -806,7 +1014,7 @@ async fn send_ipc_shutdown(ipc_path: &str, secret: Option<&str>) -> bool {
         }
         #[cfg(not(any(target_os = "windows", unix)))]
         {
-            let _ = req;
+            let _ = (req, expected_pid);
             Some(false)
         }
     };
@@ -1011,5 +1219,60 @@ mod tests {
         assert_eq!(info.core_pid, pid);
 
         let _ = sup.stop_core().await;
+    }
+
+    #[test]
+    fn ipc_shutdown_peer_validators_enforce_owner_and_expected_pid() {
+        // Windows pipe peer validation
+        assert!(verify_windows_shutdown_pipe_peer(1234, Some(1234), "S-1-5-18").is_ok());
+        assert!(verify_windows_shutdown_pipe_peer(1234, Some(1234), "S-1-5-32-544").is_ok());
+        assert!(verify_windows_shutdown_pipe_peer(1234, None, "S-1-5-18").is_ok());
+        assert!(verify_windows_shutdown_pipe_peer(0, Some(0), "S-1-5-18").is_err());
+        assert!(verify_windows_shutdown_pipe_peer(9999, Some(1234), "S-1-5-18").is_err());
+        assert!(verify_windows_shutdown_pipe_peer(
+            1234,
+            Some(1234),
+            "S-1-5-21-1000-2000-3000-1001"
+        )
+        .is_err());
+
+        // Unix socket peer validation
+        assert!(verify_unix_shutdown_peer(0, Some(4321), Some(4321)).is_ok());
+        assert!(verify_unix_shutdown_peer(0, Some(4321), None).is_ok());
+        assert!(verify_unix_shutdown_peer(1000, Some(4321), Some(4321)).is_err());
+        assert!(verify_unix_shutdown_peer(0, Some(9999), Some(4321)).is_err());
+        assert!(verify_unix_shutdown_peer(0, None, Some(4321)).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn send_ipc_shutdown_writes_zero_bytes_to_unverified_windows_pipe() {
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let pipe_name = format!(r"\\.\pipe\nh-svc-shutdown-verify-{}", std::process::id());
+        let mut opts = ServerOptions::new();
+        opts.first_pipe_instance(true).reject_remote_clients(true);
+        let mut server = opts.create(&pipe_name).expect("create test pipe");
+
+        let secret = "super-secret-bearer-token-must-not-leak";
+        let wrong_pid = std::process::id().wrapping_add(1).max(1);
+
+        let srv_task = tokio::spawn(async move {
+            server.connect().await.expect("accept client");
+            let mut buf = [0u8; 512];
+            match tokio::time::timeout(Duration::from_secs(1), server.read(&mut buf)).await {
+                Ok(Ok(n)) => buf[..n].to_vec(),
+                Ok(Err(_)) | Err(_) => Vec::new(),
+            }
+        });
+
+        let ok = send_ipc_shutdown(&pipe_name, Some(secret), Some(wrong_pid)).await;
+        assert!(!ok, "mismatched PID must fail closed");
+        let received = srv_task.await.unwrap();
+        assert!(
+            received.is_empty(),
+            "send_ipc_shutdown must write ZERO bytes before peer verification succeeds; got: {:?}",
+            String::from_utf8_lossy(&received)
+        );
     }
 }

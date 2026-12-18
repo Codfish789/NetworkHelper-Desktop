@@ -853,4 +853,80 @@ describe("NetworkHelper Desktop UI", () => {
       expect(checkupBtn).toBeEnabled();
     });
   });
+
+  it("syncs SettingsPage baseVersion and keeps Save retryable when onSaveSpeedTest returns partial runtime-apply failure", async () => {
+    const user = userEvent.setup();
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+        translate("en-US", key, vars),
+    };
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.configVersion = 20;
+    const onSaveSpeedTest = vi
+      .fn()
+      .mockResolvedValueOnce({
+        status: "partial",
+        version: 21,
+        values: { enabled: false, intervalSec: 3600, applyOnSuccess: false },
+        error: "worker busy",
+      })
+      .mockResolvedValueOnce({
+        status: "saved",
+        version: 21,
+        values: { enabled: false, intervalSec: 3600, applyOnSuccess: false },
+      });
+
+    render(
+      <I18nContext.Provider value={ctxVal}>
+        <SettingsPage
+          snapshot={snap}
+          themePref="auto"
+          onChangeTheme={() => {}}
+          accent="blue"
+          onChangeAccent={() => {}}
+          locale="en-US"
+          onChangeLocale={async () => {}}
+          onSaveScheduler={async () => {}}
+          onSaveSpeedTest={onSaveSpeedTest}
+          onRunSpeedTestNow={async () => {}}
+          onSaveIpUpdate={async () => {}}
+          onRunIpUpdateNow={async () => {}}
+          appVersion="1.5.7"
+          updateChecking={false}
+          updateInstalling={false}
+          updateInfo={null}
+          autoInstallUpdates={false}
+          onChangeAutoInstallUpdates={() => {}}
+          onCheckUpdates={() => {}}
+          onOpenUpdateDownload={() => {}}
+        />
+      </I18nContext.Provider>,
+    );
+
+    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    await user.click(screen.getByRole("switch", { name: "Scheduled Speed Test" }));
+    expect(saveButtons[1]).toBeEnabled();
+
+    await user.click(saveButtons[1]);
+    expect(onSaveSpeedTest).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ baseVersion: 20 }),
+    );
+    expect(
+      await screen.findByText(/Settings saved, but applying runtime changes failed: worker busy/i),
+    ).toBeInTheDocument();
+    // Save button remains enabled for retry, and next click MUST send updated baseVersion 21!
+    expect(saveButtons[1]).toBeEnabled();
+
+    await user.click(saveButtons[1]);
+    expect(onSaveSpeedTest).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ baseVersion: 21 }),
+    );
+    await vi.waitFor(() => {
+      expect(saveButtons[1]).toBeDisabled();
+    });
+  });
 });

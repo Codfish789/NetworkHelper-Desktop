@@ -8,13 +8,241 @@ use axum::{Json, Router};
 use networkhelper_service_protocol::{
     default_service_ipc_endpoint, CoreStartRequest, ServiceErrorBody,
 };
-use std::time::Duration;
-use tokio::sync::watch;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{watch, OwnedSemaphorePermit};
 use tracing::{info, warn};
+
+const MAX_IPC_CONCURRENT_CONNECTIONS: usize = 32;
+const IPC_CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const LIFECYCLE_BURST_MAX: usize = 6;
+const LIFECYCLE_BURST_WINDOW: Duration = Duration::from_secs(10);
+#[cfg(unix)]
+const UNAUTH_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleReject {
+    InFlight,
+    RateLimited,
+}
+
+struct LifecycleActionGuard {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for LifecycleActionGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
+/// Guards `/service/v1/core/{start,stop,restart}` against both concurrent overlap (409 Conflict)
+/// and rapid burst storms (429 Too Many Requests).
+struct LifecycleActionLimiter {
+    in_flight: Arc<AtomicBool>,
+    recent: std::sync::Mutex<VecDeque<Instant>>,
+    max_burst: usize,
+    window: Duration,
+}
+
+impl LifecycleActionLimiter {
+    fn new(max_burst: usize, window: Duration) -> Self {
+        Self {
+            in_flight: Arc::new(AtomicBool::new(false)),
+            recent: std::sync::Mutex::new(VecDeque::new()),
+            max_burst,
+            window,
+        }
+    }
+
+    fn try_acquire(&self) -> Result<LifecycleActionGuard, LifecycleReject> {
+        self.try_acquire_at(Instant::now())
+    }
+
+    fn try_acquire_at(&self, now: Instant) -> Result<LifecycleActionGuard, LifecycleReject> {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(LifecycleReject::InFlight);
+        }
+        let guard = LifecycleActionGuard {
+            in_flight: Arc::clone(&self.in_flight),
+        };
+        let mut recent = self
+            .recent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some(&front) = recent.front() {
+            if now.saturating_duration_since(front) >= self.window {
+                recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if recent.len() >= self.max_burst {
+            return Err(LifecycleReject::RateLimited);
+        }
+        recent.push_back(now);
+        Ok(guard)
+    }
+}
+
+fn lifecycle_reject_response(rej: LifecycleReject) -> Response {
+    match rej {
+        LifecycleReject::InFlight => (
+            StatusCode::CONFLICT,
+            Json(ServiceErrorBody {
+                code: "CORE_ACTION_IN_FLIGHT".into(),
+                message: "another Core lifecycle action is already in progress".into(),
+            }),
+        )
+            .into_response(),
+        LifecycleReject::RateLimited => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, HeaderValue::from_static("2"))],
+            Json(ServiceErrorBody {
+                code: "CORE_ACTION_RATE_LIMITED".into(),
+                message: "too many Core lifecycle requests; please retry shortly".into(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// Rate-limits repeated warning logs (e.g. unauthorized Unix IPC peers in a shared primary group)
+/// and reports the count of suppressed events when the next window opens.
+#[cfg(any(unix, test))]
+#[derive(Debug)]
+struct LogRateLimiter {
+    window: Duration,
+    last_emitted: Option<Instant>,
+    suppressed: u64,
+}
+
+#[cfg(any(unix, test))]
+impl LogRateLimiter {
+    fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_emitted: None,
+            suppressed: 0,
+        }
+    }
+
+    fn check_at(&mut self, now: Instant) -> Option<u64> {
+        match self.last_emitted {
+            Some(prev) if now.saturating_duration_since(prev) < self.window => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last_emitted = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn check(&mut self) -> Option<u64> {
+        self.check_at(Instant::now())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_use_first_pipe_instance(has_current: bool, active_connections: usize) -> bool {
+    !has_current && active_connections == 0
+}
+
+/// Wraps an accepted local IPC stream to hold a bounded concurrency semaphore permit,
+/// track live active connection count, and enforce a strict read deadline (blocking Slowloris).
+pub struct TrackedIpcStream<T> {
+    inner: T,
+    _permit: OwnedSemaphorePermit,
+    active_connections: Arc<AtomicUsize>,
+    read_deadline: Pin<Box<tokio::time::Sleep>>,
+    timed_out: bool,
+}
+
+impl<T: Unpin> Unpin for TrackedIpcStream<T> {}
+
+impl<T> TrackedIpcStream<T> {
+    fn new(
+        inner: T,
+        permit: OwnedSemaphorePermit,
+        active_connections: Arc<AtomicUsize>,
+        read_timeout: Duration,
+    ) -> Self {
+        active_connections.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner,
+            _permit: permit,
+            active_connections,
+            read_deadline: Box::pin(tokio::time::sleep(read_timeout)),
+            timed_out: false,
+        }
+    }
+}
+
+impl<T> Drop for TrackedIpcStream<T> {
+    fn drop(&mut self) {
+        self.active_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for TrackedIpcStream<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => {
+                if this.timed_out || this.read_deadline.as_mut().poll(cx).is_ready() {
+                    this.timed_out = true;
+                    Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "IPC request read timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for TrackedIpcStream<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 #[derive(Clone)]
 struct ApiState {
     supervisor: CoreSupervisor,
+    lifecycle_limiter: Arc<LifecycleActionLimiter>,
 }
 
 async fn ipc_security_middleware(req: Request, next: Next) -> Response {
@@ -37,6 +265,8 @@ async fn ipc_security_middleware(req: Request, next: Next) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Close after each local RPC so idle HTTP/1.1 keep-alive connections cannot pin IPC permits.
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 
@@ -52,6 +282,10 @@ async fn handle_core_start(
     State(st): State<ApiState>,
     _req: Option<Json<CoreStartRequest>>,
 ) -> impl IntoResponse {
+    let _guard = match st.lifecycle_limiter.try_acquire() {
+        Ok(g) => g,
+        Err(rej) => return lifecycle_reject_response(rej),
+    };
     match st.supervisor.start_core().await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => (
@@ -66,6 +300,10 @@ async fn handle_core_start(
 }
 
 async fn handle_core_stop(State(st): State<ApiState>) -> impl IntoResponse {
+    let _guard = match st.lifecycle_limiter.try_acquire() {
+        Ok(g) => g,
+        Err(rej) => return lifecycle_reject_response(rej),
+    };
     match st.supervisor.stop_core().await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => (
@@ -80,6 +318,10 @@ async fn handle_core_stop(State(st): State<ApiState>) -> impl IntoResponse {
 }
 
 async fn handle_core_restart(State(st): State<ApiState>) -> impl IntoResponse {
+    let _guard = match st.lifecycle_limiter.try_acquire() {
+        Ok(g) => g,
+        Err(rej) => return lifecycle_reject_response(rej),
+    };
     match st.supervisor.restart_core().await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(e) => (
@@ -108,7 +350,13 @@ async fn handle_core_endpoint(State(st): State<ApiState>) -> impl IntoResponse {
 }
 
 pub fn build_router(supervisor: CoreSupervisor) -> Router {
-    let state = ApiState { supervisor };
+    let state = ApiState {
+        supervisor,
+        lifecycle_limiter: Arc::new(LifecycleActionLimiter::new(
+            LIFECYCLE_BURST_MAX,
+            LIFECYCLE_BURST_WINDOW,
+        )),
+    };
     Router::new()
         .route("/service/v1/healthz", get(handle_healthz))
         .route("/service/v1/status", get(handle_status))
@@ -123,17 +371,26 @@ pub fn build_router(supervisor: CoreSupervisor) -> Router {
 
 #[cfg(target_os = "windows")]
 mod win_pipe {
+    use super::{
+        should_use_first_pipe_instance, TrackedIpcStream, IPC_CONNECTION_READ_TIMEOUT,
+        MAX_IPC_CONCURRENT_CONNECTIONS,
+    };
     use crate::security::strict_peer_exe_enforcement_enabled;
     use crate::security::win::{create_secured_pipe, query_named_pipe_client_info};
     use axum::serve::Listener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::windows::named_pipe::NamedPipeServer;
+    use tokio::sync::Semaphore;
     use tracing::{debug, warn};
 
     pub struct NamedPipeListener {
         pipe_name: String,
         allowed_client_sid: Option<String>,
         current: Option<NamedPipeServer>,
+        conn_semaphore: Arc<Semaphore>,
+        active_connections: Arc<AtomicUsize>,
     }
 
     impl NamedPipeListener {
@@ -146,41 +403,85 @@ mod win_pipe {
                 pipe_name,
                 allowed_client_sid,
                 current: Some(server),
+                conn_semaphore: Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CONNECTIONS)),
+                active_connections: Arc::new(AtomicUsize::new(0)),
             })
         }
     }
 
     impl Listener for NamedPipeListener {
-        type Io = NamedPipeServer;
+        type Io = TrackedIpcStream<NamedPipeServer>;
         type Addr = String;
 
         async fn accept(&mut self) -> (Self::Io, Self::Addr) {
             loop {
+                // Acquire a concurrency permit BEFORE taking `self.current` so the standby kernel
+                // pipe instance remains alive even when all 32 active slots are occupied.
+                let permit = match Arc::clone(&self.conn_semaphore).acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        continue;
+                    }
+                };
+
                 let server = match self.current.take() {
                     Some(s) => s,
-                    None => match create_secured_pipe(
-                        &self.pipe_name,
-                        false,
-                        self.allowed_client_sid.as_deref(),
-                    ) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!("create_secured_pipe failed: {}", e);
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            continue;
+                    None => {
+                        let active = self.active_connections.load(Ordering::Acquire);
+                        // If both `self.current` is absent AND zero active connections remain, the
+                        // kernel instance count dropped to 0: rebind with `first_instance = true`
+                        // to fail closed against pipe-name squatting.
+                        let first_instance = should_use_first_pipe_instance(false, active);
+                        match create_secured_pipe(
+                            &self.pipe_name,
+                            first_instance,
+                            self.allowed_client_sid.as_deref(),
+                        ) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if first_instance
+                                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                                {
+                                    warn!(
+                                        pipe = %self.pipe_name,
+                                        error = %e,
+                                        "Refusing 0-instance Windows Named Pipe recovery (possible squatting)"
+                                    );
+                                } else {
+                                    warn!(
+                                        pipe = %self.pipe_name,
+                                        first_instance,
+                                        active_connections = active,
+                                        error = %e,
+                                        "create_secured_pipe failed"
+                                    );
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
                         }
-                    },
+                    }
                 };
 
                 match server.connect().await {
                     Ok(()) => {
                         // Pre-create next secured instance BEFORE inspecting/handing off so the kernel never drops to 0 instances.
-                        self.current = create_secured_pipe(
+                        self.current = match create_secured_pipe(
                             &self.pipe_name,
                             false,
                             self.allowed_client_sid.as_deref(),
-                        )
-                        .ok();
+                        ) {
+                            Ok(next) => Some(next),
+                            Err(e) => {
+                                warn!(
+                                    pipe = %self.pipe_name,
+                                    error = %e,
+                                    "Failed to pre-create standby Windows Named Pipe instance"
+                                );
+                                None
+                            }
+                        };
                         if let Some(peer) = query_named_pipe_client_info(&server) {
                             if peer.trusted_install_location {
                                 debug!(
@@ -208,7 +509,13 @@ mod win_pipe {
                             drop(server);
                             continue;
                         }
-                        return (server, self.pipe_name.clone());
+                        let tracked = TrackedIpcStream::new(
+                            server,
+                            permit,
+                            Arc::clone(&self.active_connections),
+                            IPC_CONNECTION_READ_TIMEOUT,
+                        );
+                        return (tracked, self.pipe_name.clone());
                     }
                     Err(e) => {
                         warn!("named pipe connect error: {}", e);
@@ -220,6 +527,7 @@ mod win_pipe {
                         )
                         .ok();
                         drop(server);
+                        drop(permit);
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
@@ -234,6 +542,10 @@ mod win_pipe {
 
 #[cfg(unix)]
 mod unix_ipc {
+    use super::{
+        LogRateLimiter, TrackedIpcStream, IPC_CONNECTION_READ_TIMEOUT,
+        MAX_IPC_CONCURRENT_CONNECTIONS, UNAUTH_LOG_WINDOW,
+    };
     use crate::security::strict_peer_exe_enforcement_enabled;
     use crate::security::unix_sec::{
         current_euid, harden_path_fd, harden_unix_socket_path, primary_gid_for_uid,
@@ -242,8 +554,11 @@ mod unix_ipc {
     use axum::serve::Listener;
     use std::os::unix::fs::FileTypeExt;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::{UnixListener, UnixStream};
+    use tokio::sync::Semaphore;
     use tracing::{debug, warn};
 
     pub struct PeerAuthUnixListener {
@@ -251,6 +566,9 @@ mod unix_ipc {
         allowed_uid: Option<u32>,
         server_euid: u32,
         path_display: String,
+        conn_semaphore: Arc<Semaphore>,
+        active_connections: Arc<AtomicUsize>,
+        unauth_log_limiter: LogRateLimiter,
     }
 
     impl PeerAuthUnixListener {
@@ -321,6 +639,9 @@ mod unix_ipc {
                 allowed_uid,
                 server_euid,
                 path_display: sock_path.display().to_string(),
+                conn_semaphore: Arc::new(Semaphore::new(MAX_IPC_CONCURRENT_CONNECTIONS)),
+                active_connections: Arc::new(AtomicUsize::new(0)),
+                unauth_log_limiter: LogRateLimiter::new(UNAUTH_LOG_WINDOW),
             })
         }
 
@@ -336,11 +657,18 @@ mod unix_ipc {
     }
 
     impl Listener for PeerAuthUnixListener {
-        type Io = UnixStream;
+        type Io = TrackedIpcStream<UnixStream>;
         type Addr = String;
 
         async fn accept(&mut self) -> (Self::Io, Self::Addr) {
             loop {
+                let permit = match Arc::clone(&self.conn_semaphore).acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        continue;
+                    }
+                };
                 match self.inner.accept().await {
                     Ok((stream, _addr)) => match stream.peer_cred() {
                         Ok(cred) if self.peer_authorized(cred.uid()) => {
@@ -378,14 +706,25 @@ mod unix_ipc {
                                 drop(stream);
                                 continue;
                             }
-                            return (stream, format!("uid:{}", cred.uid()));
+                            return (
+                                TrackedIpcStream::new(
+                                    stream,
+                                    permit,
+                                    Arc::clone(&self.active_connections),
+                                    IPC_CONNECTION_READ_TIMEOUT,
+                                ),
+                                format!("uid:{}", cred.uid()),
+                            );
                         }
                         Ok(cred) => {
-                            warn!(
-                                peer_uid = cred.uid(),
-                                allowed_uid = ?self.allowed_uid,
-                                "Rejected unauthorized Unix IPC peer"
-                            );
+                            if let Some(suppressed) = self.unauth_log_limiter.check() {
+                                warn!(
+                                    peer_uid = cred.uid(),
+                                    allowed_uid = ?self.allowed_uid,
+                                    suppressed_count = suppressed,
+                                    "Rejected unauthorized Unix IPC peer"
+                                );
+                            }
                             drop(stream);
                         }
                         Err(e) => {
@@ -532,5 +871,102 @@ pub async fn wait_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn lifecycle_limiter_rejects_overlap_and_burst_storms() {
+        let limiter = LifecycleActionLimiter::new(2, Duration::from_secs(10));
+        let t0 = Instant::now();
+
+        let g1 = limiter.try_acquire_at(t0).expect("first acquires");
+        // Concurrent request while in flight -> InFlight (409 Conflict)
+        assert_eq!(
+            limiter.try_acquire_at(t0).err(),
+            Some(LifecycleReject::InFlight)
+        );
+        assert_eq!(
+            lifecycle_reject_response(LifecycleReject::InFlight).status(),
+            StatusCode::CONFLICT
+        );
+        drop(g1);
+
+        let g2 = limiter
+            .try_acquire_at(t0 + Duration::from_secs(1))
+            .expect("second within burst");
+        drop(g2);
+
+        // Third within 10s window -> RateLimited (429 Too Many Requests)
+        assert_eq!(
+            limiter.try_acquire_at(t0 + Duration::from_secs(2)).err(),
+            Some(LifecycleReject::RateLimited)
+        );
+        assert_eq!(
+            lifecycle_reject_response(LifecycleReject::RateLimited).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Once the window expires, a new request succeeds and in_flight was properly released.
+        let g3 = limiter
+            .try_acquire_at(t0 + Duration::from_secs(11))
+            .expect("acquires after window");
+        drop(g3);
+    }
+
+    #[test]
+    fn log_rate_limiter_aggregates_suppressed_count_within_window() {
+        let mut limiter = LogRateLimiter::new(Duration::from_secs(5));
+        let t0 = Instant::now();
+        assert_eq!(limiter.check_at(t0), Some(0));
+        assert_eq!(limiter.check_at(t0 + Duration::from_secs(1)), None);
+        assert_eq!(limiter.check_at(t0 + Duration::from_secs(4)), None);
+        assert_eq!(limiter.check_at(t0 + Duration::from_secs(5)), Some(2));
+        assert_eq!(limiter.check_at(t0 + Duration::from_secs(10)), Some(0));
+    }
+
+    #[test]
+    fn windows_pipe_recovery_requires_first_instance_only_at_zero_instances() {
+        assert!(should_use_first_pipe_instance(false, 0));
+        assert!(!should_use_first_pipe_instance(false, 1));
+        assert!(!should_use_first_pipe_instance(true, 0));
+        assert!(!should_use_first_pipe_instance(true, 5));
+    }
+
+    #[tokio::test]
+    async fn tracked_ipc_stream_enforces_read_timeout_and_releases_permit_and_counter() {
+        let sem = Arc::new(Semaphore::new(1));
+        let active = Arc::new(AtomicUsize::new(0));
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let (client, _peer) = tokio::io::duplex(64);
+        let mut tracked = TrackedIpcStream::new(
+            client,
+            permit,
+            Arc::clone(&active),
+            Duration::from_millis(40),
+        );
+
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        assert_eq!(sem.available_permits(), 0);
+
+        let mut buf = [0u8; 16];
+        let err = tracked
+            .read(&mut buf)
+            .await
+            .expect_err("idle Slowloris stream must time out");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        // Polling again after timeout must continue returning TimedOut without panicking.
+        let err2 = tracked.read(&mut buf).await.unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::TimedOut);
+
+        drop(tracked);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(sem.available_permits(), 1);
     }
 }

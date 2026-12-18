@@ -88,13 +88,35 @@ pub fn default_core_ipc_path() -> Option<String> {
     }
 }
 
+/// Returns true if any path segment after a local drive prefix (`X:` or `\\?\X:`) is `..`,
+/// contains an NTFS Alternate Data Stream colon (`:`), or ends with a trailing `.` or space
+/// (which Win32 path normalization silently strips).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn has_unsafe_windows_path_segments(raw: &str) -> bool {
+    let rest = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let after_drive = if rest.len() >= 2
+        && rest.as_bytes()[0].is_ascii_alphabetic()
+        && rest.as_bytes()[1] == b':'
+    {
+        &rest[2..]
+    } else {
+        rest
+    };
+    after_drive.split(['\\', '/']).any(|seg| {
+        if seg.is_empty() {
+            return false;
+        }
+        seg == ".." || seg.ends_with('.') || seg.ends_with(' ') || seg.contains(':')
+    })
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn is_strict_local_windows_disk_path(trimmed: &str, p: &Path) -> bool {
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return false;
     }
     let has_parent_dir = p.components().any(|c| matches!(c, Component::ParentDir))
-        || trimmed.split(['\\', '/']).any(|seg| seg == "..");
+        || has_unsafe_windows_path_segments(trimmed);
     if has_parent_dir {
         return false;
     }
@@ -137,8 +159,8 @@ fn is_strict_local_windows_disk_path(trimmed: &str, p: &Path) -> bool {
 #[cfg(any(target_os = "windows", test))]
 fn resolve_windows_base_dir(val: Option<&std::ffi::OsStr>, fallback: &str) -> PathBuf {
     if let Some(raw) = val {
-        let trimmed = raw.to_string_lossy();
-        let trimmed = trimmed.trim();
+        let raw_str = raw.to_string_lossy();
+        let trimmed = raw_str.trim_start();
         let p = PathBuf::from(trimmed);
         if is_strict_local_windows_disk_path(trimmed, &p) {
             return p;
@@ -196,6 +218,13 @@ pub fn windows_program_files_dir() -> PathBuf {
 pub fn windows_program_data_dir() -> PathBuf {
     query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData)
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+}
+
+/// Resolves Roaming AppData via Win32 `SHGetKnownFolderPath` (`FOLDERID_RoamingAppData`)
+/// instead of trusting mutable `%APPDATA%`.
+#[cfg(target_os = "windows")]
+pub fn windows_roaming_app_data_dir() -> Option<PathBuf> {
+    query_windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
 }
 
 /// Root/Administrator-owned read-only installation directory for pinned service & core binaries.
@@ -434,13 +463,19 @@ mod tests {
             ),
             PathBuf::from(r"C:\ProgramData")
         );
-        // Strictly reject UNC, VerbatimUNC, DeviceNS, and drive-relative paths.
+        // Strictly reject UNC, VerbatimUNC, DeviceNS, drive-relative, trailing-dot/space, and ADS paths.
         for bad in [
             r"\\attacker\share\ProgramData",
             r"//attacker/share/ProgramData",
             r"\\?\UNC\attacker\share\ProgramData",
             r"\\.\C:\ProgramData",
             r"C:ProgramData",
+            r"C:\ProgramData\NetworkHelper.",
+            r"C:\ProgramData\NetworkHelper.\core",
+            r"C:\ProgramData\NetworkHelper ",
+            r"C:\ProgramData\NetworkHelper \core",
+            r"C:\ProgramData\NetworkHelper:ads",
+            r"\\?\C:\ProgramData\NetworkHelper:stream",
         ] {
             assert_eq!(
                 resolve_windows_base_dir(Some(std::ffi::OsStr::new(bad)), r"C:\ProgramData"),
@@ -468,6 +503,13 @@ mod tests {
         );
         assert!(pf.is_dir(), "ProgramFiles must exist: {}", pf.display());
         assert!(pd.is_dir(), "ProgramData must exist: {}", pd.display());
+        if let Some(roaming) = windows_roaming_app_data_dir() {
+            assert!(
+                win_hardening::validate_local_disk_path(&roaming).is_ok(),
+                "RoamingAppData must be a local disk path: {}",
+                roaming.display()
+            );
+        }
     }
 
     #[test]

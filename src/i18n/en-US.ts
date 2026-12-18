@@ -323,6 +323,7 @@ export const enUS = {
   "toast.automationSaved": "Automation settings saved",
   "toast.schedulerUpdated": "Scheduler status updated",
   "toast.settingsConflict": "Settings conflict on {fields}. Review and save again to override.",
+  "toast.settingsSavedRuntimeFailed": "Settings saved, but applying runtime changes failed: {error}",
   "toast.jobCanceled": "Task stopped",
   "toast.appliedSuccess": "Changes applied successfully",
   "toast.appliedPartial": "Applied with warnings: {detail}",
