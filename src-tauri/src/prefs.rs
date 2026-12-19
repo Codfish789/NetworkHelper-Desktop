@@ -46,6 +46,8 @@ pub struct DesktopPreferences {
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub persist_core: bool,
     #[serde(default = "default_log_level")]
     pub log_level: String,
 }
@@ -57,6 +59,7 @@ impl Default for DesktopPreferences {
             start_minimized: false,
             close_to_tray: true,
             auto_check_updates: true,
+            persist_core: false,
             log_level: default_log_level(),
         }
     }
@@ -960,6 +963,7 @@ mod tests {
         assert!(!defaults.start_minimized);
         assert!(defaults.close_to_tray);
         assert!(defaults.auto_check_updates);
+        assert!(!defaults.persist_core);
         assert_eq!(defaults.log_level, "info");
 
         let custom = DesktopPreferences {
@@ -967,6 +971,7 @@ mod tests {
             start_minimized: true,
             close_to_tray: false,
             auto_check_updates: false,
+            persist_core: true,
             log_level: "DEBUG".into(),
         };
         let saved = save_preferences_to(&dir, &custom).expect("save prefs");

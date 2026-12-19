@@ -72,6 +72,7 @@ pub fn run() {
     let sse_core = core_client.clone();
     let exit_core = core_client.clone();
     let exit_svc = service_bridge.clone();
+    let exit_prefs = prefs_state.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -193,8 +194,16 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::Exit = event {
-            // Ensure any user sidecar child exits cleanly even when closed via OS shutdown or Cmd+Q.
-            let _ = tauri::async_runtime::block_on(exit_svc.stop_user_sidecar_graceful(&exit_core));
+            // Honor persistCore preference: detach persistent sidecar or gracefully stop session sidecar.
+            let persist_core = exit_prefs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .persist_core;
+            let _ = tauri::async_runtime::block_on(exit_svc.handle_desktop_exit(
+                &exit_core,
+                persist_core,
+                false,
+            ));
             logging::flush_desktop_logs();
         }
     });

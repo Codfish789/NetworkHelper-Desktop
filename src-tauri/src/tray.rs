@@ -311,12 +311,21 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                 });
             }
             "quit" => {
-                // Gracefully stop any user sidecar child before exiting so no orphan process remains.
+                // Honor persistCore preference: leave persistent Core running or stop session sidecar cleanly.
                 let app_handle = app.clone();
                 let c = core_menu.clone();
                 let s = svc_menu.clone();
+                let persist_core = app
+                    .try_state::<crate::commands::AppState>()
+                    .map(|st| {
+                        st.prefs
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .persist_core
+                    })
+                    .unwrap_or(false);
                 tauri::async_runtime::spawn(async move {
-                    let _ = s.stop_user_sidecar_graceful(&c).await;
+                    let _ = s.handle_desktop_exit(&c, persist_core, false).await;
                     app_handle.exit(0);
                 });
             }

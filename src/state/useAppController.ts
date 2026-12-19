@@ -526,6 +526,9 @@ export function useAppController() {
       try {
         const saved = await desktopClient.setPreferences(next);
         setDesktopPrefs(saved);
+        if (saved.persistCore !== desktopPrefs.persistCore) {
+          scheduleSnapshotRefresh();
+        }
         pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
       } catch (e) {
         pushToast(
@@ -537,7 +540,7 @@ export function useAppController() {
         throw e;
       }
     },
-    [isDesktop, pushToast],
+    [desktopPrefs.persistCore, isDesktop, pushToast, scheduleSnapshotRefresh],
   );
 
   const setDesktopLogLevel = useCallback(

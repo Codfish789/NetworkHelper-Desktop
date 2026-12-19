@@ -88,6 +88,10 @@ export function normalizeDesktopPreferences(
       typeof raw?.autoCheckUpdates === "boolean"
         ? raw.autoCheckUpdates
         : DEFAULT_DESKTOP_PREFERENCES.autoCheckUpdates,
+    persistCore:
+      typeof raw?.persistCore === "boolean"
+        ? raw.persistCore
+        : DEFAULT_DESKTOP_PREFERENCES.persistCore,
     logLevel:
       typeof raw?.logLevel === "string" && raw.logLevel.trim()
         ? raw.logLevel.trim().toLowerCase()

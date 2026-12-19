@@ -3320,5 +3320,60 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(within(navDialog).getByText("Discard unsaved changes?")).toBeInTheDocument();
     await user.click(within(navDialog).getByRole("button", { name: "Discard & Leave" }));
     expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
+  }, 15_000);
+
+  it("toggles Persist NetworkHelper-Core preference via desktop_set_preferences", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.info.mode = "user";
+    let savedPrefs = {
+      autostart: false,
+      startMinimized: false,
+      closeToTray: true,
+      autoCheckUpdates: true,
+      persistCore: false,
+      logLevel: "info",
+    };
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "sidecar", actionTaken: "started_user_sidecar", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "desktop_get_preferences":
+          return { ...savedPrefs };
+        case "desktop_set_preferences": {
+          const incoming = (args?.prefs ?? {}) as Partial<typeof savedPrefs>;
+          savedPrefs = { ...savedPrefs, ...incoming };
+          return { ...savedPrefs };
+        }
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const persistSwitch = await screen.findByRole("switch", { name: "Persist NetworkHelper-Core" });
+    expect(persistSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText("Stops on exit")).toBeInTheDocument();
+
+    await user.click(persistSwitch);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "desktop_set_preferences",
+        expect.objectContaining({
+          prefs: expect.objectContaining({ persistCore: true }),
+        }),
+      );
+    });
+    expect(await screen.findByText("Background")).toBeInTheDocument();
   });
 });

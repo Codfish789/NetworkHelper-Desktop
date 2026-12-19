@@ -487,6 +487,40 @@ export function SettingsPage({
             />
           </SettingRow>
           <SettingRow
+            title={t("settings.prefPersistCore")}
+            description={
+              snapshot.info?.mode === "service"
+                ? t("settings.prefPersistCoreServiceDesc")
+                : t("settings.prefPersistCoreDesc")
+            }
+          >
+            {snapshot.info?.mode === "service" ? (
+              <Badge tone="success" dot>
+                {t("settings.prefPersistCoreServiceBadge")}
+              </Badge>
+            ) : desktopPrefs.persistCore ? (
+              <Badge tone="success" dot>
+                {t("settings.prefPersistCoreActiveBadge")}
+              </Badge>
+            ) : (
+              <Badge tone="neutral">{t("settings.prefPersistCoreSessionBadge")}</Badge>
+            )}
+            <Switch
+              checked={desktopPrefs.persistCore}
+              disabled={savingPrefs || !onChangeDesktopPrefs}
+              label={t("settings.prefPersistCore")}
+              onChange={async (checked) => {
+                if (!onChangeDesktopPrefs) return;
+                setSavingPrefs(true);
+                try {
+                  await onChangeDesktopPrefs({ ...desktopPrefs, persistCore: checked });
+                } finally {
+                  setSavingPrefs(false);
+                }
+              }}
+            />
+          </SettingRow>
+          <SettingRow
             title={t("settings.prefAutoCheckUpdates")}
             description={t("settings.prefAutoCheckUpdatesDesc")}
           >

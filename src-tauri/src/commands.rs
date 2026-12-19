@@ -1119,6 +1119,23 @@ pub async fn desktop_set_preferences(
 
     let _ = set_desktop_log_level(&saved.log_level);
     *state.prefs.write().unwrap_or_else(|e| e.into_inner()) = saved.clone();
+    if saved.persist_core != prev.persist_core {
+        if let Err(err) = state
+            .service
+            .reconcile_core_persistence(&state.core, saved.persist_core)
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                persist_core = saved.persist_core,
+                "Saved persistCore preference, but live sidecar transition failed"
+            );
+            return Err(format!(
+                "Saved preference, but failed to transition running Core: {}",
+                err
+            ));
+        }
+    }
     Ok(saved)
 }
 
@@ -1148,7 +1165,15 @@ pub async fn desktop_set_log_level(
 pub async fn ensure_engine_ready(
     state: State<'_, AppState>,
 ) -> Result<EnsureEngineReadyResult, String> {
-    Ok(state.service.ensure_engine_ready(&state.core).await)
+    let persist_core = state
+        .prefs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .persist_core;
+    Ok(state
+        .service
+        .ensure_engine_ready(&state.core, persist_core)
+        .await)
 }
 
 // --- Official GitHub Releases Updater commands ---
@@ -1182,7 +1207,9 @@ pub async fn download_and_install_update(
             // through the delayed shutdown window until Desktop exits.
             let _busy_until_exit = exit_guard;
             tokio::time::sleep(Duration::from_millis(900)).await;
-            let _ = svc_clone.stop_user_sidecar_graceful(&core_clone).await;
+            let _ = svc_clone
+                .handle_desktop_exit(&core_clone, false, true)
+                .await;
             crate::logging::flush_desktop_logs();
             app_clone.exit(0);
         });

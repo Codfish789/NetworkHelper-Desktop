@@ -634,6 +634,7 @@ export interface DesktopPreferences {
   startMinimized: boolean;
   closeToTray: boolean;
   autoCheckUpdates: boolean;
+  persistCore: boolean;
   logLevel: DesktopLogLevel | string;
 }
 
@@ -642,6 +643,7 @@ export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
   startMinimized: false,
   closeToTray: true,
   autoCheckUpdates: true,
+  persistCore: false,
   logLevel: "info",
 };
 

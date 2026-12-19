@@ -323,6 +323,7 @@ fn is_unix_root() -> bool {
 
 struct ManagedSidecar {
     child: Child,
+    persistent: bool,
     #[cfg(target_os = "windows")]
     _job: Option<WinJobGuard>,
     #[cfg(target_os = "macos")]
@@ -331,6 +332,10 @@ struct ManagedSidecar {
 
 impl Drop for ManagedSidecar {
     fn drop(&mut self) {
+        if self.persistent {
+            // Detached persistent sidecar must survive Desktop exit/drop without being terminated.
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             self.watchdog.take();
@@ -719,7 +724,11 @@ impl ServiceBridge {
     /// 3. If the SYSTEM service is unavailable, reuse any already reachable user/external Core.
     /// 4. Cleanly fall back to launching the bundled sidecar (confined to `--mode service` against
     ///    non-reparse `ProgramData` / root-owned system dir if Desktop runs privileged).
-    pub async fn ensure_engine_ready(&self, core_client: &CoreClient) -> EnsureEngineReadyResult {
+    pub async fn ensure_engine_ready(
+        &self,
+        core_client: &CoreClient,
+        persist_core: bool,
+    ) -> EnsureEngineReadyResult {
         let _guard = self.engine_ready_mu.lock().await;
         let bundled_version = Self::bundled_version();
         let core_bin = Self::locate_binary("networkhelper-core");
@@ -872,7 +881,10 @@ impl ServiceBridge {
         }
 
         // 3. Clean fallback to bundled sidecar (dev mode, AppImage, portable, macOS .app).
-        match self.start_user_sidecar(core_client, None).await {
+        match self
+            .start_user_sidecar(core_client, None, persist_core)
+            .await
+        {
             Ok(msg) => EnsureEngineReadyResult {
                 ready: true,
                 mode: "sidecar".to_string(),
@@ -918,11 +930,15 @@ impl ServiceBridge {
     }
 
     /// Launches `networkhelper-core` in non-elevated User Sidecar Mode when SYSTEM service is not installed.
+    /// When `persist_core` is true, spawns Core completely detached from Desktop's lifecycle (no Job Object
+    /// kill-on-close, no Linux `PR_SET_PDEATHSIG`, no macOS watchdog, and `Stdio::null()` stderr to prevent
+    /// `SIGPIPE` after Desktop exits or crashes) so acceleration and scheduled optimization keep running.
     /// In release builds, arbitrary WebView-supplied binary paths are strictly rejected.
     pub async fn start_user_sidecar(
         &self,
         core_client: &CoreClient,
         explicit_core_bin: Option<String>,
+        persist_core: bool,
     ) -> Result<String, String> {
         #[cfg(unix)]
         if is_unix_root()
@@ -1053,13 +1069,26 @@ impl ServiceBridge {
         let mut cmd = Command::new(&bin);
         cmd.args(&sidecar_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null());
+        if persist_core {
+            // Avoid piping stderr into Desktop so Core cannot receive SIGPIPE when Desktop closes/crashes;
+            // Core writes persistent logs to its own rolling logs/core.log file.
+            cmd.stderr(Stdio::null());
+        } else {
+            cmd.stderr(Stdio::piped());
+        }
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            let flags = if persist_core {
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+            } else {
+                CREATE_NO_WINDOW
+            };
+            cmd.creation_flags(flags);
         }
         #[cfg(target_os = "linux")]
         {
@@ -1067,9 +1096,13 @@ impl ServiceBridge {
             let parent_pid = unsafe { libc::getpid() };
             unsafe {
                 cmd.pre_exec(move || {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(1);
+                    if persist_core {
+                        let _ = libc::setsid();
+                    } else {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        if libc::getppid() != parent_pid {
+                            libc::_exit(1);
+                        }
                     }
                     Ok(())
                 });
@@ -1080,8 +1113,12 @@ impl ServiceBridge {
         {
             use std::os::unix::process::CommandExt;
             unsafe {
-                cmd.pre_exec(|| {
-                    let _ = libc::setpgid(0, 0);
+                cmd.pre_exec(move || {
+                    if persist_core {
+                        let _ = libc::setsid();
+                    } else {
+                        let _ = libc::setpgid(0, 0);
+                    }
                     Ok(())
                 });
             }
@@ -1091,7 +1128,9 @@ impl ServiceBridge {
             .spawn()
             .map_err(|e| format!("spawn user sidecar {}: {}", bin.display(), e))?;
         #[cfg(target_os = "windows")]
-        let job_guard = {
+        let job_guard = if persist_core {
+            None
+        } else {
             use std::os::windows::io::AsRawHandle;
             let guard = assign_handle_to_kill_on_close_job(child.as_raw_handle());
             if guard.is_none() {
@@ -1101,7 +1140,9 @@ impl ServiceBridge {
         };
         let pid = child.id();
         #[cfg(target_os = "macos")]
-        let watchdog = {
+        let watchdog = if persist_core {
+            None
+        } else {
             let wd = spawn_macos_sidecar_watchdog(pid);
             if wd.is_none() {
                 warn!("Failed to spawn macOS kqueue parent-death watchdog for fallback sidecar");
@@ -1133,6 +1174,7 @@ impl ServiceBridge {
         }
         *guard = Some(ManagedSidecar {
             child,
+            persistent: persist_core,
             #[cfg(target_os = "windows")]
             _job: job_guard,
             #[cfg(target_os = "macos")]
@@ -1180,8 +1222,179 @@ impl ServiceBridge {
                 pid, detail
             ));
         }
-        info!(pid, "Started NetworkHelper-Core in user sidecar mode");
-        Ok(format!("Started user sidecar (PID {})", pid))
+        info!(
+            pid,
+            persistent = persist_core,
+            "Started NetworkHelper-Core in user sidecar mode"
+        );
+        if persist_core {
+            Ok(format!("Started persistent user sidecar (PID {})", pid))
+        } else {
+            Ok(format!("Started user sidecar (PID {})", pid))
+        }
+    }
+
+    /// Reconciles live sidecar lifecycle when the user toggles `persistCore` in Settings.
+    /// If Desktop currently manages a non-persistent sidecar (bound to Desktop crash death via
+    /// Job Object / PDEATHSIG / watchdog / stderr pipe) and the user enables `persistCore`,
+    /// cleanly transitions it to a detached persistent Core process while preserving active
+    /// scheduler runtime state. SYSTEM Service mode is already persistent and needs no restart.
+    pub async fn reconcile_core_persistence(
+        &self,
+        core_client: &CoreClient,
+        persist_core: bool,
+    ) -> Result<(), String> {
+        if !persist_core {
+            return Ok(());
+        }
+        let needs_restart_into_detached = {
+            let mut guard = self.sidecar_child.lock().await;
+            match guard.as_mut() {
+                Some(managed) => {
+                    if matches!(managed.child.try_wait(), Ok(None)) {
+                        !managed.persistent
+                    } else {
+                        *guard = None;
+                        false
+                    }
+                }
+                None => false,
+            }
+        };
+        if !needs_restart_into_detached {
+            return Ok(());
+        }
+
+        // Preserve manually started scheduler runtime state across the one-time detach restart.
+        let sched_was_running = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                core_client.request(reqwest::Method::GET, "/api/v1/scheduler/status", None),
+            )
+            .await,
+            Ok(Ok(val)) if val.get("running").and_then(|v| v.as_bool()) == Some(true)
+        );
+
+        info!("Transitioning running user sidecar into detached persistent mode");
+        let _ = self.stop_user_sidecar_graceful(core_client).await;
+        self.start_user_sidecar(core_client, None, true).await?;
+
+        if sched_was_running {
+            let sched_running_now = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    core_client.request(reqwest::Method::GET, "/api/v1/scheduler/status", None),
+                )
+                .await,
+                Ok(Ok(val)) if val.get("running").and_then(|v| v.as_bool()) == Some(true)
+            );
+            if !sched_running_now {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    core_client.request(
+                        reqwest::Method::POST,
+                        "/api/v1/scheduler/start",
+                        Some(serde_json::json!({})),
+                    ),
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles Desktop exit/quit cleanly with respect to `persist_core`.
+    /// - When `force_stop` is false and `persist_core` is true: detaches any tracked persistent
+    ///   sidecar without terminating it so NetworkHelper-Core continues accelerating and running
+    ///   scheduled optimization in the background.
+    /// - Otherwise (`force_stop` for installer updates, or `persist_core == false`): gracefully
+    ///   stops any owned sidecar OR any re-attached local loopback `mode == "user"` Core (never
+    ///   shutting down `mode == "service"` SYSTEM services or remote manual endpoints).
+    pub async fn handle_desktop_exit(
+        &self,
+        core_client: &CoreClient,
+        persist_core: bool,
+        force_stop: bool,
+    ) -> Result<String, String> {
+        if !force_stop && persist_core {
+            let mut guard = self.sidecar_child.lock().await;
+            if let Some(managed) = guard.take() {
+                if managed.persistent {
+                    let pid = managed.child.id();
+                    drop(managed); // Drop is a no-op when persistent == true.
+                    info!(
+                        pid,
+                        "Detached persistent NetworkHelper-Core on Desktop exit"
+                    );
+                    return Ok(format!(
+                        "Left persistent user sidecar (PID {}) running",
+                        pid
+                    ));
+                }
+                // Restore non-persistent guard (edge case) so Drop doesn't unexpectedly kill if still needed.
+                *guard = Some(managed);
+            }
+            return Ok("Left NetworkHelper-Core running in background".into());
+        }
+
+        let had_tracked = {
+            let mut guard = self.sidecar_child.lock().await;
+            if let Some(m) = guard.as_mut() {
+                if matches!(m.child.try_wait(), Ok(None)) {
+                    true
+                } else {
+                    *guard = None;
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if had_tracked {
+            return self.stop_user_sidecar_graceful(core_client).await;
+        }
+
+        // If Desktop re-attached to a previously persistent user-mode Core (not SYSTEM service and
+        // not a manual remote override), shut it down gracefully when persist_core is disabled or
+        // when exiting for an installer update.
+        if !core_client.is_manual_override().await {
+            let ep = core_client.get_endpoint().await;
+            let is_local_http = ep.http_url.starts_with("http://127.0.0.1:")
+                || ep.http_url.starts_with("http://[::1]:")
+                || ep.http_url.starts_with("http://localhost:");
+            if !ep.mode.eq_ignore_ascii_case("service")
+                && (is_local_http || ep.http_url.trim().is_empty())
+            {
+                let is_user_mode_core = matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(1),
+                        core_client.request(reqwest::Method::GET, "/api/v1/info", None),
+                    )
+                    .await,
+                    Ok(Ok(info)) if info
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .map(|m| m.eq_ignore_ascii_case("user"))
+                        .unwrap_or(false)
+                );
+                if is_user_mode_core {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        core_client.request(
+                            reqwest::Method::POST,
+                            "/api/v1/shutdown",
+                            Some(serde_json::json!({})),
+                        ),
+                    )
+                    .await;
+                    info!(
+                        "Requested graceful shutdown of re-attached user-mode NetworkHelper-Core"
+                    );
+                    return Ok("Stopped re-attached user-mode Core".into());
+                }
+            }
+        }
+        Ok("User sidecar is not running".into())
     }
 
     pub async fn stop_user_sidecar(&self) -> Result<String, String> {
@@ -1190,6 +1403,7 @@ impl ServiceBridge {
             guard.take()
         };
         if let Some(mut managed) = child_opt {
+            managed.persistent = false;
             let _ = tokio::task::spawn_blocking(move || {
                 #[cfg(target_os = "macos")]
                 managed.watchdog.take();
@@ -3207,5 +3421,96 @@ mod tests {
         // A regular file under %TEMP% is user-owned/writable and MUST fail strict admin verification.
         assert!(verify_and_pin_elevated_sidecar_binary(&bin).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn handle_desktop_exit_honors_persist_core_and_protects_service_mode() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown_hits = Arc::new(AtomicUsize::new(0));
+        let info_mode = Arc::new(std::sync::Mutex::new("user".to_string()));
+
+        let hits_srv = shutdown_hits.clone();
+        let mode_srv = info_mode.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    continue;
+                };
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /api/v1/shutdown ") {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    r#"{"ok":true}"#.to_string()
+                } else {
+                    let m = mode_srv.lock().unwrap().clone();
+                    format!(r#"{{"version":"1.5.1","mode":"{}"}}"#, m)
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let svc = ServiceBridge::new();
+        let client = CoreClient::new();
+        client
+            .set_endpoint(
+                EndpointConfig {
+                    http_url: format!("http://{}", addr),
+                    ipc_path: None,
+                    secret: None,
+                    mode: "user".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. persist_core = true, force_stop = false -> MUST NOT shut down Core.
+        let _ = svc.handle_desktop_exit(&client, true, false).await.unwrap();
+        assert_eq!(shutdown_hits.load(Ordering::SeqCst), 0);
+
+        // 2. persist_core = false, force_stop = false, mode = "user" -> MUST gracefully shut down re-attached user Core.
+        let _ = svc
+            .handle_desktop_exit(&client, false, false)
+            .await
+            .unwrap();
+        assert_eq!(shutdown_hits.load(Ordering::SeqCst), 1);
+
+        // 3. persist_core = true, force_stop = true (installer update) -> MUST shut down user Core.
+        let _ = svc.handle_desktop_exit(&client, true, true).await.unwrap();
+        assert_eq!(shutdown_hits.load(Ordering::SeqCst), 2);
+
+        // 4. mode = "service" -> MUST NEVER shut down SYSTEM service Core even when persist_core = false or force_stop = true.
+        *info_mode.lock().unwrap() = "service".to_string();
+        client
+            .set_endpoint(
+                EndpointConfig {
+                    http_url: format!("http://{}", addr),
+                    ipc_path: None,
+                    secret: None,
+                    mode: "service".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let _ = svc.handle_desktop_exit(&client, false, true).await.unwrap();
+        assert_eq!(shutdown_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
     }
 }
