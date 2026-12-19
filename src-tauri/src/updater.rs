@@ -380,7 +380,10 @@ fn select_installer_asset<'a>(
         if lower.starts_with("sha256sums") || lower.ends_with(".txt") || lower.ends_with(".sig") {
             return false;
         }
-        if lower.contains("networkhelper-core") || lower.contains("networkhelper-service") {
+        if lower.contains("networkhelper-core")
+            || lower.contains("networkhelper-service")
+            || lower.starts_with("linuxdeploy")
+        {
             return false;
         }
         if sanitize_download_filename(&a.name).is_err() {
@@ -1949,6 +1952,7 @@ mod tests {
             mk_asset("NetworkHelper.Desktop_1.5.7_x64.dmg", 19_500_000),
             mk_asset("networkhelper-desktop_1.5.7_amd64.deb", 16_000_000),
             mk_asset("networkhelper-desktop-1.5.7-1.x86_64.rpm", 16_200_000),
+            mk_asset("linuxdeploy-x86_64.AppImage", 8_000_000),
             mk_asset("networkhelper-desktop_1.5.7_amd64.AppImage", 22_000_000),
             mk_asset("SHA256SUMS-x86_64-pc-windows-msvc.txt", 256),
             mk_asset("SHA256SUMS-aarch64-apple-darwin.txt", 256),
