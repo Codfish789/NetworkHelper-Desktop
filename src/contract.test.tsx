@@ -1816,8 +1816,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.5.7",
-            latestVersion: "1.5.7",
+            currentVersion: "1.6.0",
+            latestVersion: "1.6.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1839,7 +1839,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.5.7")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.6.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 

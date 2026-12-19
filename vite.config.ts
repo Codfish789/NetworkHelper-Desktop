@@ -10,7 +10,7 @@ const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version ?? "1.5.7"),
+    __APP_VERSION__: JSON.stringify(pkg.version ?? "1.6.0"),
   },
   clearScreen: false,
   server: {
