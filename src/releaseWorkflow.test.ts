@@ -118,6 +118,7 @@ describe("release workflow pre-publish verification", () => {
     expect(publishJob).toContain('gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false');
     expect(publishJob).toContain('["openssl", "pkeyutl", "-sign", "-rawin"');
     expect(publishJob).toContain("RELEASE_SIGNING_KEY");
+    expect(publishJob).toContain("refusing to publish an unsigned release");
     expect(workflow).toContain("NH_UPDATE_PUBKEY");
     for (const triple of [
       "x86_64-unknown-linux-gnu",

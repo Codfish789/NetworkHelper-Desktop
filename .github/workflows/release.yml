@@ -240,6 +240,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            if [ -n "${NH_UPDATE_PUBKEY:-}" ]; then
+              echo "ERROR: vars.NH_UPDATE_PUBKEY is configured, but secrets.RELEASE_SIGNING_KEY is missing; refusing to publish an unsigned release." >&2
+              exit 1
+            fi
             echo "RELEASE_SIGNING_KEY secret is not configured; skipping optional Ed25519 manifest signing."
             exit 0
           fi
