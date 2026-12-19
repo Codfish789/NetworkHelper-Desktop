@@ -94,6 +94,15 @@ describe("release workflow pre-publish verification", () => {
     const tagRes = verifyDraftReleaseAssets(wrongTag, "v1.5.7");
     expect(tagRes.ok).toBe(false);
     expect(tagRes.errors.join("\n")).toMatch(/tag mismatch/i);
+
+    const withStrayHelper = makeCompleteRelease("v1.5.7");
+    withStrayHelper.assets.push(
+      { name: "linuxdeploy-07333c6-aarch64.AppImage", size: 19_000_000 },
+      { name: "linuxdeploy-plugin-appimage.AppImage", size: 16_000_000 },
+    );
+    const strayRes = verifyDraftReleaseAssets(withStrayHelper, "v1.5.7");
+    expect(strayRes.ok).toBe(false);
+    expect(strayRes.errors.join("\n")).toMatch(/unexpected bundler helper asset/i);
   });
 
   it("configures publish-release with checkout (persist-credentials: false) and runs verify-release-assets.mjs on downloaded SHA256SUMS", () => {
@@ -119,6 +128,7 @@ describe("release workflow pre-publish verification", () => {
     expect(publishJob).toContain('["openssl", "pkeyutl", "-sign", "-rawin"');
     expect(publishJob).toContain("RELEASE_SIGNING_KEY");
     expect(publishJob).toContain("refusing to publish an unsigned release");
+    expect(workflow).toContain("! -name 'linuxdeploy*'");
     expect(workflow).toContain("NH_UPDATE_PUBKEY");
     for (const triple of [
       "x86_64-unknown-linux-gnu",

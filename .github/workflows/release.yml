@@ -179,7 +179,7 @@ jobs:
           else
             BUNDLE_DIR="target/release/bundle"
           fi
-          find "$BUNDLE_DIR" -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} dist-bundles/ \;
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*' -exec cp {} dist-bundles/ \;
           ls -la dist-bundles
           FILES=(dist-bundles/*)
           if [ "${#FILES[@]}" -eq 0 ]; then

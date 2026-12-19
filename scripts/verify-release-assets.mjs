@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 
 const isX64 = (name) => /(?:^|[._-])(x86_64|x64|amd64)(?:[._-]|$)/i.test(name);
 const isArm64 = (name) => /(?:^|[._-])(aarch64|arm64)(?:[._-]|$)/i.test(name);
+const isBundlerHelper = (name) => /^linuxdeploy/i.test(name);
 
 export const REQUIRED_RELEASE_ASSETS = [
   {
@@ -61,7 +62,7 @@ export const REQUIRED_RELEASE_ASSETS = [
   {
     id: "linux-x64-appimage",
     label: "Linux x64 AppImage (*_amd64.AppImage)",
-    test: (name) => /\.AppImage$/.test(name) && isX64(name),
+    test: (name) => !isBundlerHelper(name) && /\.AppImage$/.test(name) && isX64(name),
   },
   {
     id: "linux-x64-deb",
@@ -81,7 +82,7 @@ export const REQUIRED_RELEASE_ASSETS = [
   {
     id: "linux-arm64-appimage",
     label: "Linux ARM64 AppImage (*_aarch64.AppImage)",
-    test: (name) => /\.AppImage$/.test(name) && isArm64(name),
+    test: (name) => !isBundlerHelper(name) && /\.AppImage$/.test(name) && isArm64(name),
   },
   {
     id: "linux-arm64-deb",
@@ -119,11 +120,11 @@ export const PLATFORM_CHECKSUM_GROUPS = [
   },
   {
     manifest: "SHA256SUMS-x86_64-unknown-linux-gnu.txt",
-    matchesInstaller: (name) => (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isX64(name),
+    matchesInstaller: (name) => !isBundlerHelper(name) && (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isX64(name),
   },
   {
     manifest: "SHA256SUMS-aarch64-unknown-linux-gnu.txt",
-    matchesInstaller: (name) => (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isArm64(name),
+    matchesInstaller: (name) => !isBundlerHelper(name) && (/\.AppImage$|\.(deb|rpm)$/i.test(name)) && isArm64(name),
   },
 ];
 
@@ -305,6 +306,10 @@ export function verifyDraftReleaseAssets(release, expectedTag, options = {}) {
     return true;
   });
   const assetNames = validAssets.map((a) => a.name.trim());
+  const strayHelpers = assetNames.filter((name) => isBundlerHelper(name));
+  if (strayHelpers.length > 0) {
+    errors.push(`Unexpected bundler helper asset(s) uploaded to release: ${strayHelpers.join(", ")}`);
+  }
 
   for (const req of REQUIRED_RELEASE_ASSETS) {
     const found = validAssets.find((asset) => req.test(asset.name.trim()));
