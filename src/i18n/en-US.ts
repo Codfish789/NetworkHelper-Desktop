@@ -44,7 +44,6 @@ export const enUS = {
   "home.modeDescBoth": "Combines fastest edge IP routing with local HTTPS SNI protection.",
   "home.modeDescOff": "Optimization is paused. Choose a mode above to enable.",
   "home.optimizeNow": "Start",
-  "home.previewChanges": "Preview Changes",
   "home.updateNow": "Update",
   "home.stopNow": "Stop",
   "home.statusActivated": "Activated",

@@ -300,22 +300,6 @@ export function App() {
     if (job) ctrl.trackStartedJob(job);
   };
 
-  const startPreview = async () => {
-    if (!isDesktop) {
-      const cur = ctrl.snapshotRef.current ?? snapshot;
-      if (!cur) return;
-      const demo = await getDemo();
-      ctrl.setPreviewPlan(demo.buildDemoPreviewPlan(cur));
-      return;
-    }
-    const job = await ctrl.runAction(
-      () => desktopClient.startPreview(false, false),
-      undefined,
-      false,
-    );
-    if (job) ctrl.trackStartedJob(job);
-  };
-
   const applyProxyAction = async (action: "start" | "stop" | "restart") => {
     if (!isDesktop) {
       ctrl.updateDemoSnapshot((s) => ({
@@ -535,7 +519,6 @@ export function App() {
                     }
                     await startOptimization();
                   }}
-                  onPreview={startPreview}
                   onStop={async () => {
                     if (!isDesktop) {
                       ctrl.updateDemoSnapshot((s) => ({

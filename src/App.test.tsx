@@ -28,8 +28,9 @@ describe("NetworkHelper Desktop UI", () => {
       "Settings",
     ]);
 
-    // Home shows Start and hides removed Restore/Probe buttons
+    // Home shows Start and hides removed Preview/Restore/Probe buttons
     expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Preview Changes" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Probe" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
 

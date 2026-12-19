@@ -46,7 +46,6 @@ export const zhCN: TranslationMap = {
   "home.modeDescBoth": "结合最优边缘 IP 路由与本地 HTTPS SNI 防护。",
   "home.modeDescOff": "网络优化已暂停，请选择上方模式以启用。",
   "home.optimizeNow": "开始",
-  "home.previewChanges": "预览变更",
   "home.updateNow": "更新",
   "home.stopNow": "停止",
   "home.statusActivated": "已启用",

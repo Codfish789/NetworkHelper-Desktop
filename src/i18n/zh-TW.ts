@@ -46,7 +46,6 @@ export const zhTW: TranslationMap = {
   "home.modeDescBoth": "結合最佳邊緣 IP 路由與本機 HTTPS SNI 防護。",
   "home.modeDescOff": "網路最佳化已暫停，請選擇上方模式啟用。",
   "home.optimizeNow": "開始",
-  "home.previewChanges": "預覽變更",
   "home.updateNow": "更新",
   "home.stopNow": "停止",
   "home.statusActivated": "已啟用",

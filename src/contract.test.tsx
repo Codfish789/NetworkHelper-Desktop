@@ -2947,7 +2947,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(await within(dialog).findByText("Reused verified cached installer.")).toBeInTheDocument();
   });
 
-  it("supports Preview Changes with skipped rules/warnings, rule.probed live updates, and new diagnostics/activity/rules/prefs commands", async () => {
+  it("supports preview plan modal with skipped rules/warnings, rule.probed live updates, and new diagnostics/activity/rules/prefs commands", async () => {
     const user = userEvent.setup();
     const snap = structuredClone(DEMO_SNAPSHOT);
     snap.subscriptions = [
@@ -3068,13 +3068,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     render(<App />);
-    const previewBtn = await screen.findByRole("button", { name: "Preview Changes" });
-    await user.click(previewBtn);
-    expect(invokeMock).toHaveBeenCalledWith("core_start_preview", {
-      ruleIds: undefined,
-      fresh: false,
-      withSpeed: false,
-    });
+    expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Preview Changes" })).not.toBeInTheDocument();
 
     act(() => {
       emitTauri("core-event", {
@@ -3324,6 +3319,6 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     const navDialog = await screen.findByRole("dialog");
     expect(within(navDialog).getByText("Discard unsaved changes?")).toBeInTheDocument();
     await user.click(within(navDialog).getByRole("button", { name: "Discard & Leave" }));
-    expect(await screen.findByRole("button", { name: "Preview Changes" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
   });
 });

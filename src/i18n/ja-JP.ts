@@ -46,7 +46,6 @@ export const jaJP: TranslationMap = {
   "home.modeDescBoth": "最速エッジ IP 最適化とローカル SNI 保護を併用します。",
   "home.modeDescOff": "最適化は停止中です。上からモードを選択してください。",
   "home.optimizeNow": "開始",
-  "home.previewChanges": "変更をプレビュー",
   "home.updateNow": "更新",
   "home.stopNow": "停止",
   "home.statusActivated": "有効化済み",

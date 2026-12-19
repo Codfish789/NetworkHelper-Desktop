@@ -45,7 +45,6 @@ interface HomePageProps {
   hostsCommitSeq?: number;
   onSetMode: (hostsOptimize: boolean, sniGuard: boolean) => Promise<void>;
   onOptimize: () => Promise<void>;
-  onPreview?: () => Promise<void>;
   onStop: () => Promise<void>;
   onRestoreBackup: (backupId: string) => Promise<void>;
   onPreviewBackup?: (backupId: string) => Promise<void>;
@@ -72,7 +71,6 @@ export function HomePage({
   hostsCommitSeq = 0,
   onSetMode,
   onOptimize,
-  onPreview,
   onStop,
   onRestoreBackup,
   onPreviewBackup,
@@ -365,17 +363,6 @@ export function HomePage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onPreview && (
-              <Button
-                variant="secondary"
-                icon={<Eye className="w-3.5 h-3.5" />}
-                loading={isBusy("preview")}
-                disabled={mode === "off" || hasActiveJob || isBusy("optimize") || isBusy("stop")}
-                onClick={() => void handleAction("preview", onPreview)}
-              >
-                {t("home.previewChanges")}
-              </Button>
-            )}
             {isActivated ? (
               <>
                 <Button
