@@ -1634,26 +1634,40 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
     });
 
-    // Startup automatically checks for updates and renders the red Download button in the bottom-left sidebar
+    // Startup automatically checks for updates and renders the compact Download icon button in the bottom-left sidebar
     const sidebar = screen.getByRole("complementary");
-    const redDownloadBtn = await within(sidebar).findByRole("button", { name: "Download v1.6.0" });
-    expect(redDownloadBtn.className).toContain("bg-[var(--danger)]");
+    const downloadBtn = await within(sidebar).findByRole("button", { name: "Download v1.6.0" });
+    expect(downloadBtn.className).toContain("bg-[var(--primary)]");
+    expect(downloadBtn.className).not.toContain("bg-[var(--danger)]");
     expect(within(sidebar).queryByRole("button", { name: "Check for Updates" })).not.toBeInTheDocument();
     expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
 
-    // Clicking the bottom-left red Download button opens UpdateModal directly without redundant re-checking
-    await user.click(redDownloadBtn);
+    // Clicking the bottom-left Download button opens UpdateModal directly without redundant re-checking
+    await user.click(downloadBtn);
 
     const dialog = await screen.findByRole("dialog");
-    // Opening UpdateModal must focus the dialog container, NEVER auto-focus the trailing auto-install switch!
     expect(document.activeElement).toBe(dialog);
-    expect(document.activeElement).not.toBe(
-      within(dialog).getByRole("switch", { name: "Automatically download & install updates" }),
-    );
+    // Auto-install preference lives in Settings only, not inside the update modal
+    expect(
+      within(dialog).queryByRole("switch", { name: "Automatically download & install updates" }),
+    ).not.toBeInTheDocument();
+    // Only the header X close button exists (no duplicate footer Close button)
+    expect(within(dialog).getAllByRole("button", { name: "Close" })).toHaveLength(1);
     expect(invokeMock.mock.calls.filter(([c]) => c === "check_desktop_update")).toHaveLength(1);
     expect(await within(dialog).findByText("v1.6.0 available")).toBeInTheDocument();
-    expect(within(dialog).getByText(/SHA-256 checksum provided/)).toBeInTheDocument();
-    // Release notes render strictly as escaped plain text (no <img> element created)
+    // Signature/SHA hash badges are hidden from the minimal modal UI
+    expect(within(dialog).queryByText(/SHA-256 checksum provided/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/Signature verified/)).not.toBeInTheDocument();
+    // Release notes start collapsed by default and render strictly as escaped plain text when expanded (no <img> element created)
+    const notesToggle = within(dialog).getByRole("button", { name: "Release Notes" });
+    expect(notesToggle).toHaveAttribute("aria-expanded", "false");
+    const notesPanel = document.getElementById(notesToggle.getAttribute("aria-controls")!);
+    expect(notesPanel).toHaveAttribute("data-open", "false");
+    expect(notesPanel).toHaveAttribute("aria-hidden", "true");
+    await user.click(notesToggle);
+    expect(notesToggle).toHaveAttribute("aria-expanded", "true");
+    expect(notesPanel).toHaveAttribute("data-open", "true");
+    expect(notesPanel).toHaveAttribute("aria-hidden", "false");
     expect(within(dialog).getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
     expect(dialog.querySelector("img")).toBeNull();
 
@@ -1816,8 +1830,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.7.1",
-            latestVersion: "1.7.1",
+            currentVersion: "1.7.2",
+            latestVersion: "1.7.2",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1839,7 +1853,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.1")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.7.2")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -2907,8 +2921,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(dlBtn);
 
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/SHA-256 verified/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/Signature verified/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/SHA-256 verified/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/Signature verified/)).not.toBeInTheDocument();
 
     const openBtn = within(dialog).getByRole("button", { name: "Download & Open Installer" });
     await user.click(openBtn);

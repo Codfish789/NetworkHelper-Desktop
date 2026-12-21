@@ -8,6 +8,8 @@ import { LogsTab } from "./pages/activity/LogsTab";
 import { DiagnosticsTab } from "./pages/activity/DiagnosticsTab";
 import { SubscriptionsTab } from "./pages/rules/SubscriptionsTab";
 import { SettingsPage } from "./pages/SettingsPage";
+import { Sidebar } from "./components/layout/Sidebar";
+import { UpdateModal } from "./components/modals/UpdateModal";
 import { DEMO_SNAPSHOT } from "./services/demoData";
 import { I18nContext, translate } from "./i18n";
 import { createCoreLogStore } from "./state/logStore";
@@ -684,7 +686,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.1")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.7.2")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -704,23 +706,27 @@ describe("NetworkHelper Desktop UI", () => {
     expect(within(dialog).getByText("Software Updates")).toBeInTheDocument();
     expect(await within(dialog).findByText("Up to date")).toBeInTheDocument();
 
-    // Auto-install defaults to false and persists to localStorage
-    const autoInstallSwitch = within(dialog).getByRole("switch", {
+    // Auto-install preference stays in Settings (not duplicated inside UpdateModal)
+    expect(
+      within(dialog).queryByRole("switch", {
+        name: "Automatically download & install updates",
+      }),
+    ).not.toBeInTheDocument();
+
+    // Only the header X close button exists
+    const closeButtons = within(dialog).getAllByRole("button", { name: "Close" });
+    expect(closeButtons).toHaveLength(1);
+    await user.click(closeButtons[0]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Auto-install switch lives in Settings -> Software Updates and persists to localStorage
+    const autoInstallSwitch = screen.getByRole("switch", {
       name: "Automatically download & install updates",
     });
     expect(autoInstallSwitch).toHaveAttribute("aria-checked", "false");
-
     await user.click(autoInstallSwitch);
     expect(localStorage.getItem("nh.autoInstallUpdates")).toBe("true");
-
-    const closeButtons = within(dialog).getAllByRole("button", { name: "Close" });
-    await user.click(closeButtons[closeButtons.length - 1]);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-
-    // Settings -> Software Updates switch reflects the same persisted state
-    expect(
-      screen.getByRole("switch", { name: "Automatically download & install updates" }),
-    ).toHaveAttribute("aria-checked", "true");
+    expect(autoInstallSwitch).toHaveAttribute("aria-checked", "true");
 
     localStorage.clear();
   });
@@ -963,5 +969,106 @@ describe("NetworkHelper Desktop UI", () => {
     await vi.waitFor(() => {
       expect(saveButtons[1]).toBeDisabled();
     });
+  });
+
+  it("places compact primary download icon button immediately left of theme switch and keeps UpdateModal minimal", async () => {
+    const user = userEvent.setup();
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], params?: Parameters<typeof translate>[2]) =>
+        translate("en-US", key, params),
+    };
+
+    const { rerender } = render(
+      <I18nContext.Provider value={ctxVal}>
+        <Sidebar
+          activePage="home"
+          onNavigate={() => {}}
+          appVersion="1.7.0"
+          themePref="auto"
+          resolvedTheme="dark"
+          onCycleTheme={() => {}}
+          updateAvailable={true}
+          updateLatestVersion="1.7.1"
+          onOpenUpdateDownload={() => {}}
+        />
+      </I18nContext.Provider>,
+    );
+
+    const downloadBtn = screen.getByRole("button", { name: "Download v1.7.1" });
+    const themeBtn = screen.getByRole("button", { name: "Theme" });
+    expect(downloadBtn.className).toContain("bg-[var(--primary)]");
+    expect(downloadBtn.className).not.toContain("bg-[var(--danger)]");
+    // Compact icon-only button sits directly to the left of the theme toggle inside the same footer action group
+    expect(downloadBtn.textContent?.trim()).toBe("");
+    expect(downloadBtn.parentElement).toBe(themeBtn.parentElement);
+    expect(downloadBtn.nextElementSibling).toBe(themeBtn);
+
+    rerender(
+      <I18nContext.Provider value={ctxVal}>
+        <UpdateModal
+          open={true}
+          appVersion="1.7.0"
+          checking={false}
+          installing={false}
+          updateInfo={{
+            currentVersion: "1.7.0",
+            latestVersion: "1.7.1",
+            updateAvailable: true,
+            releaseName: "v1.7.1",
+            releaseNotes:
+              "<!-- Release notes generated using configuration in .github/release.yml at v1.7.1 -->\n\n\n## What's Changed\n- Fix `sniGuard` race in [#42](https://github.com/Codfish789/NetworkHelper-Desktop/pull/42)\n- Escape <img src=x onerror=alert(1)> safely\n\n**Full Changelog**: https://github.com/Codfish789/NetworkHelper-Desktop/compare/v1.7.0...v1.7.1",
+            releaseUrl: "https://github.com/Codfish789/NetworkHelper-Desktop/releases/tag/v1.7.1",
+            publishedAt: "2026-12-21T13:40:00Z",
+            assetName: "NetworkHelper.Desktop_1.7.1_x64-setup.exe",
+            assetSize: 18_874_368,
+            sha256: "79e397b712df1234567890abcdef1234567890abcdef1234567890abcdef1234",
+            checksumProvided: true,
+            checksumVerified: false,
+            signatureVerified: true,
+            canDownload: true,
+            canAutoInstall: true,
+            checkedAt: "2026-12-21T14:00:00Z",
+            noReleaseYet: false,
+          }}
+          updateError={null}
+          progress={null}
+          onCheckNow={async () => {}}
+          onDownloadAndInstall={async () => {}}
+          onClose={() => {}}
+        />
+      </I18nContext.Provider>,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).not.toContain("NetworkHelper.Desktop_1.7.1_x64-setup.exe");
+    expect(within(dialog).queryByText(/Signature verified/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/SHA-256/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("switch")).not.toBeInTheDocument();
+    expect(within(dialog).getAllByRole("button", { name: "Close" })).toHaveLength(1);
+
+    // Release notes are collapsed by default with animated collapsible container
+    const notesToggle = within(dialog).getByRole("button", { name: "Release Notes" });
+    expect(notesToggle).toHaveAttribute("aria-expanded", "false");
+    const panelId = notesToggle.getAttribute("aria-controls");
+    expect(panelId).toBeTruthy();
+    const notesPanel = document.getElementById(panelId!);
+    expect(notesPanel).toHaveAttribute("data-open", "false");
+    expect(notesPanel).toHaveAttribute("aria-hidden", "true");
+
+    // Expanding flips data-open / aria-hidden and reveals formatted Markdown with HTML comments stripped and raw HTML escaped
+    await user.click(notesToggle);
+    expect(notesToggle).toHaveAttribute("aria-expanded", "true");
+    expect(notesPanel).toHaveAttribute("data-open", "true");
+    expect(notesPanel).toHaveAttribute("aria-hidden", "false");
+    expect(dialog.textContent).not.toContain("<!--");
+    expect(dialog.textContent).not.toContain("**Full Changelog**");
+    expect(within(dialog).getByText("Full Changelog")).toBeInTheDocument();
+    expect(within(dialog).getByText("v1.7.0...v1.7.1")).toBeInTheDocument();
+    expect(within(dialog).getByText("#42")).toBeInTheDocument();
+    expect(within(dialog).getByText("sniGuard")).toBeInTheDocument();
+    expect(within(dialog).getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
+    expect(dialog.querySelector("img")).toBeNull();
   });
 });

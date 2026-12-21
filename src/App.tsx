@@ -91,7 +91,7 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   dnsServerListen: "settings.advDnsServerListen",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.1";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.2";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -1733,8 +1733,6 @@ export function App() {
         updateError={ctrl.updateError}
         progress={ctrl.updateProgress}
         lastInstallResult={ctrl.lastInstallResult}
-        autoInstallUpdates={ctrl.autoInstallUpdates}
-        onChangeAutoInstall={ctrl.setAutoInstallUpdates}
         onCheckNow={() => ctrl.checkForUpdates({ silent: false, currentVersion: APP_VERSION })}
         onDownloadAndInstall={() => ctrl.installUpdate(ctrl.updateInfo?.latestVersion)}
         onCancelDownload={ctrl.cancelUpdateDownload}

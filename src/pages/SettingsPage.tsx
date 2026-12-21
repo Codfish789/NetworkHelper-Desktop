@@ -1598,7 +1598,7 @@ export function SettingsPage({
                 {t("update.checking")}
               </Badge>
             ) : updateInfo?.updateAvailable ? (
-              <Badge tone="danger" dot pulse>
+              <Badge tone="primary" dot pulse>
                 {t("update.availableBadge", { version: updateInfo.latestVersion })}
               </Badge>
             ) : updateInfo?.noReleaseYet ? (
@@ -1618,9 +1618,8 @@ export function SettingsPage({
             </Button>
             {updateInfo?.updateAvailable && (
               <Button
-                variant="danger"
+                variant="primary"
                 size="sm"
-                className="!bg-[var(--danger)] !text-white hover:brightness-110"
                 icon={
                   updateInstalling ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />

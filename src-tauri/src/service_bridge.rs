@@ -777,7 +777,8 @@ impl ServiceBridge {
                         .unwrap_or(false);
 
                     let service_version = svc_info
-                        .get("serviceVersion")
+                        .get("version")
+                        .or_else(|| svc_info.get("serviceVersion"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let core_version = svc_info

@@ -163,66 +163,59 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Bottom-left Update Download CTA (only shown when a newer release is available) */}
-      {updateAvailable && (
-        <div className="px-3 pb-2.5 pt-2 border-t border-[var(--divider)]">
+      {/* Minimal Footer */}
+      <div className="px-4 py-3 border-t border-[var(--divider)] flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+        <span className="tabular-nums font-medium truncate">v{appVersion}</span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {updateAvailable && (
+            <button
+              type="button"
+              onClick={onOpenUpdateDownload}
+              title={
+                updateInstalling
+                  ? t("update.stageDownloading")
+                  : updateLatestVersion
+                    ? t("update.downloadVersion", { version: updateLatestVersion })
+                    : t("update.downloadUpdate")
+              }
+              aria-label={
+                updateLatestVersion
+                  ? t("update.downloadVersion", { version: updateLatestVersion })
+                  : t("update.downloadUpdate")
+              }
+              className="p-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] hover:bg-[var(--primary-hover)] active:scale-90 shadow-[0_2px_8px_var(--primary-shadow)] transition-all duration-150 inline-flex items-center justify-center cursor-pointer"
+            >
+              {updateInstalling ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
           <button
             type="button"
-            onClick={onOpenUpdateDownload}
-            title={
-              updateInstalling
-                ? t("update.stageDownloading")
-                : updateLatestVersion
-                  ? t("update.availableBadge", { version: updateLatestVersion })
-                  : t("update.downloadUpdate")
-            }
-            aria-label={
-              updateLatestVersion
-                ? t("update.downloadVersion", { version: updateLatestVersion })
-                : t("update.downloadUpdate")
-            }
-            className="w-full h-8 px-3 rounded-lg bg-[var(--danger)] text-white hover:brightness-110 active:scale-[0.98] shadow-[0_2px_10px_rgba(220,38,38,0.34)] transition-all duration-150 flex items-center justify-center gap-1.5 text-[12px] font-semibold cursor-pointer"
+            onClick={onCycleTheme}
+            title={`${t("settings.theme")}: ${
+              themePref === "auto"
+                ? t("settings.themeAuto")
+                : themePref === "dark"
+                  ? t("settings.themeDark")
+                  : t("settings.themeLight")
+            }`}
+            aria-label={t("settings.theme")}
+            className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] transition-all duration-200 hover:rotate-12 active:scale-90 cursor-pointer"
           >
-            {updateInstalling ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-            ) : (
-              <ArrowDownToLine className="w-3.5 h-3.5 shrink-0" />
-            )}
-            <span className="truncate">
-              {updateLatestVersion
-                ? t("update.downloadVersion", { version: updateLatestVersion })
-                : t("update.downloadUpdate")}
+            <span key={`${themePref}-${resolvedTheme}`} className="inline-flex nh-check-pop">
+              {themePref === "auto" ? (
+                <Monitor className="w-3.5 h-3.5" />
+              ) : resolvedTheme === "dark" ? (
+                <Sun className="w-3.5 h-3.5" />
+              ) : (
+                <Moon className="w-3.5 h-3.5" />
+              )}
             </span>
           </button>
         </div>
-      )}
-
-      {/* Minimal Footer */}
-      <div className="px-4 py-3 border-t border-[var(--divider)] flex items-center justify-between text-[11px] text-[var(--muted)]">
-        <span className="tabular-nums font-medium">v{appVersion}</span>
-        <button
-          type="button"
-          onClick={onCycleTheme}
-          title={`${t("settings.theme")}: ${
-            themePref === "auto"
-              ? t("settings.themeAuto")
-              : themePref === "dark"
-                ? t("settings.themeDark")
-                : t("settings.themeLight")
-          }`}
-          aria-label={t("settings.theme")}
-          className="p-1.5 rounded-md text-[var(--text-secondary)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] transition-all duration-200 hover:rotate-12 active:scale-90 cursor-pointer"
-        >
-          <span key={`${themePref}-${resolvedTheme}`} className="inline-flex nh-check-pop">
-            {themePref === "auto" ? (
-              <Monitor className="w-3.5 h-3.5" />
-            ) : resolvedTheme === "dark" ? (
-              <Sun className="w-3.5 h-3.5" />
-            ) : (
-              <Moon className="w-3.5 h-3.5" />
-            )}
-          </span>
-        </button>
       </div>
     </aside>
   );
