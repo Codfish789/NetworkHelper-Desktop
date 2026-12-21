@@ -741,6 +741,14 @@ impl ServiceBridge {
         if manual_override {
             let ep = core_client.get_endpoint().await;
             if is_core_healthy(core_client, Duration::from_millis(1500)).await {
+                info!(
+                    desktop_version = %bundled_version,
+                    mode = %ep.mode,
+                    action = "already_connected",
+                    persist_core,
+                    manual_override = true,
+                    "NetworkHelper Desktop engine ready"
+                );
                 return EnsureEngineReadyResult {
                     ready: true,
                     mode: ep.mode,
@@ -768,9 +776,27 @@ impl ServiceBridge {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
 
+                    let service_version = svc_info
+                        .get("serviceVersion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let core_version = svc_info
+                        .get("coreVersion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
                     if core_running {
                         self.poll_and_bind_service_core_endpoint(core_client).await;
                         if is_core_healthy(core_client, Duration::from_millis(1500)).await {
+                            info!(
+                                desktop_version = %bundled_version,
+                                service_version = %service_version,
+                                core_version = %core_version,
+                                mode = "service",
+                                action = "connected_service",
+                                persist_core,
+                                service_upgrade_needed,
+                                "NetworkHelper Desktop engine ready"
+                            );
                             return EnsureEngineReadyResult {
                                 ready: true,
                                 mode: "service".to_string(),
@@ -786,6 +812,16 @@ impl ServiceBridge {
                         Ok(_) => {
                             for _ in 0..32 {
                                 if is_core_healthy(core_client, Duration::from_millis(1000)).await {
+                                    info!(
+                                        desktop_version = %bundled_version,
+                                        service_version = %service_version,
+                                        core_version = %core_version,
+                                        mode = "service",
+                                        action = "started_core_via_service",
+                                        persist_core,
+                                        service_upgrade_needed,
+                                        "NetworkHelper Desktop engine ready"
+                                    );
                                     return EnsureEngineReadyResult {
                                         ready: true,
                                         mode: "service".to_string(),
@@ -854,6 +890,14 @@ impl ServiceBridge {
         // 2. Fallback: check if a discovered user/external Core is already reachable.
         let ep = core_client.refresh_discovered_endpoint().await;
         if is_core_healthy(core_client, Duration::from_millis(1500)).await {
+            info!(
+                desktop_version = %bundled_version,
+                mode = %ep.mode,
+                action = "already_connected",
+                persist_core,
+                service_reachable,
+                "NetworkHelper Desktop engine ready"
+            );
             return EnsureEngineReadyResult {
                 ready: true,
                 mode: ep.mode,
@@ -885,14 +929,24 @@ impl ServiceBridge {
             .start_user_sidecar(core_client, None, persist_core)
             .await
         {
-            Ok(msg) => EnsureEngineReadyResult {
-                ready: true,
-                mode: "sidecar".to_string(),
-                action_taken: "started_user_sidecar".to_string(),
-                service_reachable,
-                service_upgrade_needed,
-                detail: msg,
-            },
+            Ok(msg) => {
+                info!(
+                    desktop_version = %bundled_version,
+                    mode = "sidecar",
+                    action = "started_user_sidecar",
+                    persist_core,
+                    service_reachable,
+                    "NetworkHelper Desktop engine ready"
+                );
+                EnsureEngineReadyResult {
+                    ready: true,
+                    mode: "sidecar".to_string(),
+                    action_taken: "started_user_sidecar".to_string(),
+                    service_reachable,
+                    service_upgrade_needed,
+                    detail: msg,
+                }
+            }
             Err(err) => EnsureEngineReadyResult {
                 ready: false,
                 mode: "unavailable".to_string(),
