@@ -79,4 +79,4 @@ npm run tauri:build:bundled
 
 - [架构说明](ARCHITECTURE.md)
 - [安全策略](SECURITY.md)
-- [许可证](../../../LICENSE) — 采用 **GNU General Public License v3.0 only**（`GPL-3.0-only`）开源许可。
+- [许可证](../../../LICENSE) — 采用 **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）许可协议。

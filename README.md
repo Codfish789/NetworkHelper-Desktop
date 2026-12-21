@@ -79,4 +79,4 @@ npm run tauri:build:bundled
 
 - [Architecture Overview](ARCHITECTURE.md)
 - [Security Policy](SECURITY.md)
-- [License](LICENSE) — Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`).
+- [License](LICENSE) — Licensed under the **MIT + NO CLAUDE License** (`MITNC-1.0` / `LicenseRef-MITNC-1.0`).

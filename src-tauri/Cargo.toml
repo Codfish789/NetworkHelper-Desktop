@@ -2,7 +2,7 @@
 name = "networkhelper-desktop"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Cross-platform Tauri 2 desktop workbench for NetworkHelper-Core"

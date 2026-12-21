@@ -1676,7 +1676,7 @@ export function SettingsPage({
                 </Badge>
               )}
               {snapshot.info?.mode && <Badge tone="neutral">{snapshot.info.mode}</Badge>}
-              <Badge tone="primary">{t("settings.licenseLabel")}: GPLv3</Badge>
+              <Badge tone="primary">{t("settings.licenseLabel")}: MITNC-1.0</Badge>
             </div>
           </div>
           {snapshot.info?.paths && (
