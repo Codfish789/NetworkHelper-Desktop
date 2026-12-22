@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, Loader2, RefreshCw, WifiOff, X } from "lucide-react";
 import { I18nContext, type LocaleCode, type TranslationKey } from "./i18n";
 import { useAppController } from "./state/useAppController";
@@ -8,12 +8,16 @@ import { Sidebar } from "./components/layout/Sidebar";
 import { Button, ConfirmDialog, ToastStack } from "./components/ui";
 import { UpdateModal } from "./components/modals/UpdateModal";
 import { BackupPreviewModal } from "./components/modals/BackupPreviewModal";
+import { OnboardingModal, type OnboardingSelection } from "./components/modals/OnboardingModal";
 import { HomePage } from "./pages/HomePage";
 import { RulesPage } from "./pages/RulesPage";
 import { ProxyPage } from "./pages/ProxyPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import type { DoctorRemediationAction } from "./pages/activity/DiagnosticsTab";
 import { classifyWithLocale, notifyApplyOutcome } from "./utils/applyOutcomeToast";
+import { buildConfigBackupBundle, parseAndValidateConfigBackup } from "./utils/configBackup";
+import { SCENE_PRESETS } from "./utils/scenePresets";
 import {
   buildAdvancedPatch,
   buildIpAutoUpdatePatch,
@@ -34,17 +38,19 @@ import {
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "./utils/configDraft";
-import { doLoopbackListenAddrsCollide } from "./utils/validation";
+import { doLoopbackListenAddrsCollide, formatShortTime } from "./utils/validation";
 import type {
   ApplyOutcome,
   CAStatus,
   CloudflarePoolStatus,
   CoreSnapshot,
+  DomainDiagnoseReport,
   HostsBackupDocument,
   HostsRawDocument,
   IPAutoUpdateStatus,
   JobSnapshot,
   NavPage,
+  ProxySniMode,
   Rule,
   Subscription,
   SubscriptionPatch,
@@ -94,7 +100,7 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   dnsServerListen: "settings.advDnsServerListen",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.3";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.8.0";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -105,6 +111,16 @@ function isJobSnapshot(val: unknown): val is JobSnapshot {
   return Boolean(
     val && typeof val === "object" && typeof (val as JobSnapshot).jobId === "string",
   );
+}
+
+function isZeroMitmPassthrough(snap: CoreSnapshot | null | undefined): boolean {
+  if (!snap) return false;
+  const cfgProxy = snap.config?.proxy as { sniMode?: unknown } | undefined;
+  const raw =
+    typeof cfgProxy?.sniMode === "string" && cfgProxy.sniMode
+      ? cfgProxy.sniMode
+      : snap.proxy?.sniMode;
+  return raw === "passthrough";
 }
 
 type PendingCertAction =
@@ -119,6 +135,8 @@ export function App() {
   const [pendingCertAction, setPendingCertAction] = useState<PendingCertAction | null>(null);
   const [installingCert, setInstallingCert] = useState(false);
   const [previewBackup, setPreviewBackup] = useState<HostsBackupDocument | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const onboardingAutoPromptedRef = useRef(false);
   const [upgradeBannerDismissed, setUpgradeBannerDismissed] = useState(false);
   const [dirtyPages, setDirtyPages] = useState<Set<NavPage>>(() => new Set());
   const [pendingNavPage, setPendingNavPage] = useState<NavPage | null>(null);
@@ -127,11 +145,36 @@ export function App() {
   }));
 
   useEffect(() => {
-    if (ctrl.trayCertAction) {
+    if (!ctrl.trayCertAction) return;
+    if (ctrl.trayCertAction === "mode_sni") {
+      setPendingCertAction({ kind: "mode", hostsOptimize: false, sniGuard: true });
+    } else if (ctrl.trayCertAction === "mode_combined") {
+      setPendingCertAction({ kind: "mode", hostsOptimize: true, sniGuard: true });
+    } else {
       setPendingCertAction({ kind: "optimize" });
-      ctrl.clearTrayCertAction();
     }
+    ctrl.clearTrayCertAction();
   }, [ctrl.trayCertAction, ctrl.clearTrayCertAction]);
+
+  // Auto-open the first-run setup guide strictly on brand-new Desktop installations.
+  useEffect(() => {
+    if (
+      onboardingAutoPromptedRef.current ||
+      !isDesktop ||
+      !ctrl.prefsLoaded ||
+      ctrl.desktopPrefs.onboardingCompleted ||
+      !snapshot
+    ) {
+      return;
+    }
+    const isBrandNew =
+      snapshot.hosts.entryCount === 0 &&
+      (!snapshot.lastAppliedAt || formatShortTime(snapshot.lastAppliedAt) === "—");
+    if (isBrandNew) {
+      onboardingAutoPromptedRef.current = true;
+      setOnboardingOpen(true);
+    }
+  }, [ctrl.desktopPrefs.onboardingCompleted, ctrl.prefsLoaded, isDesktop, snapshot]);
 
   const handleSetLocale = useCallback(
     (loc: LocaleCode) => {
@@ -399,6 +442,335 @@ export function App() {
     }
   };
 
+  const persistOnboardingCompleted = async () => {
+    if (ctrl.desktopPrefs.onboardingCompleted) return;
+    await ctrl
+      .updateDesktopPrefs({ ...ctrl.desktopPrefs, onboardingCompleted: true }, { silent: true })
+      .catch(() => {});
+  };
+
+  const handleSkipOnboarding = async () => {
+    setOnboardingOpen(false);
+    await persistOnboardingCompleted();
+  };
+
+  const handleCompleteOnboarding = async (selection: OnboardingSelection) => {
+    const currentSnap = ctrl.snapshotRef.current ?? snapshot;
+    if (!currentSnap) return;
+
+    const hostsOptimize = selection.mode === "hosts" || selection.mode === "both";
+    const sniGuard = selection.mode === "sni" || selection.mode === "both";
+    const proxySniMode: ProxySniMode =
+      selection.sniMethod === "passthrough" ? "passthrough" : "auto";
+
+    // Step A: Install local root CA first if user selected Full SNI Evasion + Local CA
+    if (sniGuard && selection.sniMethod === "local_ca" && !currentSnap.ca.systemTrusted) {
+      if (!isDesktop) {
+        ctrl.updateDemoSnapshot((s) => ({
+          ...s,
+          ca: { ...s.ca, exists: true, systemTrusted: true },
+        }));
+      } else {
+        const status = (await ctrl.runAction(
+          () => desktopClient.caAction("install"),
+          undefined,
+          true,
+        )) as CAStatus | undefined;
+        if (!status?.systemTrusted) {
+          ctrl.pushToast("error", t("toast.caTrustRequired"));
+          return;
+        }
+      }
+    }
+
+    // Step B: Apply scenario rule preset
+    const preset = SCENE_PRESETS.find((p) => p.id === selection.presetId);
+    if (preset && currentSnap.rules.length > 0) {
+      if (preset.id === "all") {
+        if (!isDesktop) {
+          ctrl.updateDemoSnapshot((s) => ({
+            ...s,
+            rules: s.rules.map((r) => ({ ...r, enabled: true })),
+          }));
+        } else {
+          await ctrl.runAction(() => desktopClient.toggleGroup("*", true), undefined, false);
+        }
+      } else {
+        const groupStates = new Map<string, { total: number; enabled: number }>();
+        for (const r of currentSnap.rules) {
+          const g = r.group || "Custom";
+          const st = groupStates.get(g) ?? { total: 0, enabled: 0 };
+          st.total += 1;
+          if (r.enabled) st.enabled += 1;
+          groupStates.set(g, st);
+        }
+        if (!isDesktop) {
+          ctrl.updateDemoSnapshot((s) => ({
+            ...s,
+            rules: s.rules.map((r) => ({
+              ...r,
+              enabled: preset.groups.has(r.group || "Custom"),
+            })),
+          }));
+        } else {
+          for (const [groupName, st] of groupStates.entries()) {
+            const want = preset.groups.has(groupName);
+            if (want && st.enabled < st.total) {
+              await desktopClient.toggleGroup(groupName, true);
+            } else if (!want && st.enabled > 0) {
+              await desktopClient.toggleGroup(groupName, false);
+            }
+          }
+        }
+      }
+    }
+
+    // Step C: Apply protection mode & SNI strategy
+    if (!isDesktop) {
+      const demo = await getDemo();
+      ctrl.updateDemoSnapshot((s) => {
+        let next = demo.applyDemoMode(s, hostsOptimize, sniGuard);
+        if (sniGuard) {
+          next = demo.applyDemoStrategy(next, proxySniMode);
+        }
+        return next;
+      });
+    } else {
+      const patch: Record<string, unknown> = { hostsOptimize, sniGuard };
+      if (sniGuard) {
+        patch.proxySniMode = proxySniMode;
+      }
+      await ctrl.runAction(() => patchConfigWithVersion(patch), undefined, true);
+    }
+
+    await persistOnboardingCompleted();
+    setOnboardingOpen(false);
+    ctrl.pushToast("success", t("toast.onboardingCompleted"));
+
+    const refreshedSnap = ctrl.snapshotRef.current ?? currentSnap;
+    if (!isDesktop || refreshedSnap.hosts.writable) {
+      await startOptimization();
+    }
+  };
+
+  const handleExportConfigBackup = async () => {
+    const latest =
+      (isDesktop ? await ctrl.fetchLatestSnapshot() : null) ?? ctrl.snapshotRef.current ?? snapshot;
+    if (!latest) return;
+    const bundle = buildConfigBackupBundle({
+      snapshot: latest,
+      desktopPrefs: ctrl.desktopPrefs,
+      appVersion: APP_VERSION,
+    });
+    await saveTextFile("networkhelper-backup.json", JSON.stringify(bundle, null, 2));
+  };
+
+  const handleImportConfigBackup = async (rawJson: string) => {
+    const parsed = parseAndValidateConfigBackup(rawJson);
+    if (!parsed.ok) {
+      ctrl.pushToast("error", t("toast.backupInvalid", { error: parsed.error }));
+      return;
+    }
+
+    const { coreConfigPatch, customRules, subscriptions, desktopPrefs } = parsed.data;
+    const warnings: string[] = [];
+    let restoredRules = 0;
+    let restoredSubs = 0;
+
+    if (Object.keys(coreConfigPatch).length > 0) {
+      try {
+        if (!isDesktop) {
+          const demo = await getDemo();
+          ctrl.updateDemoSnapshot((s) => {
+            let next = s;
+            if (
+              typeof coreConfigPatch.hostsOptimize === "boolean" ||
+              typeof coreConfigPatch.sniGuard === "boolean"
+            ) {
+              next = demo.applyDemoMode(
+                next,
+                typeof coreConfigPatch.hostsOptimize === "boolean"
+                  ? coreConfigPatch.hostsOptimize
+                  : next.modes.hostsOptimize,
+                typeof coreConfigPatch.sniGuard === "boolean"
+                  ? coreConfigPatch.sniGuard
+                  : next.modes.sniGuard,
+              );
+            }
+            if (typeof coreConfigPatch.proxySniMode === "string") {
+              next = demo.applyDemoStrategy(next, coreConfigPatch.proxySniMode as ProxySniMode);
+            }
+            return next;
+          });
+        } else {
+          await patchConfigWithVersion(coreConfigPatch);
+        }
+      } catch (e) {
+        warnings.push(`config: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    for (const rule of customRules) {
+      try {
+        if (!isDesktop) {
+          const demo = await getDemo();
+          ctrl.updateDemoSnapshot((s) => demo.applyDemoSaveRule(s, rule));
+        } else {
+          await desktopClient.upsertRule(rule);
+        }
+        restoredRules += 1;
+      } catch (e) {
+        warnings.push(`rule ${rule.id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    for (const sub of subscriptions) {
+      try {
+        if (!isDesktop) {
+          const demo = await getDemo();
+          ctrl.updateDemoSnapshot((s) => demo.applyDemoUpsertSub(s, sub));
+        } else {
+          await desktopClient.upsertSubscription(sub);
+        }
+        restoredSubs += 1;
+      } catch (e) {
+        warnings.push(`sub ${sub.id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    if (desktopPrefs) {
+      try {
+        await ctrl.updateDesktopPrefs(
+          { ...desktopPrefs, onboardingCompleted: true },
+          { silent: true },
+        );
+      } catch (e) {
+        warnings.push(`prefs: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+
+    if (isDesktop) {
+      await ctrl.refreshSnapshot();
+    }
+
+    if (warnings.length > 0) {
+      ctrl.pushToast(
+        "warn",
+        t("toast.backupImportedPartial", { detail: warnings.join("; ") }),
+      );
+    } else {
+      ctrl.pushToast(
+        "success",
+        t("toast.backupImported", { rules: restoredRules, subs: restoredSubs }),
+      );
+    }
+  };
+
+  const handleRemediateDiagnose = async (action: string, _report: DomainDiagnoseReport) => {
+    const cur = ctrl.snapshotRef.current ?? snapshot;
+    if (!cur) return;
+    if (action === "enable_sni_guard") {
+      if (!cur.ca.systemTrusted && !isZeroMitmPassthrough(cur)) {
+        setPendingCertAction({
+          kind: "mode",
+          hostsOptimize: cur.modes.hostsOptimize,
+          sniGuard: true,
+        });
+        return;
+      }
+      await applyModeChange(cur.modes.hostsOptimize, true);
+      return;
+    }
+    if (action === "use_passthrough" || action === "use_fragment") {
+      const targetSni: ProxySniMode = action === "use_passthrough" ? "passthrough" : "fragment";
+      if (!isDesktop) {
+        const demo = await getDemo();
+        ctrl.updateDemoSnapshot((s) => {
+          let next = demo.applyDemoStrategy(s, targetSni);
+          if (action === "use_passthrough") {
+            next = demo.applyDemoMode(next, next.modes.hostsOptimize, true);
+          }
+          return next;
+        });
+        ctrl.pushToast("success", t("toast.remediationApplied"));
+        return;
+      }
+      const patch: Record<string, unknown> = { proxySniMode: targetSni };
+      if (action === "use_passthrough" && !cur.modes.sniGuard) {
+        patch.sniGuard = true;
+      }
+      await ctrl.runAction(() => patchConfigWithVersion(patch), "toast.remediationApplied");
+      return;
+    }
+    if (action === "refresh_cdn_pool") {
+      if (!isDesktop) {
+        const demo = await getDemo();
+        ctrl.updateDemoSnapshot((s) => demo.applyDemoRefreshPool(s));
+        ctrl.pushToast("success", t("toast.edgeIpsUpdated"));
+        return;
+      }
+      await ctrl.runAction(() => desktopClient.cloudflareRefresh(), "toast.edgeIpsUpdated", true);
+    }
+  };
+
+  const handleDoctorRemediate = async (action: DoctorRemediationAction) => {
+    const cur = ctrl.snapshotRef.current ?? snapshot;
+    if (!cur) return;
+    if (action === "ca_install") {
+      if (!isDesktop) {
+        ctrl.updateDemoSnapshot((s) => ({
+          ...s,
+          ca: { ...s.ca, exists: true, systemTrusted: true },
+        }));
+        ctrl.pushToast("success", t("toast.caUpdated"));
+      } else {
+        await ctrl.runAction(() => desktopClient.caAction("install"), "toast.caUpdated");
+      }
+      await ctrl.refreshDoctor();
+      return;
+    }
+    if (action === "proxy_start") {
+      if (!cur.ca.systemTrusted && !isZeroMitmPassthrough(cur)) {
+        setPendingCertAction({ kind: "proxy", action: "start" });
+        return;
+      }
+      await applyProxyAction("start");
+      await ctrl.refreshDoctor();
+      return;
+    }
+    if (action === "redirect_install") {
+      if (!isDesktop) {
+        ctrl.updateDemoSnapshot((s) => ({
+          ...s,
+          redirect: { ...s.redirect, installed: true },
+        }));
+        ctrl.pushToast("success", t("toast.redirectUpdated"));
+      } else {
+        await ctrl.runAction(
+          () => desktopClient.redirectAction("install"),
+          "toast.redirectUpdated",
+        );
+      }
+      await ctrl.refreshDoctor();
+      return;
+    }
+    if (action === "disable_http_80") {
+      if (!isDesktop) {
+        ctrl.updateDemoSnapshot((s) => ({
+          ...s,
+          proxy: { ...s.proxy, httpListen: "", httpListenError: undefined },
+        }));
+        ctrl.pushToast("success", t("toast.remediationApplied"));
+      } else {
+        await ctrl.runAction(
+          () => patchConfigWithVersion({ proxyHttpListen: "off" }),
+          "toast.remediationApplied",
+        );
+      }
+      await ctrl.refreshDoctor();
+    }
+  };
+
   return (
     <I18nContext.Provider value={i18nValue}>
       <div className="h-screen w-screen flex bg-[var(--bg)] text-[var(--text)] overflow-hidden">
@@ -509,14 +881,22 @@ export function App() {
                   onNavigate={handleNavigate}
                   onDirtyChange={handleHomeDirtyChange}
                   onSetMode={async (hostsOptimize, sniGuard) => {
-                    if (sniGuard && !snapshot.ca.systemTrusted) {
+                    if (
+                      sniGuard &&
+                      !snapshot.ca.systemTrusted &&
+                      !isZeroMitmPassthrough(snapshot)
+                    ) {
                       setPendingCertAction({ kind: "mode", hostsOptimize, sniGuard: true });
                       return;
                     }
                     await applyModeChange(hostsOptimize, sniGuard);
                   }}
                   onOptimize={async () => {
-                    if (snapshot.modes.sniGuard && !snapshot.ca.systemTrusted) {
+                    if (
+                      snapshot.modes.sniGuard &&
+                      !snapshot.ca.systemTrusted &&
+                      !isZeroMitmPassthrough(snapshot)
+                    ) {
                       setPendingCertAction({ kind: "optimize" });
                       return;
                     }
@@ -603,7 +983,11 @@ export function App() {
                     return outcome;
                   }}
                   onToggleProxy={async (enable) => {
-                    if (enable && !snapshot.ca.systemTrusted) {
+                    if (
+                      enable &&
+                      !snapshot.ca.systemTrusted &&
+                      !isZeroMitmPassthrough(snapshot)
+                    ) {
                       setPendingCertAction({ kind: "proxy", action: "start" });
                       return;
                     }
@@ -661,7 +1045,16 @@ export function App() {
                         probeUrl: rule.probeUrl ?? "",
                         note: rule.note ?? "",
                         port: typeof rule.port === "number" ? rule.port : 0,
+                        sniMode: rule.sniMode ?? "",
+                        mode: rule.mode ?? "",
+                        preferFamily: rule.preferFamily ?? "",
+                        cdnProvider: rule.cdnProvider ?? "",
+                        customSni: rule.customSni ?? "",
+                        excludeDomains: rule.excludeDomains ?? [],
                       };
+                      if (typeof rule.tlsCheck === "boolean") {
+                        patch.tlsCheck = rule.tlsCheck;
+                      }
                       await ctrl.runAction(
                         () => desktopClient.patchRule(rule.id, patch),
                         "toast.ruleSaved",
@@ -893,7 +1286,12 @@ export function App() {
                     }
                   }}
                   onSyncSub={async (id, apply, force = false) => {
-                    if (apply && snapshot.modes.sniGuard && !snapshot.ca.systemTrusted) {
+                    if (
+                      apply &&
+                      snapshot.modes.sniGuard &&
+                      !snapshot.ca.systemTrusted &&
+                      !isZeroMitmPassthrough(snapshot)
+                    ) {
                       setPendingCertAction({ kind: "syncSub", id, apply: true, force });
                       return;
                     }
@@ -962,7 +1360,8 @@ export function App() {
                   onProxyAction={async (action) => {
                     if (
                       (action === "start" || action === "restart") &&
-                      !snapshot.ca.systemTrusted
+                      !snapshot.ca.systemTrusted &&
+                      !isZeroMitmPassthrough(snapshot)
                     ) {
                       setPendingCertAction({ kind: "proxy", action });
                       return;
@@ -1173,6 +1572,21 @@ export function App() {
                       .catch(() => undefined);
                     if (job) ctrl.trackStartedJob(job);
                   }}
+                  onDiagnoseDomain={async (domain, fresh) => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      return demo.buildDemoDomainDiagnose(domain, snapshot);
+                    }
+                    return ctrl
+                      .runAction(
+                        () => desktopClient.diagnoseDomain(domain, fresh),
+                        undefined,
+                        false,
+                      )
+                      .catch(() => undefined);
+                  }}
+                  onRemediateDiagnose={handleRemediateDiagnose}
+                  onDoctorRemediate={handleDoctorRemediate}
                   onResolveDns={async (domain, fresh) => {
                     if (!isDesktop) {
                       const demo = await getDemo();
@@ -1445,6 +1859,9 @@ export function App() {
                   onCheckUpdates={ctrl.openManualUpdateCheck}
                   onOpenUpdateDownload={ctrl.openUpdateDownload}
                   serviceStatus={ctrl.serviceStatus}
+                  onExportBackup={handleExportConfigBackup}
+                  onImportBackup={handleImportConfigBackup}
+                  onOpenSetupGuide={() => setOnboardingOpen(true)}
                   onRestartCore={async () => {
                     if (!isDesktop) {
                       ctrl.pushToast("success", t("toast.coreRestarted"));
@@ -1747,6 +2164,21 @@ export function App() {
         onClose={() => setPreviewBackup(null)}
         onSaveFile={saveTextFile}
       />
+
+      {snapshot && (
+        <OnboardingModal
+          open={onboardingOpen}
+          snapshot={snapshot}
+          onRecheck={async () => {
+            if (isDesktop) {
+              await ctrl.refreshSnapshot();
+            }
+          }}
+          onComplete={handleCompleteOnboarding}
+          onSkip={handleSkipOnboarding}
+          onClose={() => void handleSkipOnboarding()}
+        />
+      )}
 
       <UpdateModal
         open={ctrl.updateModalOpen}

@@ -10,7 +10,7 @@ use crate::prefs::{
     set_native_autostart, DesktopPreferences,
 };
 use crate::service_bridge::{EnsureEngineReadyResult, ServiceBridge};
-use crate::tray::update_tray_locale;
+use crate::tray::{update_tray_locale, update_tray_status};
 use crate::updater::{
     cancel_update_download, check_desktop_update as run_check_desktop_update,
     download_and_install_update as run_download_and_install_update, UpdateCheckResult,
@@ -75,6 +75,16 @@ pub async fn set_ui_locale(
 }
 
 #[tauri::command]
+pub fn tray_update_status(
+    app: AppHandle,
+    active: bool,
+    entry_count: usize,
+    effective_mode: String,
+) -> Result<(), String> {
+    update_tray_status(&app, active, entry_count, &effective_mode)
+}
+
+#[tauri::command]
 pub async fn core_snapshot(state: State<'_, AppState>) -> Result<Value, String> {
     state
         .core
@@ -87,6 +97,45 @@ pub async fn core_doctor(state: State<'_, AppState>) -> Result<Value, String> {
     state
         .core
         .request(Method::GET, "/api/v1/doctor", None)
+        .await
+}
+
+fn build_diagnose_domain_payload(domain: &str, fresh: Option<bool>) -> Result<Value, String> {
+    let trimmed = domain.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("domain must be 1..255 characters".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '@'))
+    {
+        return Err(
+            "domain contains forbidden whitespace, separator, or control characters".into(),
+        );
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("domain".into(), Value::String(trimmed.to_string()));
+    if let Some(is_fresh) = fresh {
+        payload.insert("fresh".into(), Value::Bool(is_fresh));
+    }
+    Ok(Value::Object(payload))
+}
+
+#[tauri::command]
+pub async fn core_diagnose_domain(
+    state: State<'_, AppState>,
+    domain: String,
+    fresh: Option<bool>,
+) -> Result<Value, String> {
+    let payload = build_diagnose_domain_payload(&domain, fresh)?;
+    state
+        .core
+        .request_with_timeout(
+            Method::POST,
+            "/api/v1/diagnostics/domain",
+            Some(payload),
+            Duration::from_secs(crate::core_client::DEFAULT_REQUEST_TIMEOUT_SECS),
+        )
         .await
 }
 
@@ -1364,5 +1413,18 @@ mod tests {
             r_initial,
             serde_json::json!({ "fromBackup": true, "restoreInitial": true })
         );
+
+        assert_eq!(
+            build_diagnose_domain_payload(" github.com ", None).unwrap(),
+            serde_json::json!({ "domain": "github.com" })
+        );
+        assert_eq!(
+            build_diagnose_domain_payload("store.steampowered.com", Some(true)).unwrap(),
+            serde_json::json!({ "domain": "store.steampowered.com", "fresh": true })
+        );
+        assert!(build_diagnose_domain_payload("   ", None).is_err());
+        assert!(build_diagnose_domain_payload("https://github.com/foo", None).is_err());
+        assert!(build_diagnose_domain_payload("bad domain", None).is_err());
+        assert!(build_diagnose_domain_payload(&"a".repeat(256), None).is_err());
     }
 }

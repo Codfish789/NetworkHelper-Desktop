@@ -5,6 +5,7 @@ import type {
   DesktopLogsSnapshot,
   DNSResolveResponse,
   DoctorReport,
+  DomainDiagnoseReport,
   HealthReport,
   HostsBackupInfo,
   JobSnapshot,
@@ -17,7 +18,7 @@ import type { CoreLogStore } from "../state/logStore";
 import { useI18n } from "../i18n";
 import { SegmentedControl } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
-import { DiagnosticsTab } from "./activity/DiagnosticsTab";
+import { DiagnosticsTab, type DoctorRemediationAction } from "./activity/DiagnosticsTab";
 import { LogsTab, type LogSource } from "./activity/LogsTab";
 import { AuditTab } from "./activity/AuditTab";
 import { JobsTab } from "./activity/JobsTab";
@@ -45,6 +46,9 @@ interface ActivityPageProps {
   onRunHealth: () => Promise<void>;
   onRunCheckup: () => Promise<void>;
   onTestDns: (domain?: string) => Promise<void>;
+  onDiagnoseDomain?: (domain: string, fresh: boolean) => Promise<DomainDiagnoseReport | undefined>;
+  onRemediateDiagnose?: (action: string, report: DomainDiagnoseReport) => Promise<void>;
+  onDoctorRemediate?: (action: DoctorRemediationAction) => Promise<void>;
   onResolveDns?: (domain: string, fresh: boolean) => Promise<DNSResolveResponse | undefined>;
   onClearDnsCache?: () => Promise<void>;
   onFetchProxyDiagnostics?: () => Promise<
@@ -105,6 +109,9 @@ export function ActivityPage(props: ActivityPageProps) {
             onRunHealth={props.onRunHealth}
             onRunCheckup={props.onRunCheckup}
             onTestDns={props.onTestDns}
+            onDiagnoseDomain={props.onDiagnoseDomain}
+            onRemediateDiagnose={props.onRemediateDiagnose}
+            onDoctorRemediate={props.onDoctorRemediate}
             onResolveDns={props.onResolveDns}
             onClearDnsCache={props.onClearDnsCache}
             onFetchProxyDiagnostics={props.onFetchProxyDiagnostics}

@@ -1756,8 +1756,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.7.3",
-            latestVersion: "1.7.3",
+            currentVersion: "1.8.0",
+            latestVersion: "1.8.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1779,7 +1779,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.3")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.8.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -3441,5 +3441,188 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.getByText("Core PID: 6888")).toBeInTheDocument();
       expect(screen.getByText("Restarts: 2")).toBeInTheDocument();
     });
+  }, 15_000);
+
+  it("integrates Phase-2 IPC contracts: core_diagnose_domain, tray_update_status, tray-check-updates, first-run onboarding, and per-rule overrides", async () => {
+    const user = userEvent.setup();
+    const freshSnap = structuredClone(DEMO_SNAPSHOT);
+    freshSnap.hosts.entryCount = 0;
+    freshSnap.hosts.entries = [];
+    freshSnap.lastAppliedAt = "0001-01-01T00:00:00Z";
+    freshSnap.ca.systemTrusted = false;
+
+    let prefsState = {
+      autostart: false,
+      startMinimized: false,
+      closeToTray: true,
+      persistCore: false,
+      autoCheckUpdates: false,
+      logLevel: "info",
+      onboardingCompleted: false,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "user", actionTaken: "started", detail: "ok" };
+        case "desktop_get_preferences":
+          return { ...prefsState };
+        case "desktop_set_preferences": {
+          const next = (args?.prefs ?? {}) as typeof prefsState;
+          prefsState = { ...prefsState, ...next };
+          return { ...prefsState };
+        }
+        case "core_snapshot":
+          return structuredClone(freshSnap);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "tray_update_status":
+          return null;
+        case "core_toggle_group":
+          return {};
+        case "core_patch_config": {
+          const p = (args?.patch ?? {}) as Record<string, unknown>;
+          if (typeof p.proxySniMode === "string") {
+            freshSnap.proxy.sniMode = p.proxySniMode as typeof freshSnap.proxy.sniMode;
+            freshSnap.config = {
+              ...(freshSnap.config ?? {}),
+              proxy: { ...((freshSnap.config?.proxy as object) ?? {}), sniMode: p.proxySniMode },
+            };
+          }
+          return {};
+        }
+        case "core_start_apply":
+          return { jobId: "job-onboard", kind: "apply", status: "running", done: 0, total: 2 };
+        case "core_diagnose_domain":
+          return {
+            domain: String(args?.domain ?? "github.com"),
+            matchedRuleId: "github-core",
+            matchedRuleName: "GitHub Core & API",
+            effectiveMode: "combined",
+            effectiveSniMode: "passthrough",
+            hostsMappedIp: "127.0.0.1",
+            resolvedIps: ["140.82.121.4"],
+            selectedIp: "140.82.121.4",
+            tcpLatencyMs: 28.4,
+            strategies: [
+              { strategy: "real", ok: false, errorKind: "sni_reset" },
+              { strategy: "random", ok: true, latencyMs: 42 },
+              { strategy: "empty", ok: true, latencyMs: 44 },
+              { strategy: "fragment", ok: true, latencyMs: 47 },
+              { strategy: "passthrough", ok: true, latencyMs: 39 },
+            ],
+            httpStatus: 200,
+            verdict: "sni_blocked",
+            recommendedAction: "use_passthrough",
+            summary: "Real SNI reset; passthrough succeeded.",
+            durationMs: 188,
+          };
+        case "core_patch_rule":
+          return {};
+        case "check_desktop_update":
+          return {
+            currentVersion: "1.8.0",
+            latestVersion: "1.8.0",
+            updateAvailable: false,
+            checksumProvided: false,
+            checksumVerified: false,
+            signatureVerified: false,
+            canDownload: false,
+            canAutoInstall: false,
+            checkedAt: "2026-12-22T09:00:00Z",
+            noReleaseYet: false,
+          };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+
+    // 1. First-run onboarding wizard auto-opens ONLY when onboardingCompleted === false + empty hosts + no lastAppliedAt
+    const wizard = await screen.findByRole("dialog");
+    expect(within(wizard).getByText("Welcome to NetworkHelper")).toBeInTheDocument();
+
+    // Live tray status sync fires on snapshot load
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("tray_update_status", {
+        active: false,
+        entryCount: 0,
+        effectiveMode: "combined",
+      });
+    });
+
+    // Complete 3-step onboarding with default Zero-MITM passthrough (no CA install needed!)
+    await user.click(within(wizard).getByRole("button", { name: "Next" }));
+    await user.click(within(wizard).getByRole("button", { name: "Next" }));
+    await user.click(within(wizard).getByRole("button", { name: "Start Acceleration" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({
+          hostsOptimize: true,
+          sniGuard: true,
+          proxySniMode: "passthrough",
+        }),
+      });
+      expect(invokeMock).toHaveBeenCalledWith("desktop_set_preferences", {
+        prefs: expect.objectContaining({ onboardingCompleted: true }),
+      });
+      expect(invokeMock).toHaveBeenCalledWith("core_start_apply", expect.anything());
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("core_ca_action", expect.anything());
+
+    // 2. Activity -> Test a Domain calls core_diagnose_domain with extracted host & fresh flag
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await user.type(screen.getByLabelText("Test a Domain"), "https://github.com/org/repo");
+    await user.click(screen.getByRole("switch", { name: "Fresh" }));
+    await user.click(screen.getByRole("button", { name: "Diagnose" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_diagnose_domain", {
+        domain: "github.com",
+        fresh: true,
+      });
+    });
+    expect(await screen.findByText("Real SNI reset; passthrough succeeded.")).toBeInTheDocument();
+
+    // 3. Rules -> Edit existing rule sends Phase-2 override fields cleanly via core_patch_rule
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Edit GitHub Core & API" }));
+    const editDialog = screen.getByRole("dialog");
+    await user.click(within(editDialog).getByRole("button", { name: "Advanced options" }));
+    await user.selectOptions(
+      within(editDialog).getByLabelText("SNI Strategy Override"),
+      "passthrough",
+    );
+    await user.selectOptions(within(editDialog).getByLabelText("Mode Override"), "sni_guard");
+    await user.selectOptions(within(editDialog).getByLabelText("CDN Provider"), "fastly");
+    await user.selectOptions(within(editDialog).getByLabelText("TLS Verification"), "on");
+    await user.click(within(editDialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_rule", {
+        id: "github-core",
+        patch: expect.objectContaining({
+          sniMode: "passthrough",
+          mode: "sni_guard",
+          cdnProvider: "fastly",
+          tlsCheck: true,
+        }),
+      });
+    });
+
+    // 4. Tray "Check for Updates" event opens UpdateModal and triggers check_desktop_update
+    await act(async () => {
+      emitTauri("tray-check-updates", null);
+    });
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("check_desktop_update", undefined);
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
   }, 15_000);
 });

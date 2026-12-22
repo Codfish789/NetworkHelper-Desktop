@@ -177,6 +177,7 @@ export function useAppController() {
   const [serviceUpgradeNeeded, setServiceUpgradeNeeded] = useState<boolean>(false);
   const [serviceStatus, setServiceStatus] = useState<EngineServiceStatus | null>(null);
   const [engineReadyAttempted, setEngineReadyAttempted] = useState<boolean>(!isDesktop);
+  const [prefsLoaded, setPrefsLoaded] = useState<boolean>(!isDesktop);
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPreferences>(
     DEFAULT_DESKTOP_PREFERENCES,
   );
@@ -244,6 +245,8 @@ export function useAppController() {
   const checkForUpdatesRef = useRef<
     (opts?: { silent?: boolean; currentVersion?: string }) => Promise<void>
   >(async () => {});
+  const openManualUpdateCheckRef = useRef<() => void>(() => {});
+  const lastTrayStatusKeyRef = useRef<string>("");
 
   const markJobTerminal = useCallback((jobId?: string) => {
     if (!jobId) return;
@@ -509,10 +512,12 @@ export function useAppController() {
   }, [fetchLatestSnapshot, isDesktop]);
 
   const updateDesktopPrefs = useCallback(
-    async (next: DesktopPreferences) => {
+    async (next: DesktopPreferences, opts?: { silent?: boolean }) => {
       if (!isDesktop) {
         setDesktopPrefs(next);
-        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        if (!opts?.silent) {
+          pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        }
         return;
       }
       try {
@@ -521,7 +526,9 @@ export function useAppController() {
         if (saved.persistCore !== desktopPrefs.persistCore) {
           scheduleSnapshotRefresh();
         }
-        pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        if (!opts?.silent) {
+          pushToast("success", translate(localeRef.current, "toast.prefsSaved"));
+        }
       } catch (e) {
         pushToast(
           "error",
@@ -650,7 +657,7 @@ export function useAppController() {
       setLastInstallResult(null);
       try {
         if (!isDesktop) {
-          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.3");
+          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.8.0");
           setUpdateInfo({
             currentVersion: cur,
             latestVersion: cur,
@@ -744,6 +751,7 @@ export function useAppController() {
   const openManualUpdateCheck = useCallback(() => {
     openUpdateModal({ recheck: true });
   }, [openUpdateModal]);
+  openManualUpdateCheckRef.current = openManualUpdateCheck;
 
   const reconnect = useCallback(async () => {
     if (!isDesktop) return;
@@ -784,6 +792,7 @@ export function useAppController() {
         .catch(() => DEFAULT_DESKTOP_PREFERENCES);
       if (disposed) return;
       setDesktopPrefs(prefs);
+      setPrefsLoaded(true);
       setEngineReadyAttempted(true);
       if (prefs.autoCheckUpdates && !startupUpdateCheckedRef.current) {
         startupUpdateCheckedRef.current = true;
@@ -817,6 +826,7 @@ export function useAppController() {
     let unlistenConn: (() => void) | null = null;
     let unlistenTray: (() => void) | null = null;
     let unlistenTrayCert: (() => void) | null = null;
+    let unlistenTrayCheckUpdates: (() => void) | null = null;
     let unlistenUpdateProgress: (() => void) | null = null;
 
     void desktopClient
@@ -1026,6 +1036,16 @@ export function useAppController() {
       });
 
     void desktopClient
+      .onTrayCheckUpdates(() => {
+        if (disposed) return;
+        openManualUpdateCheckRef.current();
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenTrayCheckUpdates = fn;
+      });
+
+    void desktopClient
       .onUpdateProgress((progress) => {
         if (disposed) return;
         setUpdateProgress(progress);
@@ -1045,6 +1065,7 @@ export function useAppController() {
       unlistenConn?.();
       unlistenTray?.();
       unlistenTrayCert?.();
+      unlistenTrayCheckUpdates?.();
       unlistenUpdateProgress?.();
     };
   }, [
@@ -1067,6 +1088,18 @@ export function useAppController() {
     }, PERIODIC_UPDATE_CHECK_MS);
     return () => window.clearInterval(timer);
   }, [desktopPrefs.autoCheckUpdates, engineReadyAttempted, isDesktop]);
+
+  // Keep system tray status indicator and active mode radio items synced with latest snapshot.
+  useEffect(() => {
+    if (!isDesktop || !snapshot) return;
+    const entryCount = snapshot.hosts?.entryCount ?? 0;
+    const active = entryCount > 0;
+    const effectiveMode = snapshot.modes?.effectiveMode || "off";
+    const key = `${active}|${entryCount}|${effectiveMode}`;
+    if (lastTrayStatusKeyRef.current === key) return;
+    lastTrayStatusKeyRef.current = key;
+    void desktopClient.updateTrayStatus(active, entryCount, effectiveMode).catch(() => {});
+  }, [isDesktop, snapshot]);
 
   // Refresh contextual data on page transitions
   useEffect(() => {
@@ -1215,6 +1248,7 @@ export function useAppController() {
     serviceStatus,
     setServiceStatus,
     refreshServiceStatus,
+    prefsLoaded,
     desktopPrefs,
     updateDesktopPrefs,
     setDesktopLogLevel,

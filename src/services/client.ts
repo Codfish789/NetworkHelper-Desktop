@@ -10,6 +10,7 @@ import {
   type DesktopPreferences,
   type DNSResolveResponse,
   type DoctorReport,
+  type DomainDiagnoseReport,
   type EngineServiceStatus,
   type FlushResult,
   type HealthReport,
@@ -97,6 +98,10 @@ export function normalizeDesktopPreferences(
       typeof raw?.logLevel === "string" && raw.logLevel.trim()
         ? raw.logLevel.trim().toLowerCase()
         : DEFAULT_DESKTOP_PREFERENCES.logLevel,
+    onboardingCompleted:
+      typeof raw?.onboardingCompleted === "boolean"
+        ? raw.onboardingCompleted
+        : DEFAULT_DESKTOP_PREFERENCES.onboardingCompleted,
   };
 }
 
@@ -130,6 +135,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     domains: arr(r.domains),
     resolveDomains: arr(r.resolveDomains),
     staticIPs: arr(r.staticIPs),
+    excludeDomains: arr(r.excludeDomains),
   }));
   const rawHosts = src.hosts as Partial<CoreSnapshot["hosts"]> | undefined;
   return {
@@ -301,6 +307,37 @@ export function normalizeDoctor(raw: DoctorReport): DoctorReport {
   };
 }
 
+export function normalizeDomainDiagnose(
+  raw: DomainDiagnoseReport | null | undefined,
+  fallbackDomain = "",
+): DomainDiagnoseReport {
+  return {
+    domain: typeof raw?.domain === "string" && raw.domain ? raw.domain : fallbackDomain,
+    matchedRuleId:
+      typeof raw?.matchedRuleId === "string" && raw.matchedRuleId ? raw.matchedRuleId : undefined,
+    matchedRuleName:
+      typeof raw?.matchedRuleName === "string" && raw.matchedRuleName
+        ? raw.matchedRuleName
+        : undefined,
+    effectiveMode: typeof raw?.effectiveMode === "string" ? raw.effectiveMode : "disabled",
+    effectiveSniMode: typeof raw?.effectiveSniMode === "string" ? raw.effectiveSniMode : "auto",
+    hostsMappedIp:
+      typeof raw?.hostsMappedIp === "string" && raw.hostsMappedIp ? raw.hostsMappedIp : undefined,
+    resolvedIps: arr(raw?.resolvedIps),
+    selectedIp: typeof raw?.selectedIp === "string" && raw.selectedIp ? raw.selectedIp : undefined,
+    tcpLatencyMs: typeof raw?.tcpLatencyMs === "number" ? raw.tcpLatencyMs : undefined,
+    strategies: arr(raw?.strategies),
+    httpStatus: typeof raw?.httpStatus === "number" && raw.httpStatus > 0 ? raw.httpStatus : undefined,
+    verdict: typeof raw?.verdict === "string" && raw.verdict ? raw.verdict : "no_candidate",
+    recommendedAction:
+      typeof raw?.recommendedAction === "string" && raw.recommendedAction
+        ? raw.recommendedAction
+        : undefined,
+    summary: typeof raw?.summary === "string" ? raw.summary : "",
+    durationMs: typeof raw?.durationMs === "number" ? raw.durationMs : 0,
+  };
+}
+
 function buildProbeArgs(
   fresh: boolean,
   withSpeed: boolean,
@@ -353,6 +390,8 @@ export const desktopClient = {
         typeof res?.lastError === "string" && res.lastError.trim() ? res.lastError : undefined,
     })),
   setUiLocale: (locale: string) => call<string>("set_ui_locale", { locale }),
+  updateTrayStatus: (active: boolean, entryCount: number, effectiveMode: string) =>
+    call<void>("tray_update_status", { active, entryCount, effectiveMode }),
 
   getPreferences: () =>
     call<Partial<DesktopPreferences> | null>("desktop_get_preferences").then(
@@ -368,6 +407,13 @@ export const desktopClient = {
 
   snapshot: () => call<CoreSnapshot>("core_snapshot").then(normalizeSnapshot),
   doctor: () => call<DoctorReport>("core_doctor").then(normalizeDoctor),
+  diagnoseDomain: (domain: string, fresh?: boolean): Promise<DomainDiagnoseReport> => {
+    const args: Record<string, unknown> = { domain };
+    if (typeof fresh === "boolean") args.fresh = fresh;
+    return call<DomainDiagnoseReport>("core_diagnose_domain", args).then((res) =>
+      normalizeDomainDiagnose(res, domain),
+    );
+  },
   logs: (opts?: LogQueryOptions) => {
     const payload: Record<string, unknown> = { limit: opts?.limit ?? 500 };
     if (opts?.level) payload.level = opts.level;
@@ -587,6 +633,10 @@ export const desktopClient = {
       if (typeof p === "string") cb(p);
       else cb(p?.action || "optimize");
     });
+  },
+  onTrayCheckUpdates: async (cb: () => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) return () => {};
+    return listen<Record<string, unknown>>("tray-check-updates", () => cb());
   },
   checkDesktopUpdate: () =>
     call<UpdateCheckResult>("check_desktop_update").then(normalizeUpdateCheckResult),

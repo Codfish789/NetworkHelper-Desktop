@@ -687,7 +687,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.3")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.8.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -1110,5 +1110,142 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByText(/\$env:NODE_EXTRA_CA_CERTS = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:REQUESTS_CA_BUNDLE = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:SSL_CERT_FILE = "/)).toBeInTheDocument();
+  });
+
+  it("supports Test a Domain URL extraction + remediation, Doctor one-click fixes, Zero-MITM passthrough, per-rule Probe/overrides, Setup Guide, and Backup Export/Import", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 1. Proxy: switch to Zero-MITM passthrough — shows banner and unblocks CA removal even while SNI Guard is on
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("tab", { name: "Zero-MITM" }));
+    expect(
+      await screen.findByText(/Zero-MITM passthrough is active/i),
+    ).toBeInTheDocument();
+    const removeCaBtn = screen.getByRole("button", { name: "Remove" });
+    expect(removeCaBtn).toBeEnabled();
+    // Remove CA trust in Demo mode, then verify Zero-MITM badge shows without triggering CA install modal on Start/Mode switch
+    await user.click(removeCaBtn);
+    const removeDialog = screen.getByRole("dialog");
+    await user.click(within(removeDialog).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Optional (Zero-MITM)")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Home" }));
+    expect(screen.getByText("Zero-MITM")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Start" }));
+    // Must NOT pop open CA install confirmation dialog when strategy is Zero-MITM passthrough!
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // 2. Rules: per-rule Probe is enabled even on disabled rules, and RuleEditor accepts *.example.com + URL extraction + overrides
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    const disabledRuleProbe = screen.getByRole("button", { name: "Probe Docker Hub Registry" });
+    expect(disabledRuleProbe).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const ruleDialog = screen.getByRole("dialog");
+    await user.type(within(ruleDialog).getByLabelText("Rule ID"), "wildcard-test");
+    await user.type(within(ruleDialog).getByLabelText("Display Name"), "Wildcard Test");
+    await user.type(
+      within(ruleDialog).getByLabelText(/Domains/i),
+      "https://GitHub.com/foo/bar\n*.example.com",
+    );
+    await user.click(within(ruleDialog).getByRole("button", { name: "Advanced options" }));
+    await user.selectOptions(within(ruleDialog).getByLabelText("Mode Override"), "combined");
+    await user.selectOptions(
+      within(ruleDialog).getByLabelText("SNI Strategy Override"),
+      "passthrough",
+    );
+    await user.selectOptions(within(ruleDialog).getByLabelText("CDN Provider"), "cloudflare");
+    await user.selectOptions(within(ruleDialog).getByLabelText("TLS Verification"), "off");
+    await user.click(within(ruleDialog).getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Rule saved")).toBeInTheDocument();
+
+    // 3. Activity -> Diagnostics: Test a Domain extracts hostname from URL, shows 5 strategies & one-click remediation
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    const diagInput = screen.getByLabelText("Test a Domain");
+    await user.type(diagInput, "https://blocked.example.com/path?x=1");
+    await user.click(screen.getByRole("button", { name: "Diagnose" }));
+    expect(await screen.findByText("SNI Blocked")).toBeInTheDocument();
+    expect(diagInput).toHaveValue("blocked.example.com");
+    expect(screen.getByText("SNI Strategy Matrix")).toBeInTheDocument();
+    const fixBtn = screen.getByRole("button", { name: "Switch to Zero-MITM" });
+    await user.click(fixBtn);
+    expect(await screen.findByText("Recommended fix applied")).toBeInTheDocument();
+
+    // 4. Settings: Backup & Restore + Setup Guide wizard (no extra Save buttons, zero forbidden copy)
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Export Backup" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Import Backup" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Setup Guide" }));
+    const wizard = screen.getByRole("dialog");
+    expect(within(wizard).getByText("Welcome to NetworkHelper")).toBeInTheDocument();
+    expect(within(wizard).getByText("Environment Check")).toBeInTheDocument();
+    await user.click(within(wizard).getByRole("button", { name: "Next" }));
+    expect(within(wizard).getByText("Choose Your Scenario")).toBeInTheDocument();
+    await user.click(within(wizard).getByRole("radio", { name: /ACG & Media/i }));
+    await user.click(within(wizard).getByRole("button", { name: "Next" }));
+    expect(within(wizard).getByText("Choose Protection Mode")).toBeInTheDocument();
+    expect(within(wizard).getByText(/Zero-MITM Passthrough/i)).toBeInTheDocument();
+    await user.click(within(wizard).getByRole("button", { name: "Start Acceleration" }));
+    expect(await screen.findByText("Setup completed")).toBeInTheDocument();
+
+    // Forbidden service/core install copy must NEVER appear
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
+  });
+
+  it("renders contextual one-click Doctor remediation buttons for warn/fail checkup items", async () => {
+    const user = userEvent.setup();
+    const onDoctorRemediate = vi.fn().mockResolvedValue(undefined);
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+        translate("en-US", key, vars),
+    };
+    const stoppedSnap = structuredClone(DEMO_SNAPSHOT);
+    stoppedSnap.proxy.running = false;
+
+    render(
+      <I18nContext.Provider value={ctxVal}>
+        <DiagnosticsTab
+          snapshot={stoppedSnap}
+          doctor={{
+            checkedAt: "2026-12-22T09:00:00Z",
+            problems: 2,
+            warnings: 2,
+            items: [
+              { id: "ca-trust", name: "HTTPS Root CA", status: "warn", detail: "Untrusted" },
+              { id: "proxy-state", name: "SNI Proxy", status: "fail", detail: "Stopped" },
+              { id: "redirect", name: "Port Redirect", status: "warn", detail: "Not installed" },
+              { id: "proxy-http-port", name: "HTTP Port 80", status: "fail", detail: "Port busy" },
+            ],
+          }}
+          health={null}
+          resolvers={[]}
+          jobRunning={false}
+          onRunProbe={async () => {}}
+          onRunHealth={async () => {}}
+          onRunCheckup={async () => {}}
+          onTestDns={async () => {}}
+          onDoctorRemediate={onDoctorRemediate}
+        />
+      </I18nContext.Provider>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Install Trust" }));
+    await user.click(screen.getByRole("button", { name: "Start Proxy" }));
+    await user.click(screen.getByRole("button", { name: "Install Redirect" }));
+    await user.click(screen.getByRole("button", { name: "Disable HTTP :80" }));
+
+    expect(onDoctorRemediate.mock.calls.map((c) => c[0])).toEqual([
+      "ca_install",
+      "proxy_start",
+      "redirect_install",
+      "disable_http_80",
+    ]);
   });
 });

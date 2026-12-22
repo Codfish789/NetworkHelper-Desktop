@@ -278,4 +278,61 @@ describe("desktopClient", () => {
       { action: "apply", message: "locked", hidden: true },
     ]);
   });
+
+  it("wires Phase-2 diagnoseDomain, trayUpdateStatus, onTrayCheckUpdates, and onboardingCompleted normalization", async () => {
+    // Omitted onboardingCompleted defaults true (safe for mocks/existing installs); explicit false stays false.
+    expect(normalizeDesktopPreferences({}).onboardingCompleted).toBe(true);
+    expect(normalizeDesktopPreferences({ onboardingCompleted: false }).onboardingCompleted).toBe(
+      false,
+    );
+
+    setTauriRuntime(true);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "core_diagnose_domain") {
+        return {
+          domain: "github.com",
+          effectiveMode: "combined",
+          effectiveSniMode: "auto",
+          resolvedIps: null,
+          strategies: null,
+          verdict: "sni_blocked",
+          recommendedAction: "use_passthrough",
+          summary: "SNI blocked on real",
+          durationMs: 120,
+        };
+      }
+      return undefined;
+    });
+
+    const diag = await desktopClient.diagnoseDomain("github.com", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_diagnose_domain", {
+      domain: "github.com",
+      fresh: true,
+    });
+    expect(diag.resolvedIps).toEqual([]);
+    expect(diag.strategies).toEqual([]);
+    expect(diag.verdict).toBe("sni_blocked");
+    expect(diag.recommendedAction).toBe("use_passthrough");
+
+    await desktopClient.updateTrayStatus(true, 14, "combined");
+    expect(invokeMock).toHaveBeenLastCalledWith("tray_update_status", {
+      active: true,
+      entryCount: 14,
+      effectiveMode: "combined",
+    });
+
+    let updateFired = 0;
+    let trayUpdateHandler: (() => void) | null = null;
+    listenMock.mockImplementation(async (eventName, cb) => {
+      if (eventName === "tray-check-updates") {
+        trayUpdateHandler = () => cb({ event: eventName, id: 1, payload: null });
+      }
+      return () => {};
+    });
+    await desktopClient.onTrayCheckUpdates(() => {
+      updateFired += 1;
+    });
+    trayUpdateHandler!();
+    expect(updateFired).toBe(1);
+  });
 });

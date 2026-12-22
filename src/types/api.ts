@@ -3,7 +3,17 @@ export type ThemePreference = "auto" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type AccentPreset = "blue" | "indigo" | "emerald" | "slate";
 export type PreferFamily = "dual" | "ipv4" | "ipv6" | "ipv4_only" | "ipv6_only";
-export type ProxySniMode = "auto" | "random" | "empty" | "real" | "fragment";
+export type ProxySniMode = "auto" | "random" | "empty" | "real" | "fragment" | "passthrough";
+export type RuleModeOverride = "hosts_optimize" | "sni_guard" | "combined" | "";
+export type RulePreferFamily = "auto" | PreferFamily | "";
+export type CdnProviderId =
+  | "cloudflare"
+  | "fastly"
+  | "cloudfront"
+  | "akamai"
+  | "gcore"
+  | "bunny"
+  | "";
 export type DesktopLogLevel = "error" | "warn" | "info" | "debug" | "trace";
 
 export interface HealthCheckItem {
@@ -69,6 +79,13 @@ export interface Rule {
   port?: number;
   probeUrl?: string;
   forceCloudflare?: boolean;
+  sniMode?: ProxySniMode | "";
+  mode?: RuleModeOverride;
+  preferFamily?: RulePreferFamily;
+  tlsCheck?: boolean;
+  cdnProvider?: CdnProviderId;
+  customSni?: string;
+  excludeDomains?: string[];
   note?: string;
   subscriptionId?: string;
   builtin?: boolean;
@@ -416,6 +433,46 @@ export interface DoctorReport {
   }[];
 }
 
+export interface DomainStrategyCheck {
+  strategy: string;
+  ok: boolean;
+  latencyMs?: number;
+  errorKind?: string;
+  error?: string;
+}
+
+export interface DomainDiagnoseReport {
+  domain: string;
+  matchedRuleId?: string;
+  matchedRuleName?: string;
+  effectiveMode: string;
+  effectiveSniMode: string;
+  hostsMappedIp?: string;
+  resolvedIps: string[];
+  selectedIp?: string;
+  tcpLatencyMs?: number;
+  strategies: DomainStrategyCheck[];
+  httpStatus?: number;
+  verdict:
+    | "healthy"
+    | "sni_blocked"
+    | "dns_failed"
+    | "tcp_unreachable"
+    | "http_error"
+    | "no_candidate"
+    | string;
+  recommendedAction?:
+    | "none"
+    | "enable_sni_guard"
+    | "use_passthrough"
+    | "use_fragment"
+    | "refresh_cdn_pool"
+    | "check_network"
+    | string;
+  summary: string;
+  durationMs: number;
+}
+
 export interface AuditEntry {
   timestamp: string;
   action: string;
@@ -636,6 +693,7 @@ export interface DesktopPreferences {
   autoCheckUpdates: boolean;
   persistCore: boolean;
   logLevel: DesktopLogLevel | string;
+  onboardingCompleted: boolean;
 }
 
 export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
@@ -645,6 +703,7 @@ export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
   autoCheckUpdates: true,
   persistCore: false,
   logLevel: "info",
+  onboardingCompleted: true,
 };
 
 export interface TrayErrorEvent {

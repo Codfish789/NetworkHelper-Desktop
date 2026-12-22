@@ -241,13 +241,106 @@ export function isValidHostsIP(raw: string): boolean {
 }
 
 /**
- * Returns true for a valid hosts-file hostname aligned with Core's ValidateRawHosts rules.
+ * Returns true for a valid hosts-file hostname aligned with Core's ValidateRawHosts rules
+ * (strictly exact hostnames; wildcards are never permitted in system hosts entries).
  */
 export function isValidHostsDomain(raw: string): boolean {
   const h = raw.trim();
   if (h.length === 0 || h.length > 255) return false;
-  if (h === "." || h.includes("..")) return false;
+  if (h === "." || h.includes("..") || h.includes("*")) return false;
   return /^[A-Za-z0-9._-]+$/.test(h);
+}
+
+/**
+ * Auto-extracts a normalized lowercase hostname (or strict `*.example.com` wildcard)
+ * when the user pastes a full URL (`https://github.com/foo/bar?x=1`) or `host:port/path`.
+ */
+export function extractHostname(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("*.")) {
+    const rest = trimmed.slice(2).split(/[/?#]/)[0]?.split(":")[0] ?? "";
+    return `*.${rest.toLowerCase().replace(/\.+$/, "")}`;
+  }
+  const hasUrlSyntax =
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ||
+    trimmed.includes("/") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#");
+  if (hasUrlSyntax) {
+    try {
+      const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)
+        ? trimmed
+        : `https://${trimmed}`;
+      const parsed = new URL(candidate);
+      if (parsed.hostname) {
+        return parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase().replace(/\.+$/, "");
+      }
+    } catch {
+      // fall through to best-effort cleanup
+    }
+  }
+  const withoutPort =
+    !trimmed.includes("::") && /^[^:]+:\d+$/.test(trimmed)
+      ? trimmed.slice(0, trimmed.lastIndexOf(":"))
+      : trimmed;
+  return withoutPort.toLowerCase().replace(/\.+$/, "");
+}
+
+function isLegacyNumericIPv4Label(lbl: string): boolean {
+  if (/^0x[0-9a-f]+$/i.test(lbl)) return true;
+  if (/^\d+$/.test(lbl)) return true;
+  return false;
+}
+
+/**
+ * Returns true strictly for a valid public RFC 1035/1123 exact DNS hostname
+ * aligned with Core's `catalog.ValidateExactDomain` (no wildcards, IP literals,
+ * legacy numeric IPv4 encodings, or reserved `.localhost` / `.local` / `.internal` names).
+ */
+export function isValidExactRuleDomain(raw: string): boolean {
+  const d = raw.trim().toLowerCase().replace(/\.$/, "");
+  if (!d || d.length > 253 || !d.includes(".")) return false;
+  if (/[\s\x00*/\\:@?#]/.test(d)) return false;
+  if (parseStrictIPv4(d) !== null || parseStrictIPv6(d.replace(/^\[|\]$/g, "")) !== null) {
+    return false;
+  }
+  if (
+    d === "localhost" ||
+    d.endsWith(".localhost") ||
+    d.endsWith(".local") ||
+    d.endsWith(".internal")
+  ) {
+    return false;
+  }
+  const labels = d.split(".");
+  if (labels.length < 2) return false;
+  let allLegacyNumeric = labels.length <= 4;
+  for (const lbl of labels) {
+    if (lbl.length === 0 || lbl.length > 63) return false;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(lbl)) return false;
+    if (allLegacyNumeric && !isLegacyNumericIPv4Label(lbl)) {
+      allLegacyNumeric = false;
+    }
+  }
+  if (allLegacyNumeric) return false;
+  return true;
+}
+
+/**
+ * Returns true for a valid rule domain pattern aligned with Core's `catalog.ValidateDomain`:
+ * either an exact public hostname (`example.com`) or a strictly controlled wildcard
+ * (`*.example.com`), forbidding bare `*`, `*.com`, `**`, and mid-string `*`.
+ */
+export function isValidRuleDomain(raw: string): boolean {
+  const d = raw.trim().toLowerCase().replace(/\.$/, "");
+  if (!d || d.length > 253) return false;
+  if (d.includes("*")) {
+    const starCount = (d.match(/\*/g) ?? []).length;
+    if (starCount !== 1 || !d.startsWith("*.")) return false;
+    return isValidExactRuleDomain(d.slice(2));
+  }
+  return isValidExactRuleDomain(d);
 }
 
 /**

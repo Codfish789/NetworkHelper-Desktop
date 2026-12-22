@@ -269,6 +269,12 @@ export function HomePage({
   const isWorking = activeJob?.kind === "apply";
   const hasActiveJob = Boolean(activeJob);
   const proxyLockedOn = snapshot.modes.sniGuard && snapshot.proxy.running;
+  const cfgProxy = snapshot.config?.proxy as { sniMode?: unknown } | undefined;
+  const effectiveSniMode =
+    typeof cfgProxy?.sniMode === "string" && cfgProxy.sniMode
+      ? cfgProxy.sniMode
+      : snapshot.proxy.sniMode;
+  const isPassthroughSni = effectiveSniMode === "passthrough";
 
   return (
     <PageShell title={t("home.title")}>
@@ -466,9 +472,15 @@ export function HomePage({
               {snapshot.proxy.running ? t("common.active") : t("common.off")}
             </span>
             <div className="flex items-center gap-2">
-              <Badge tone={snapshot.ca.systemTrusted ? "success" : "warn"} dot>
-                {snapshot.ca.systemTrusted ? t("home.trusted") : t("home.untrusted")}
-              </Badge>
+              {isPassthroughSni && !snapshot.ca.systemTrusted ? (
+                <Badge tone="primary" dot>
+                  {t("home.passthroughBadge")}
+                </Badge>
+              ) : (
+                <Badge tone={snapshot.ca.systemTrusted ? "success" : "warn"} dot>
+                  {snapshot.ca.systemTrusted ? t("home.trusted") : t("home.untrusted")}
+                </Badge>
+              )}
               <button
                 type="button"
                 onClick={() => onNavigate("proxy")}

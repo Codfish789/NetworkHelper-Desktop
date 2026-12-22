@@ -2,6 +2,7 @@ import type {
   AuditEntry,
   CoreSnapshot,
   DNSResolveResponse,
+  DomainDiagnoseReport,
   FlushResult,
   HealthReport,
   HostsBackupDocument,
@@ -390,6 +391,86 @@ export function buildDemoDnsResolve(domain: string): DNSResolveResponse {
     systemFallback: false,
     stats: DEMO_RESOLVERS,
     durationMs: 28,
+  };
+}
+
+export function buildDemoDomainDiagnose(
+  domain: string,
+  snapshot?: CoreSnapshot,
+): DomainDiagnoseReport {
+  const clean = domain.trim().toLowerCase().replace(/\.+$/, "");
+  const matched = snapshot?.rules?.find(
+    (r) =>
+      r.enabled &&
+      (r.domains ?? []).some((pat) => {
+        const p = pat.toLowerCase();
+        return p === clean || (p.startsWith("*.") && clean.endsWith(p.slice(1)));
+      }),
+  );
+  const hostsEntry = snapshot?.hosts?.entries?.find(
+    (e) => e.domain.toLowerCase() === clean,
+  );
+  const effectiveMode =
+    matched?.mode || snapshot?.modes?.effectiveMode || "combined";
+  const effectiveSniMode =
+    matched?.sniMode || snapshot?.proxy?.sniMode || "auto";
+  const isBlocked = /steam|discord|blocked|pixiv|wikipedia/i.test(clean);
+
+  if (isBlocked) {
+    const sniActive = Boolean(snapshot?.modes?.sniGuard);
+    return {
+      domain: clean,
+      matchedRuleId: matched?.id,
+      matchedRuleName: matched?.name,
+      effectiveMode,
+      effectiveSniMode,
+      hostsMappedIp: hostsEntry?.ip,
+      resolvedIps: ["23.218.210.44", "23.218.210.45"],
+      selectedIp: "23.218.210.44",
+      tcpLatencyMs: 42.3,
+      strategies: [
+        {
+          strategy: "real",
+          ok: false,
+          latencyMs: 51.2,
+          errorKind: "reset",
+          error: "connection reset by peer",
+        },
+        { strategy: "random", ok: true, latencyMs: 68.4 },
+        { strategy: "empty", ok: true, latencyMs: 64.9 },
+        { strategy: "fragment", ok: true, latencyMs: 59.1 },
+        { strategy: "passthrough", ok: true, latencyMs: 55.6 },
+      ],
+      httpStatus: 200,
+      verdict: "sni_blocked",
+      recommendedAction: sniActive ? "use_passthrough" : "enable_sni_guard",
+      summary: `Real SNI blocked on ${clean} (23.218.210.44), but evasion succeeded with: random, empty, fragment, passthrough`,
+      durationMs: 312,
+    };
+  }
+
+  return {
+    domain: clean,
+    matchedRuleId: matched?.id,
+    matchedRuleName: matched?.name,
+    effectiveMode,
+    effectiveSniMode,
+    hostsMappedIp: hostsEntry?.ip,
+    resolvedIps: ["140.82.121.4", "140.82.121.3"],
+    selectedIp: "140.82.121.4",
+    tcpLatencyMs: 28.5,
+    strategies: [
+      { strategy: "real", ok: true, latencyMs: 36.2 },
+      { strategy: "random", ok: true, latencyMs: 41.8 },
+      { strategy: "empty", ok: true, latencyMs: 40.4 },
+      { strategy: "fragment", ok: true, latencyMs: 38.9 },
+      { strategy: "passthrough", ok: true, latencyMs: 37.5 },
+    ],
+    httpStatus: 200,
+    verdict: "healthy",
+    recommendedAction: "none",
+    summary: `${clean} is directly reachable via 140.82.121.4 (TCP 28.5ms, TLS OK)`,
+    durationMs: 184,
   };
 }
 

@@ -44,4 +44,57 @@ elif [ -e "$UNIT_FILE" ] || [ -L "$UNIT_FILE" ]; then
   fi
 fi
 
+# Fail-safe clean hosts restoration: strip managed #<tag>-start..#<tag>-end block from /etc/hosts
+# (refusing symlinks) and flush local DNS cache if available.
+if [ -f /etc/hosts ] && [ ! -L /etc/hosts ]; then
+  HOSTS_TAG="networkhelper"
+  CFG_FILE="/var/lib/networkhelper-core/config.yaml"
+  if [ -f "$CFG_FILE" ] && [ ! -L "$CFG_FILE" ]; then
+    PARSED_TAG=$(awk '/^[[:space:]]*tag:[[:space:]]*/ { sub(/^[[:space:]]*tag:[[:space:]]*/, ""); gsub(/["'\''[:space:]]/, ""); if ($0 ~ /^[A-Za-z0-9._-]+$/) { print $0; exit } }' "$CFG_FILE" 2>/dev/null || true)
+    if [ -n "$PARSED_TAG" ]; then
+      HOSTS_TAG="$PARSED_TAG"
+    fi
+  fi
+  START_MARK="#${HOSTS_TAG}-start"
+  END_MARK="#${HOSTS_TAG}-end"
+  if grep -Fqx "$START_MARK" /etc/hosts 2>/dev/null && grep -Fqx "$END_MARK" /etc/hosts 2>/dev/null; then
+    TMP_HOSTS=$(mktemp /etc/.hosts.networkhelper-uninstall.XXXXXX 2>/dev/null || true)
+    if [ -n "$TMP_HOSTS" ] && [ -f "$TMP_HOSTS" ] && [ ! -L "$TMP_HOSTS" ]; then
+      if awk -v s="$START_MARK" -v e="$END_MARK" '
+        {
+          t = $0
+          sub(/^[[:space:]]+/, "", t)
+          sub(/[[:space:]]+$/, "", t)
+          if (t == s) { skip = 1; next }
+          if (t == e && skip) { skip = 0; next }
+          if (!skip) print $0
+        }
+      ' /etc/hosts > "$TMP_HOSTS" 2>/dev/null; then
+        chmod 0644 "$TMP_HOSTS" 2>/dev/null || true
+        mv -f "$TMP_HOSTS" /etc/hosts 2>/dev/null || rm -f "$TMP_HOSTS" 2>/dev/null || true
+      else
+        rm -f "$TMP_HOSTS" 2>/dev/null || true
+      fi
+    fi
+    if command -v resolvectl >/dev/null 2>&1; then
+      resolvectl flush-caches >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+# Fail-safe cleanup of per-user XDG autostart desktop entries so uninstall leaves no dead startup entries.
+for autostart_file in /root/.config/autostart/networkhelper-desktop.desktop /home/*/.config/autostart/networkhelper-desktop.desktop; do
+  if [ -f "$autostart_file" ] && [ ! -L "$autostart_file" ]; then
+    rm -f "$autostart_file" || true
+  fi
+done
+for env_user in "${SUDO_USER:-}"; do
+  if [ -n "$env_user" ]; then
+    user_home=$(getent passwd "$env_user" 2>/dev/null | cut -d: -f6 || true)
+    if [ -n "$user_home" ] && [ -f "$user_home/.config/autostart/networkhelper-desktop.desktop" ] && [ ! -L "$user_home/.config/autostart/networkhelper-desktop.desktop" ]; then
+      rm -f "$user_home/.config/autostart/networkhelper-desktop.desktop" || true
+    fi
+  fi
+done
+
 exit 0

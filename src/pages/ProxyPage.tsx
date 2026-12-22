@@ -167,6 +167,7 @@ function readConfiguredSniMode(snapshot: CoreSnapshot): SniStrategy {
       : snapshot.proxy.sniMode;
   if (
     raw === "auto" ||
+    raw === "passthrough" ||
     raw === "random" ||
     raw === "empty" ||
     raw === "real" ||
@@ -261,19 +262,24 @@ export function ProxyPage({
     }
   };
 
-  const certTone = !snapshot.ca.exists
-    ? "neutral"
-    : snapshot.ca.systemTrusted
-      ? "success"
-      : "warn";
-  const certLabel = !snapshot.ca.exists
-    ? t("proxy.certMissing")
-    : snapshot.ca.systemTrusted
-      ? t("proxy.certTrusted")
-      : t("proxy.certUntrusted");
+  const isPassthrough = strategy === "passthrough";
+  const certTone = snapshot.ca.systemTrusted
+    ? "success"
+    : isPassthrough
+      ? "primary"
+      : !snapshot.ca.exists
+        ? "neutral"
+        : "warn";
+  const certLabel = snapshot.ca.systemTrusted
+    ? t("proxy.certTrusted")
+    : isPassthrough
+      ? t("proxy.certOptionalPassthrough")
+      : !snapshot.ca.exists
+        ? t("proxy.certMissing")
+        : t("proxy.certUntrusted");
 
   const proxyLockedOn = snapshot.modes.sniGuard && snapshot.proxy.running;
-  const caRemoveBlocked = snapshot.modes.sniGuard;
+  const caRemoveBlocked = snapshot.modes.sniGuard && !isPassthrough;
   const caBusy =
     isBusy("ca-init") || isBusy("ca-install") || isBusy("ca-rotate") || isBusy("ca-remove");
   const providerOrigin = (activeProvider.origin || "builtin").toLowerCase();
@@ -440,9 +446,14 @@ export function ProxyPage({
             onChange={(val) => void run("strategy", () => onChangeStrategy(val))}
             options={[
               { value: "auto", label: t("proxy.strategyAuto") },
+              {
+                value: "passthrough",
+                label: t("proxy.strategyPassthrough"),
+                title: t("proxy.strategyPassthroughTitle"),
+              },
+              { value: "fragment", label: t("proxy.strategyFragment") },
               { value: "random", label: t("proxy.strategyRandom") },
               { value: "empty", label: t("proxy.strategyEmpty") },
-              { value: "fragment", label: t("proxy.strategyFragment") },
               {
                 value: "real",
                 label: t("proxy.strategyReal"),
@@ -452,6 +463,13 @@ export function ProxyPage({
             ]}
           />
         </SettingRow>
+
+        {isPassthrough && (
+          <div className="px-5 py-2.5 border-b border-[var(--divider)] bg-[var(--primary-soft)] text-[var(--primary-text)] text-[12px] flex items-start gap-2 select-text">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="leading-snug">{t("proxy.passthroughBanner")}</span>
+          </div>
+        )}
 
         <SettingRow title={t("proxy.certTitle")} description={t("proxy.certDesc")}>
           <Badge tone={certTone} dot>

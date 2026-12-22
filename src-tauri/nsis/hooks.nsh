@@ -60,6 +60,17 @@
         DetailPrint "Warning: NetworkHelper SYSTEM service uninstall exited with status $0."
       ${EndIf}
     nh_preuninstall_done:
+    ; Fail-safe clean hosts restoration: strip any managed #<tag>-start..#<tag>-end block
+    ; left in the system hosts file (refusing reparse points/symlinks) and flush DNS cache.
+    DetailPrint "Restoring NetworkHelper managed hosts entries (fail-safe)..."
+    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $$tag = 'networkhelper'; $$cfg = Join-Path $$env:ProgramData 'NetworkHelper\core\config.yaml'; if ((Test-Path -LiteralPath $$cfg) -and -not ((Get-Item -LiteralPath $$cfg -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { $$m = [regex]::Match((Get-Content -LiteralPath $$cfg -Raw -ErrorAction Stop), '(?m)^\s*tag:\s*[\x22\x27]?([A-Za-z0-9._-]{1,64})[\x22\x27]?\s*$$'); if ($$m.Success) { $$tag = $$m.Groups[1].Value } }; $$hosts = Join-Path $$env:SystemRoot 'System32\drivers\etc\hosts'; if ((Test-Path -LiteralPath $$hosts) -and -not ((Get-Item -LiteralPath $$hosts -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { $$raw = [IO.File]::ReadAllText($$hosts); $$start = '#' + $$tag + '-start'; $$end = '#' + $$tag + '-end'; $$crlf = ([char]13) + ([char]10); $$lf = [string]([char]10); $$eol = if ($$raw.Contains($$crlf)) { $$crlf } else { $$lf }; $$lines = $$raw -split '\r?\n'; $$hasStart = $$false; $$hasEnd = $$false; foreach ($$l in $$lines) { $$tr = $$l.Trim(); if ($$tr -eq $$start) { $$hasStart = $$true }; if ($$tr -eq $$end -and $$hasStart) { $$hasEnd = $$true } }; if ($$hasStart -and $$hasEnd) { $$out = New-Object System.Collections.Generic.List[string]; $$skip = $$false; foreach ($$l in $$lines) { $$tr = $$l.Trim(); if ($$tr -eq $$start) { $$skip = $$true; continue }; if ($$tr -eq $$end -and $$skip) { $$skip = $$false; continue }; if (-not $$skip) { $$out.Add($$l) } }; [IO.File]::WriteAllText($$hosts, (($$out -join $$eol).TrimEnd() + $$eol)) } } } catch {}"`
+    Pop $0
+    nsExec::ExecToLog '"$SYSDIR\ipconfig.exe" /flushdns'
+    Pop $0
+    ; Remove per-user autostart registry entry so uninstall leaves no dead startup entry.
+    ClearErrors
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NetworkHelperDesktop"
+    ClearErrors
   ${Else}
     DetailPrint "Upgrade detected (UpdateMode=$UpdateMode); preserving NetworkHelper SYSTEM service manifest for post-install upgrade."
   ${EndIf}

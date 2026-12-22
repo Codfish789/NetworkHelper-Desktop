@@ -1,15 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
   ChevronDown,
   ChevronRight,
+  Compass,
+  Download,
   Loader2,
   Play,
   RefreshCw,
   RotateCw,
   Square,
   Undo2,
+  Upload,
   Zap,
 } from "lucide-react";
 import {
@@ -109,6 +112,9 @@ interface SettingsPageProps {
   onOpenUpdateDownload: () => void;
   serviceStatus?: EngineServiceStatus | null;
   onRestartCore?: () => Promise<void>;
+  onExportBackup?: () => Promise<void>;
+  onImportBackup?: (rawJson: string) => Promise<void>;
+  onOpenSetupGuide?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -186,6 +192,9 @@ export function SettingsPage({
   onOpenUpdateDownload,
   serviceStatus = null,
   onRestartCore,
+  onExportBackup,
+  onImportBackup,
+  onOpenSetupGuide,
   onDirtyChange,
 }: SettingsPageProps) {
   const { t } = useI18n();
@@ -258,6 +267,9 @@ export function SettingsPage({
   const [enginePanelOpen, setEnginePanelOpen] = useState(false);
   const [restartingCore, setRestartingCore] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [importingBackup, setImportingBackup] = useState(false);
+  const backupFileInputRef = useRef<HTMLInputElement>(null);
   const [advBaseVersion, setAdvBaseVersion] = useState(snapshot.configVersion);
   const [advBaseValues, setAdvBaseValues] = useState<AdvancedSettingsValues>(() =>
     extractAdvancedSettings(snapshot),
@@ -394,6 +406,21 @@ export function SettingsPage({
 
   const inputClass =
     "w-24 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] tabular-nums text-right";
+
+  const handleBackupFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !onImportBackup) return;
+    setImportingBackup(true);
+    try {
+      const text = await file.text();
+      await onImportBackup(text);
+    } catch {
+      // error toast already surfaced by controller
+    } finally {
+      setImportingBackup(false);
+    }
+  };
 
   return (
     <PageShell title={t("settings.title")} maxWidthClass="max-w-[680px]">
@@ -1845,8 +1872,68 @@ export function SettingsPage({
               )}
               {snapshot.info?.mode && <Badge tone="neutral">{snapshot.info.mode}</Badge>}
               <Badge tone="primary">{t("settings.licenseLabel")}: MITNC-1.0</Badge>
+              {onOpenSetupGuide && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Compass className="w-3.5 h-3.5" />}
+                  onClick={onOpenSetupGuide}
+                >
+                  {t("settings.setupGuideBtn")}
+                </Button>
+              )}
             </div>
           </div>
+          {(onExportBackup || onImportBackup) && (
+            <div className="border-t border-[var(--divider)]">
+              <SettingRow
+                title={t("settings.backupRestoreTitle")}
+                description={t("settings.backupRestoreDesc")}
+              >
+                {onExportBackup && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Download className="w-3.5 h-3.5" />}
+                    loading={exportingBackup}
+                    disabled={importingBackup}
+                    onClick={async () => {
+                      setExportingBackup(true);
+                      try {
+                        await onExportBackup();
+                      } finally {
+                        setExportingBackup(false);
+                      }
+                    }}
+                  >
+                    {t("settings.backupExport")}
+                  </Button>
+                )}
+                {onImportBackup && (
+                  <>
+                    <input
+                      ref={backupFileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      aria-label={t("settings.backupImport")}
+                      onChange={(e) => void handleBackupFileSelected(e)}
+                      className="hidden"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      icon={<Upload className="w-3.5 h-3.5" />}
+                      loading={importingBackup}
+                      disabled={exportingBackup}
+                      onClick={() => backupFileInputRef.current?.click()}
+                    >
+                      {t("settings.backupImport")}
+                    </Button>
+                  </>
+                )}
+              </SettingRow>
+            </div>
+          )}
           {serviceStatus && (
             <div className="border-t border-[var(--divider)] bg-[var(--surface-subtle)] px-5 py-3 space-y-2.5">
               <button

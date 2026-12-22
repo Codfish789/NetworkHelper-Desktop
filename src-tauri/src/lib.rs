@@ -127,12 +127,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::set_ui_locale,
+            commands::tray_update_status,
             commands::desktop_get_preferences,
             commands::desktop_set_preferences,
             commands::desktop_set_log_level,
             commands::desktop_save_text_file,
             commands::core_snapshot,
             commands::core_doctor,
+            commands::core_diagnose_domain,
             commands::core_logs,
             commands::core_clear_logs,
             commands::core_download_log_file,

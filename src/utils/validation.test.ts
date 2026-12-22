@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
   doLoopbackListenAddrsCollide,
+  extractHostname,
   formatShortTime,
   formatThroughput,
   isRoutablePublicIP,
+  isValidExactRuleDomain,
   isValidHostsDomain,
   isValidHostsIP,
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidRuleDomain,
   isValidSubscriptionInterval,
   parseClampedInt,
   parseStrictInteger,
@@ -410,5 +413,42 @@ describe("validation helpers", () => {
         { running: true, nextAt: "not-a-date" },
       ]),
     ).toBeUndefined();
+  });
+
+  it("extracts hostnames from URLs and validates controlled rule wildcards while keeping hosts exact-only", () => {
+    expect(extractHostname("https://GitHub.com/Codfish789/NetworkHelper?tab=1#top")).toBe(
+      "github.com",
+    );
+    expect(extractHostname("http://api.example.com:8443/v1/test")).toBe("api.example.com");
+    expect(extractHostname("github.com/foo/bar")).toBe("github.com");
+    expect(extractHostname("cdn.example.com:443")).toBe("cdn.example.com");
+    expect(extractHostname("*.GitHub.com")).toBe("*.github.com");
+    expect(extractHostname("  ")).toBe("");
+
+    // Exact rule domains
+    expect(isValidExactRuleDomain("github.com")).toBe(true);
+    expect(isValidExactRuleDomain("sub.api.example.co.uk")).toBe(true);
+    expect(isValidExactRuleDomain("*.example.com")).toBe(false);
+    expect(isValidExactRuleDomain("localhost")).toBe(false);
+    expect(isValidExactRuleDomain("app.localhost")).toBe(false);
+    expect(isValidExactRuleDomain("printer.local")).toBe(false);
+    expect(isValidExactRuleDomain("140.82.121.4")).toBe(false);
+    expect(isValidExactRuleDomain("0x7f.0.0.1")).toBe(false);
+
+    // Controlled wildcard rule domains
+    expect(isValidRuleDomain("github.com")).toBe(true);
+    expect(isValidRuleDomain("*.example.com")).toBe(true);
+    expect(isValidRuleDomain("*.sub.example.co.uk")).toBe(true);
+    expect(isValidRuleDomain("*")).toBe(false);
+    expect(isValidRuleDomain("*.com")).toBe(false);
+    expect(isValidRuleDomain("**")).toBe(false);
+    expect(isValidRuleDomain("*.*.example.com")).toBe(false);
+    expect(isValidRuleDomain("a.*.example.com")).toBe(false);
+    expect(isValidRuleDomain("*.localhost")).toBe(false);
+    expect(isValidRuleDomain("*.1.1.1")).toBe(false);
+
+    // Manual /etc/hosts domain validation strictly rejects wildcards
+    expect(isValidHostsDomain("*.example.com")).toBe(false);
+    expect(isValidHostsDomain("github.com")).toBe(true);
   });
 });

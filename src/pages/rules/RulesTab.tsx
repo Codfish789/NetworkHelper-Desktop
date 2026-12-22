@@ -28,7 +28,8 @@ import {
 } from "lucide-react";
 import type { CoreSnapshot, JobSnapshot, Rule, RuleImportResponse } from "../../types/api";
 import type { RuleImportOptions } from "../../services/client";
-import { useI18n, type TranslationKey } from "../../i18n";
+import { useI18n } from "../../i18n";
+import { SCENE_PRESETS, type ScenePresetId } from "../../utils/scenePresets";
 import {
   Badge,
   Button,
@@ -58,39 +59,6 @@ interface RulesTabProps {
   onExportRules: () => Promise<void>;
   onSaveRulesFile?: () => Promise<void>;
 }
-
-type ScenePresetId = "dev" | "gaming" | "ai" | "all";
-
-const SCENE_PRESETS: { id: ScenePresetId; labelKey: TranslationKey; groups: ReadonlySet<string> }[] = [
-  {
-    id: "dev",
-    labelKey: "rules.presetDev",
-    groups: new Set([
-      "Development",
-      "Public CDN",
-      "Knowledge",
-      "Cloud Storage",
-      "Productivity",
-      "Developer",
-      "CDN",
-    ]),
-  },
-  {
-    id: "gaming",
-    labelKey: "rules.presetGaming",
-    groups: new Set(["Steam", "Steam CDN", "Gaming Platforms", "Consoles", "Mods", "Gaming"]),
-  },
-  {
-    id: "ai",
-    labelKey: "rules.presetAi",
-    groups: new Set(["AI"]),
-  },
-  {
-    id: "all",
-    labelKey: "rules.presetAll",
-    groups: new Set(["*"]),
-  },
-];
 
 interface GroupedRules {
   name: string;
@@ -551,12 +519,8 @@ export function RulesTab({
                             <button
                               type="button"
                               aria-label={`${t("common.probe")} ${rule.name}`}
-                              title={
-                                !rule.enabled
-                                  ? t("rules.probeDisabledHint")
-                                  : `${t("common.probe")} ${rule.name}`
-                              }
-                              disabled={Boolean(activeJob) || !rule.enabled}
+                              title={`${t("common.probe")} ${rule.name}`}
+                              disabled={Boolean(activeJob)}
                               onClick={() => void onProbe([rule.id]).catch(() => {})}
                               className="p-1 rounded-md text-[var(--muted)] hover:text-[var(--primary-text)] hover:bg-[var(--primary-soft)] cursor-pointer shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                             >
