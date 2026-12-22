@@ -984,6 +984,56 @@ impl ServiceBridge {
         Ok(info)
     }
 
+    /// Queries `/service/v1/status` over OS-authenticated local IPC when running in Service Mode.
+    /// Returns `None` when not in Service Mode (e.g. user/sidecar/manual mode) or when unreachable.
+    pub async fn query_service_status(&self, core_client: &CoreClient) -> Option<Value> {
+        if core_client.is_manual_override().await {
+            return None;
+        }
+        let ep = core_client.get_endpoint().await;
+        if !ep.mode.eq_ignore_ascii_case("service") {
+            return None;
+        }
+        self.service_request("GET", "/service/v1/status", None, 2)
+            .await
+            .ok()
+    }
+
+    /// Calls `/service/v1/core/restart` in Service Mode, then re-binds `CoreClient` to the
+    /// restarted Core endpoint and waits briefly for authenticated health readiness.
+    pub async fn restart_core_via_service(
+        &self,
+        core_client: &CoreClient,
+    ) -> Result<Value, String> {
+        if core_client.is_manual_override().await {
+            return Err("Restart Core is unavailable with a manual endpoint override".into());
+        }
+        let ep = core_client.get_endpoint().await;
+        if !ep.mode.eq_ignore_ascii_case("service") {
+            return Err("Restart Core is only available in background engine mode".into());
+        }
+        let _guard = self.engine_ready_mu.lock().await;
+        let info = self
+            .service_request(
+                "POST",
+                "/service/v1/core/restart",
+                Some(serde_json::json!({})),
+                15,
+            )
+            .await?;
+        self.poll_and_bind_service_core_endpoint(core_client).await;
+        for _ in 0..24 {
+            if is_core_healthy(core_client, Duration::from_millis(1000)).await {
+                break;
+            }
+            if let Some(next_ep) = Self::query_service_core_endpoint().await {
+                let _ = core_client.set_endpoint(next_ep, false).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(info)
+    }
+
     /// Launches `networkhelper-core` in non-elevated User Sidecar Mode when SYSTEM service is not installed.
     /// When `persist_core` is true, spawns Core completely detached from Desktop's lifecycle (no Job Object
     /// kill-on-close, no Linux `PR_SET_PDEATHSIG`, no macOS watchdog, and `Stdio::null()` stderr to prevent
@@ -3567,5 +3617,43 @@ mod tests {
         assert_eq!(shutdown_hits.load(Ordering::SeqCst), 2);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn query_service_status_and_restart_core_guard_non_service_modes() {
+        let svc = ServiceBridge::new();
+        let client = CoreClient::new();
+
+        // User mode: query_service_status returns None and restart_core_via_service rejects cleanly.
+        client
+            .set_endpoint(
+                EndpointConfig {
+                    http_url: "http://127.0.0.1:35566".into(),
+                    ipc_path: None,
+                    secret: None,
+                    mode: "user".into(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(svc.query_service_status(&client).await.is_none());
+        assert!(svc.restart_core_via_service(&client).await.is_err());
+
+        // Manual override even if labeled "service" is also refused cleanly.
+        client
+            .set_endpoint(
+                EndpointConfig {
+                    http_url: "http://127.0.0.1:35566".into(),
+                    ipc_path: None,
+                    secret: None,
+                    mode: "service".into(),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(svc.query_service_status(&client).await.is_none());
+        assert!(svc.restart_core_via_service(&client).await.is_err());
     }
 }

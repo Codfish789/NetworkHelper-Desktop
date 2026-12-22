@@ -192,6 +192,43 @@ describe("desktopClient", () => {
       action: "run",
       payload: { ruleIds: ["r1"] },
     });
+
+    // Background engine status returns null on empty/null responses and normalizes valid ServiceInfo
+    const emptyStatus = await desktopClient.engineServiceStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("engine_service_status", undefined);
+    expect(emptyStatus).toBeNull();
+
+    invokeMock.mockResolvedValueOnce({
+      pid: 4210,
+      coreRunning: true,
+      corePid: 5396,
+      restartCount: 2,
+      lastError: "",
+    });
+    const activeStatus = await desktopClient.engineServiceStatus();
+    expect(activeStatus).toEqual({
+      pid: 4210,
+      coreRunning: true,
+      corePid: 5396,
+      restartCount: 2,
+      lastError: undefined,
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      pid: 4210,
+      coreRunning: true,
+      corePid: 6102,
+      restartCount: 3,
+    });
+    const restarted = await desktopClient.engineRestartCore();
+    expect(invokeMock).toHaveBeenLastCalledWith("engine_restart_core", undefined);
+    expect(restarted).toEqual({
+      pid: 4210,
+      coreRunning: true,
+      corePid: 6102,
+      restartCount: 3,
+      lastError: undefined,
+    });
   });
 
   it("normalizes preferences, update check results, snapshot hosts.mode, and tray-error events", async () => {

@@ -8,6 +8,7 @@ import { LogsTab } from "./pages/activity/LogsTab";
 import { DiagnosticsTab } from "./pages/activity/DiagnosticsTab";
 import { SubscriptionsTab } from "./pages/rules/SubscriptionsTab";
 import { SettingsPage } from "./pages/SettingsPage";
+import { buildCaRuntimeHints, isWindowsCaRuntime } from "./pages/ProxyPage";
 import { Sidebar } from "./components/layout/Sidebar";
 import { UpdateModal } from "./components/modals/UpdateModal";
 import { DEMO_SNAPSHOT } from "./services/demoData";
@@ -686,7 +687,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.2")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.7.3")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -1070,5 +1071,44 @@ describe("NetworkHelper Desktop UI", () => {
     expect(within(dialog).getByText("sniGuard")).toBeInTheDocument();
     expect(within(dialog).getByText(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
     expect(dialog.querySelector("img")).toBeNull();
+  });
+
+  it("generates OS-aware CA runtime trust snippets for Windows PowerShell and POSIX shells", async () => {
+    const user = userEvent.setup();
+
+    expect(isWindowsCaRuntime("C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem", "windows")).toBe(
+      true,
+    );
+    expect(isWindowsCaRuntime("/var/lib/networkhelper-core/ca/root-ca.pem", "linux")).toBe(false);
+    expect(isWindowsCaRuntime("/Library/Application Support/NetworkHelper/core/ca/root-ca.pem", "darwin")).toBe(
+      false,
+    );
+    expect(isWindowsCaRuntime("C:\\Users\\test\\root-ca.pem")).toBe(true);
+
+    const winHints = buildCaRuntimeHints("C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem", true);
+    expect(winHints.map((h) => h.cmd)).toEqual([
+      '$env:REQUESTS_CA_BUNDLE = "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem"',
+      '$env:NODE_EXTRA_CA_CERTS = "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem"',
+      '$env:SSL_CERT_FILE = "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem"',
+      'git config --global http.sslCAInfo "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem"',
+      '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+    ]);
+
+    const posixHints = buildCaRuntimeHints("/var/lib/networkhelper-core/ca/root-ca.pem", false);
+    expect(posixHints.map((h) => h.cmd)).toEqual([
+      'export REQUESTS_CA_BUNDLE="/var/lib/networkhelper-core/ca/root-ca.pem"',
+      'export NODE_EXTRA_CA_CERTS="/var/lib/networkhelper-core/ca/root-ca.pem"',
+      'export SSL_CERT_FILE="/var/lib/networkhelper-core/ca/root-ca.pem"',
+      'git config --global http.sslCAInfo "/var/lib/networkhelper-core/ca/root-ca.pem"',
+      '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+    ]);
+
+    // Proxy page renders PowerShell env snippets for the Windows demo CA path
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    expect(screen.getByText(/\$env:NODE_EXTRA_CA_CERTS = "/)).toBeInTheDocument();
+    expect(screen.getByText(/\$env:REQUESTS_CA_BUNDLE = "/)).toBeInTheDocument();
+    expect(screen.getByText(/\$env:SSL_CERT_FILE = "/)).toBeInTheDocument();
   });
 });

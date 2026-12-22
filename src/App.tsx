@@ -6,7 +6,6 @@ import { desktopClient, type RuleImportOptions } from "./services/client";
 import { DEMO_HOSTS_RAW } from "./services/demoData";
 import { Sidebar } from "./components/layout/Sidebar";
 import { Button, ConfirmDialog, ToastStack } from "./components/ui";
-import { PreviewApplyModal } from "./components/modals/PreviewApplyModal";
 import { UpdateModal } from "./components/modals/UpdateModal";
 import { BackupPreviewModal } from "./components/modals/BackupPreviewModal";
 import { HomePage } from "./pages/HomePage";
@@ -35,6 +34,7 @@ import {
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "./utils/configDraft";
+import { doLoopbackListenAddrsCollide } from "./utils/validation";
 import type {
   ApplyOutcome,
   CAStatus,
@@ -86,12 +86,15 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   preferFamily: "settings.advPreferFamily",
   logMaxFileMB: "settings.advLogMaxFileMB",
   logMaxBackups: "settings.advLogMaxBackups",
+  proxyListen: "settings.advProxyListen",
+  proxyHttpListen: "settings.advProxyHttpListen",
   proxyResponseHeaderTimeoutSec: "settings.advResponseHeaderTimeout",
+  loopbackIP: "settings.advLoopbackIP",
   dnsServerEnabled: "settings.advDnsServerTitle",
   dnsServerListen: "settings.advDnsServerListen",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.2";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.3";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -896,14 +899,14 @@ export function App() {
                     }
                     await executeSyncSub(id, apply, force);
                   }}
-                  onSyncAll={async () => {
+                  onSyncAll={async (force = false) => {
                     if (!isDesktop) {
                       ctrl.pushToast("success", t("toast.subSynced"));
                       return;
                     }
                     try {
                       const res = await ctrl.runAction(
-                        () => desktopClient.syncAllSubscriptions(false, false),
+                        () => desktopClient.syncAllSubscriptions(force, false),
                         undefined,
                         true,
                       );
@@ -1441,6 +1444,23 @@ export function App() {
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}
                   onCheckUpdates={ctrl.openManualUpdateCheck}
                   onOpenUpdateDownload={ctrl.openUpdateDownload}
+                  serviceStatus={ctrl.serviceStatus}
+                  onRestartCore={async () => {
+                    if (!isDesktop) {
+                      ctrl.pushToast("success", t("toast.coreRestarted"));
+                      return;
+                    }
+                    const status = await ctrl.runAction(
+                      () => desktopClient.engineRestartCore(),
+                      "toast.coreRestarted",
+                      true,
+                    );
+                    if (status && typeof status === "object") {
+                      ctrl.setServiceStatus(status);
+                    } else {
+                      void ctrl.refreshServiceStatus();
+                    }
+                  }}
                   onSaveScheduler={async (submission) => {
                     if (!isDesktop) {
                       const demo = await getDemo();
@@ -1531,6 +1551,22 @@ export function App() {
                       fieldLabels: SPEED_FIELD_LABELS,
                       successToastKey: "toast.automationSaved",
                     });
+                  }}
+                  onSpeedTestRuntimeAction={async (action) => {
+                    if (!isDesktop) {
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        speedTestSchedule: s.speedTestSchedule
+                          ? { ...s.speedTestSchedule, running: action === "start" }
+                          : undefined,
+                      }));
+                      ctrl.pushToast("success", t("toast.speedTestScheduleUpdated"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => desktopClient.speedTestAction(action),
+                      "toast.speedTestScheduleUpdated",
+                    );
                   }}
                   onRunSpeedTestNow={async () => {
                     if (!isDesktop) {
@@ -1636,6 +1672,10 @@ export function App() {
                       buildPatch: buildAdvancedPatch,
                       fieldLabels: ADV_FIELD_LABELS,
                       successToastKey: "toast.automationSaved",
+                      validateRebased: (merged) =>
+                        doLoopbackListenAddrsCollide(merged.proxyListen, merged.proxyHttpListen)
+                          ? "settings.validationProxyListenCollision"
+                          : null,
                     });
                   }}
                 />
@@ -1676,33 +1716,17 @@ export function App() {
         }}
       />
 
-      <PreviewApplyModal
-        plan={ctrl.previewPlan}
-        onClose={() => ctrl.setPreviewPlan(null)}
-        onCommit={async (planId) => {
-          if (!isDesktop) {
-            const demo = await getDemo();
-            ctrl.updateDemoSnapshot((s) => demo.applyDemoOptimization(s));
-            ctrl.pushToast("success", t("toast.appliedSuccess"));
-            return;
-          }
-          const outcome = (await ctrl.runAction(
-            () => desktopClient.commitPreview(planId),
-            undefined,
-            true,
-          )) as ApplyOutcome | undefined;
-          void ctrl.refreshBackups();
-          notifyApplyOutcome({
-            outcome,
-            t,
-            pushToast: ctrl.pushToast,
-            successKey: "toast.appliedSuccess",
-            fallbackError: "Apply failed",
-            onCommitted: ctrl.bumpHostsCommitSeq,
-            throwOnFailure: true,
-          });
-        }}
-        onForceApply={async () => {
+      <ConfirmDialog
+        open={Boolean(ctrl.forceApplyPrompt)}
+        title={t("preview.forceApplyTitle")}
+        description={ctrl.forceApplyPrompt ?? ""}
+        confirmLabel={t("preview.forceApply")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
+        danger
+        onClose={() => ctrl.setForceApplyPrompt(null)}
+        onConfirm={async () => {
+          ctrl.setForceApplyPrompt(null);
           if (!isDesktop) {
             const demo = await getDemo();
             ctrl.updateDemoSnapshot((s) => demo.applyDemoOptimization(s));

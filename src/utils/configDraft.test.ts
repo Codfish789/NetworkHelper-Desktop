@@ -276,6 +276,9 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
     expect(base.preferFamily).toBe("dual");
     expect(base.logMaxFileMB).toBe(10);
     expect(base.logMaxBackups).toBe(5);
+    expect(base.proxyListen).toBe("127.0.0.1:443");
+    expect(base.proxyHttpListen).toBe("127.0.0.1:80");
+    expect(base.loopbackIP).toBe("127.0.0.1");
     expect(base.dnsServerEnabled).toBe(false);
 
     // Equal array copies produce an empty diff
@@ -285,13 +288,19 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
       ...base,
       preferFamily: "ipv4_only" as const,
       customFeedUrls: ["https://example.com/ips.txt"],
+      proxyListen: "127.0.0.1:8443",
+      proxyHttpListen: "off",
+      loopbackIP: "127.0.0.2",
       dnsServerEnabled: true,
       dnsServerListen: "127.0.0.1:5353",
       proxyResponseHeaderTimeoutSec: 45,
     };
     expect(buildAdvancedPatch(diffFields(base, draft))).toEqual({
       preferFamily: "ipv4_only",
+      proxyListen: "127.0.0.1:8443",
+      proxyHttpListen: "off",
       proxyResponseHeaderTimeoutSec: 45,
+      loopbackIP: "127.0.0.2",
       ipAutoUpdate: { customFeedUrls: ["https://example.com/ips.txt"] },
       dnsServer: { enabled: true, listen: "127.0.0.1:5353" },
     });
@@ -300,7 +309,20 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
     const rebased = reconcileConfigConflict(base, draft, remote);
     expect(rebased.kind).toBe("rebase");
     expect(rebased.mergedDraft.logMaxFileMB).toBe(25);
+    expect(rebased.mergedDraft.proxyListen).toBe("127.0.0.1:8443");
+    expect(rebased.mergedDraft.proxyHttpListen).toBe("off");
+    expect(rebased.mergedDraft.loopbackIP).toBe("127.0.0.2");
     expect(rebased.mergedDraft.customFeedUrls).toEqual(["https://example.com/ips.txt"]);
+
+    const conflict = reconcileConfigConflict(
+      base,
+      { ...base, proxyListen: "127.0.0.1:8443" },
+      { ...base, proxyListen: "127.0.0.1:9443", loopbackIP: "127.0.0.3" },
+    );
+    expect(conflict.kind).toBe("conflict");
+    expect(conflict.conflictingFields).toEqual(["proxyListen"]);
+    expect(conflict.mergedDraft.proxyListen).toBe("127.0.0.1:8443");
+    expect(conflict.mergedDraft.loopbackIP).toBe("127.0.0.3");
 
     const convergent = reconcileConfigConflict(
       base,

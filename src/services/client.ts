@@ -10,6 +10,7 @@ import {
   type DesktopPreferences,
   type DNSResolveResponse,
   type DoctorReport,
+  type EngineServiceStatus,
   type FlushResult,
   type HealthReport,
   type HostsBackupDocument,
@@ -326,6 +327,30 @@ export const desktopClient = {
     call<EngineReadyResult>("ensure_engine_ready").catch((err) => ({
       ready: false,
       detail: err instanceof Error ? err.message : String(err),
+    })),
+  engineServiceStatus: (): Promise<EngineServiceStatus | null> =>
+    call<EngineServiceStatus | null>("engine_service_status").then((res) => {
+      if (!res || typeof res !== "object") return null;
+      if (typeof res.pid !== "number" && typeof res.coreRunning !== "boolean") return null;
+      return {
+        ...res,
+        pid: typeof res.pid === "number" ? res.pid : 0,
+        coreRunning: Boolean(res.coreRunning),
+        corePid: typeof res.corePid === "number" ? res.corePid : undefined,
+        restartCount: typeof res.restartCount === "number" ? res.restartCount : 0,
+        lastError:
+          typeof res.lastError === "string" && res.lastError.trim() ? res.lastError : undefined,
+      };
+    }),
+  engineRestartCore: (): Promise<EngineServiceStatus> =>
+    call<EngineServiceStatus>("engine_restart_core").then((res) => ({
+      ...res,
+      pid: typeof res?.pid === "number" ? res.pid : 0,
+      coreRunning: Boolean(res?.coreRunning),
+      corePid: typeof res?.corePid === "number" ? res.corePid : undefined,
+      restartCount: typeof res?.restartCount === "number" ? res.restartCount : 0,
+      lastError:
+        typeof res?.lastError === "string" && res.lastError.trim() ? res.lastError : undefined,
     })),
   setUiLocale: (locale: string) => call<string>("set_ui_locale", { locale }),
 

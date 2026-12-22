@@ -29,6 +29,42 @@ import { useBusySet } from "../state/useBusySet";
 
 export type SniStrategy = ProxySniMode;
 
+export function isWindowsCaRuntime(caPath: string, coreOs?: string): boolean {
+  const os = coreOs?.trim().toLowerCase();
+  if (os === "windows") return true;
+  if (caPath.includes("\\")) return true;
+  if (os === "linux" || os === "darwin" || os === "macos") return false;
+  return typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent || "");
+}
+
+export function buildCaRuntimeHints(
+  caCertPath: string,
+  isWindows: boolean,
+): { label: string; cmd: string }[] {
+  if (isWindows) {
+    return [
+      { label: "Python (requests / pip)", cmd: `$env:REQUESTS_CA_BUNDLE = "${caCertPath}"` },
+      { label: "Node.js", cmd: `$env:NODE_EXTRA_CA_CERTS = "${caCertPath}"` },
+      { label: "OpenSSL / Cargo / Curl", cmd: `$env:SSL_CERT_FILE = "${caCertPath}"` },
+      { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+      {
+        label: "Firefox (policies.json)",
+        cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+      },
+    ];
+  }
+  return [
+    { label: "Python (requests / pip)", cmd: `export REQUESTS_CA_BUNDLE="${caCertPath}"` },
+    { label: "Node.js", cmd: `export NODE_EXTRA_CA_CERTS="${caCertPath}"` },
+    { label: "OpenSSL / Cargo / Curl", cmd: `export SSL_CERT_FILE="${caCertPath}"` },
+    { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+    {
+      label: "Firefox (policies.json)",
+      cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+    },
+  ];
+}
+
 interface ProxyPageProps {
   snapshot: CoreSnapshot;
   onProxyAction: (action: "start" | "stop" | "restart") => Promise<void>;
@@ -260,6 +296,10 @@ export function ProxyPage({
     ? cfgProxy.allowedDomains.map((d) => String(d ?? "").trim()).filter(Boolean)
     : [];
   const caCertPath = snapshot.ca.certPath || "root-ca.pem";
+  const caRuntimeHints = useMemo(
+    () => buildCaRuntimeHints(caCertPath, isWindowsCaRuntime(caCertPath, snapshot.info?.os)),
+    [caCertPath, snapshot.info?.os],
+  );
 
   return (
     <PageShell title={t("proxy.title")} maxWidthClass="max-w-[780px]">
@@ -529,15 +569,7 @@ export function ProxyPage({
                   <p className="text-[11.5px] text-[var(--text-secondary)]">
                     {t("proxy.certRuntimeHintsDesc")}
                   </p>
-                  {[
-                    { label: "Python (requests / pip)", cmd: `REQUESTS_CA_BUNDLE="${caCertPath}"` },
-                    { label: "Node.js", cmd: `NODE_EXTRA_CA_CERTS="${caCertPath}"` },
-                    { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
-                    {
-                      label: "Firefox (policies.json)",
-                      cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
-                    },
-                  ].map((item) => (
+                  {caRuntimeHints.map((item) => (
                     <div
                       key={item.label}
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]"

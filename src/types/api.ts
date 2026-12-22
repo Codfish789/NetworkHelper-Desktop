@@ -653,6 +653,23 @@ export interface TrayErrorEvent {
   hidden: boolean;
 }
 
+export interface EngineServiceStatus {
+  serviceName?: string;
+  version?: string;
+  protocolVersion?: string;
+  ipcEndpoint?: string;
+  os?: string;
+  arch?: string;
+  pid: number;
+  coreRunning: boolean;
+  corePid?: number;
+  dataDir?: string;
+  coreHttpUrl?: string;
+  coreIpcPath?: string;
+  restartCount: number;
+  lastError?: string;
+}
+
 export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;

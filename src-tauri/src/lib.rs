@@ -185,6 +185,8 @@ pub fn run() {
             commands::core_ip_update_action,
             commands::core_speed_test_action,
             commands::ensure_engine_ready,
+            commands::engine_service_status,
+            commands::engine_restart_core,
             commands::check_desktop_update,
             commands::download_and_install_update,
             commands::updater_cancel_download,

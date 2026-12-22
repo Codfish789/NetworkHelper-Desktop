@@ -49,7 +49,7 @@ interface SubscriptionsTabProps {
   onDeleteSub: (id: string, removeRules?: boolean) => Promise<void>;
   onPreviewSub: (id: string) => Promise<SubscriptionPreviewResult | undefined>;
   onSyncSub: (id: string, apply: boolean, force?: boolean) => Promise<void>;
-  onSyncAll: () => Promise<void>;
+  onSyncAll: (force?: boolean) => Promise<void>;
 }
 
 export function SubscriptionsTab({
@@ -181,7 +181,7 @@ export function SubscriptionsTab({
               size="sm"
               icon={<RefreshCw className="w-3.5 h-3.5" />}
               loading={isBusy("all")}
-              onClick={() => void runBusy("all", onSyncAll)}
+              onClick={() => void runBusy("all", () => onSyncAll(forceSync))}
             >
               {t("rules.syncAll")}
             </Button>

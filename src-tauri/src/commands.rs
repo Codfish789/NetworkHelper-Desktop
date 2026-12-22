@@ -1176,6 +1176,16 @@ pub async fn ensure_engine_ready(
         .await)
 }
 
+#[tauri::command]
+pub async fn engine_service_status(state: State<'_, AppState>) -> Result<Option<Value>, String> {
+    Ok(state.service.query_service_status(&state.core).await)
+}
+
+#[tauri::command]
+pub async fn engine_restart_core(state: State<'_, AppState>) -> Result<Value, String> {
+    state.service.restart_core_via_service(&state.core).await
+}
+
 // --- Official GitHub Releases Updater commands ---
 
 #[tauri::command]

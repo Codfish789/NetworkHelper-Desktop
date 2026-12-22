@@ -38,7 +38,7 @@ interface RulesPageProps {
   onDeleteSub: (id: string, removeRules?: boolean) => Promise<void>;
   onPreviewSub: (id: string) => Promise<SubscriptionPreviewResult | undefined>;
   onSyncSub: (id: string, apply: boolean, force?: boolean) => Promise<void>;
-  onSyncAll: () => Promise<void>;
+  onSyncAll: (force?: boolean) => Promise<void>;
 }
 
 export function RulesPage(props: RulesPageProps) {

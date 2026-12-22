@@ -3,12 +3,12 @@ import {
   DEFAULT_DESKTOP_PREFERENCES,
   type AccentPreset,
   type ApplyOutcome,
-  type ApplyPlan,
   type CoreSnapshot,
   type DesktopLogLevel,
   type DesktopLogsSnapshot,
   type DesktopPreferences,
   type DoctorReport,
+  type EngineServiceStatus,
   type HealthReport,
   type HostsBackupInfo,
   type JobSnapshot,
@@ -108,31 +108,12 @@ function getSystemTheme(): ResolvedTheme {
   return "light";
 }
 
-function normalizeApplyPlan(raw: Record<string, unknown>): ApplyPlan {
-  const plan = raw as unknown as ApplyPlan;
-  return {
-    ...plan,
-    entries: Array.isArray(plan.entries) ? plan.entries : [],
-    changes: Array.isArray(plan.changes) ? plan.changes : [],
-    results: Array.isArray(plan.results) ? plan.results : [],
-    summary: plan.summary ?? { added: 0, replaced: 0, removed: 0, unchanged: 0 },
-    skippedNoCandidate:
-      typeof plan.skippedNoCandidate === "number" ? plan.skippedNoCandidate : 0,
-    skippedRules: Array.isArray(plan.skippedRules) ? plan.skippedRules : [],
-    warnings: Array.isArray(plan.warnings) ? plan.warnings : [],
-  };
-}
-
-function extractApplyPlan(report: unknown): ApplyPlan | null {
-  if (!report || typeof report !== "object") return null;
-  const obj = report as Record<string, unknown>;
-  if (typeof obj.planId === "string") {
-    return normalizeApplyPlan(obj);
-  }
-  if (obj.plan && typeof obj.plan === "object") {
-    const nested = obj.plan as Record<string, unknown>;
-    if (typeof nested.planId === "string") {
-      return normalizeApplyPlan(nested);
+function extractDropProtectionWarning(outcome: ApplyOutcome | null): string | null {
+  if (!outcome || !Array.isArray(outcome.warnings)) return null;
+  for (const raw of outcome.warnings) {
+    const text = typeof raw === "string" ? raw.trim() : "";
+    if (text && /force=true|>50%|drop/i.test(text)) {
+      return text;
     }
   }
   return null;
@@ -194,12 +175,13 @@ export function useAppController() {
   const [booting, setBooting] = useState<boolean>(isDesktop);
   const [bootError, setBootError] = useState<string | null>(null);
   const [serviceUpgradeNeeded, setServiceUpgradeNeeded] = useState<boolean>(false);
+  const [serviceStatus, setServiceStatus] = useState<EngineServiceStatus | null>(null);
   const [engineReadyAttempted, setEngineReadyAttempted] = useState<boolean>(!isDesktop);
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPreferences>(
     DEFAULT_DESKTOP_PREFERENCES,
   );
   const [activeJob, setActiveJob] = useState<JobSnapshot | null>(null);
-  const [previewPlan, setPreviewPlan] = useState<ApplyPlan | null>(null);
+  const [forceApplyPrompt, setForceApplyPrompt] = useState<string | null>(null);
 
   const [backups, setBackups] = useState<HostsBackupInfo[]>(isDesktop ? [] : DEMO_BACKUPS);
   const [doctor, setDoctor] = useState<DoctorReport | null>(isDesktop ? null : DEMO_DOCTOR);
@@ -364,6 +346,16 @@ export function useAppController() {
     try {
       const list = await desktopClient.hostsBackups();
       setBackups(Array.isArray(list) ? list : []);
+    } catch {
+      // non-fatal
+    }
+  }, [isDesktop]);
+
+  const refreshServiceStatus = useCallback(async () => {
+    if (!isDesktop) return;
+    try {
+      const status = await desktopClient.engineServiceStatus();
+      setServiceStatus(status);
     } catch {
       // non-fatal
     }
@@ -658,7 +650,7 @@ export function useAppController() {
       setLastInstallResult(null);
       try {
         if (!isDesktop) {
-          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.2");
+          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.7.3");
           setUpdateInfo({
             currentVersion: cur,
             latestVersion: cur,
@@ -901,12 +893,7 @@ export function useAppController() {
           const isDesktopSource = !job.source || job.source === "desktop";
           markJobTerminal(job.jobId);
           setActiveJob((cur) => (!cur || cur.jobId === job.jobId ? null : cur));
-          if (job.kind === "preview") {
-            if (isDesktopSource) {
-              const plan = extractApplyPlan(job.report);
-              if (plan) setPreviewPlan(plan);
-            }
-          } else if (job.kind === "apply") {
+          if (job.kind === "apply") {
             const outcome = extractApplyOutcome(job.report);
             const tLoc = (key: TranslationKey, vars?: Record<string, string | number>) =>
               translate(localeRef.current, key, vars);
@@ -928,6 +915,10 @@ export function useAppController() {
                   detail: classified.detail || "partial",
                 }),
               );
+              if (isInteractiveSource) {
+                const dropWarn = extractDropProtectionWarning(outcome);
+                if (dropWarn) setForceApplyPrompt(dropWarn);
+              }
             } else {
               bumpHostsCommitSeq();
               if (isInteractiveSource) {
@@ -1089,8 +1080,10 @@ export function useAppController() {
       } else {
         void refreshLogs();
       }
+    } else if (activePage === "settings") {
+      void refreshServiceStatus();
     }
-  }, [activePage, connected, isDesktop, logStore, refreshBackups, refreshLogs]);
+  }, [activePage, connected, isDesktop, logStore, refreshBackups, refreshLogs, refreshServiceStatus]);
 
   // Executes an action, shows success/error toast, and rethrows errors so modals/forms preserve state on failure.
   const runAction = useCallback(
@@ -1219,6 +1212,9 @@ export function useAppController() {
     booting,
     bootError,
     serviceUpgradeNeeded,
+    serviceStatus,
+    setServiceStatus,
+    refreshServiceStatus,
     desktopPrefs,
     updateDesktopPrefs,
     setDesktopLogLevel,
@@ -1228,8 +1224,8 @@ export function useAppController() {
     trackStartedJob,
     trayCertAction,
     clearTrayCertAction,
-    previewPlan,
-    setPreviewPlan,
+    forceApplyPrompt,
+    setForceApplyPrompt,
     backups,
     refreshBackups,
     doctor,

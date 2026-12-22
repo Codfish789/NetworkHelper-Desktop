@@ -7,6 +7,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  RotateCw,
   Square,
   Undo2,
   Zap,
@@ -17,6 +18,7 @@ import {
   type CoreSnapshot,
   type DesktopLogLevel,
   type DesktopPreferences,
+  type EngineServiceStatus,
   type PreferFamily,
   type ThemePreference,
   type UpdateCheckResult,
@@ -84,6 +86,7 @@ interface SettingsPageProps {
   onSaveSpeedTest: (
     submission: ConfigGroupSubmission<SpeedTestSettingsValues>,
   ) => Promise<ConfigSaveResult<SpeedTestSettingsValues> | void>;
+  onSpeedTestRuntimeAction?: (action: "start" | "stop") => Promise<void>;
   onRunSpeedTestNow: () => Promise<void>;
   onSaveIpUpdate: (
     submission: ConfigGroupSubmission<IpAutoUpdateSettingsValues>,
@@ -104,6 +107,8 @@ interface SettingsPageProps {
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
   onCheckUpdates: () => void;
   onOpenUpdateDownload: () => void;
+  serviceStatus?: EngineServiceStatus | null;
+  onRestartCore?: () => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -142,7 +147,10 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   preferFamily: "settings.advPreferFamily",
   logMaxFileMB: "settings.advLogMaxFileMB",
   logMaxBackups: "settings.advLogMaxBackups",
+  proxyListen: "settings.advProxyListen",
+  proxyHttpListen: "settings.advProxyHttpListen",
   proxyResponseHeaderTimeoutSec: "settings.advResponseHeaderTimeout",
+  loopbackIP: "settings.advLoopbackIP",
   dnsServerEnabled: "settings.advDnsServerTitle",
   dnsServerListen: "settings.advDnsServerListen",
 };
@@ -159,6 +167,7 @@ export function SettingsPage({
   onSaveScheduler,
   onToggleSchedulerRuntime,
   onSaveSpeedTest,
+  onSpeedTestRuntimeAction,
   onRunSpeedTestNow,
   onSaveIpUpdate,
   onToggleIpUpdateRuntime,
@@ -175,6 +184,8 @@ export function SettingsPage({
   onChangeAutoInstallUpdates,
   onCheckUpdates,
   onOpenUpdateDownload,
+  serviceStatus = null,
+  onRestartCore,
   onDirtyChange,
 }: SettingsPageProps) {
   const { t } = useI18n();
@@ -213,6 +224,7 @@ export function SettingsPage({
   const [speedApply, setSpeedApply] = useState(() => speedBaseValues.applyOnSuccess);
   const [speedDirty, setSpeedDirty] = useState(false);
   const [savingSpeed, setSavingSpeed] = useState(false);
+  const [togglingSpeedRuntime, setTogglingSpeedRuntime] = useState(false);
   const [runningSpeed, setRunningSpeed] = useState(false);
   const [speedError, setSpeedError] = useState<string | null>(null);
   const [speedConflictFields, setSpeedConflictFields] = useState<(keyof SpeedTestSettingsValues)[]>(
@@ -243,6 +255,8 @@ export function SettingsPage({
   // Collapsible Advanced Settings draft state
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [aboutPathsOpen, setAboutPathsOpen] = useState(false);
+  const [enginePanelOpen, setEnginePanelOpen] = useState(false);
+  const [restartingCore, setRestartingCore] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [advBaseVersion, setAdvBaseVersion] = useState(snapshot.configVersion);
   const [advBaseValues, setAdvBaseValues] = useState<AdvancedSettingsValues>(() =>
@@ -258,9 +272,12 @@ export function SettingsPage({
   );
   const [advLogMaxMB, setAdvLogMaxMB] = useState(() => String(advBaseValues.logMaxFileMB));
   const [advLogBackups, setAdvLogBackups] = useState(() => String(advBaseValues.logMaxBackups));
+  const [advProxyListen, setAdvProxyListen] = useState(() => advBaseValues.proxyListen);
+  const [advProxyHttpListen, setAdvProxyHttpListen] = useState(() => advBaseValues.proxyHttpListen);
   const [advHeaderTimeout, setAdvHeaderTimeout] = useState(() =>
     String(advBaseValues.proxyResponseHeaderTimeoutSec),
   );
+  const [advLoopbackIP, setAdvLoopbackIP] = useState(() => advBaseValues.loopbackIP);
   const [advDnsEnabled, setAdvDnsEnabled] = useState(() => advBaseValues.dnsServerEnabled);
   const [advDnsListen, setAdvDnsListen] = useState(() => advBaseValues.dnsServerListen);
   const [advDirty, setAdvDirty] = useState(false);
@@ -321,7 +338,10 @@ export function SettingsPage({
       setAdvPreferFamily(next.preferFamily);
       setAdvLogMaxMB(String(next.logMaxFileMB));
       setAdvLogBackups(String(next.logMaxBackups));
+      setAdvProxyListen(next.proxyListen);
+      setAdvProxyHttpListen(next.proxyHttpListen);
       setAdvHeaderTimeout(String(next.proxyResponseHeaderTimeoutSec));
+      setAdvLoopbackIP(next.loopbackIP);
       setAdvDnsEnabled(next.dnsServerEnabled);
       setAdvDnsListen(next.dnsServerListen);
       setAdvError(null);
@@ -343,6 +363,14 @@ export function SettingsPage({
     (snapshot.scheduler.refreshIntervalSec !== currentSavedSched.refreshIntervalSec ||
       snapshot.scheduler.healthCheckSec !== currentSavedSched.healthCheckSec);
 
+  const schedLastRun = formatShortTime(snapshot.scheduler.lastRefreshAt, locale);
+  const schedNextRun = formatShortTime(snapshot.scheduler.nextRefreshAt, locale);
+  const showSchedStatus = Boolean(
+    schedLastRun !== "—" ||
+      (snapshot.scheduler.running && schedNextRun !== "—") ||
+      snapshot.scheduler.lastError,
+  );
+
   const speedLastRun = formatShortTime(speedCfg?.lastRunAt, locale);
   const speedNextRun = formatShortTime(speedCfg?.nextRunAt, locale);
   const hasSpeedMetrics =
@@ -350,6 +378,13 @@ export function SettingsPage({
     (typeof speedCfg?.lastMaxKBps === "number" && speedCfg.lastMaxKBps > 0);
   const showSpeedStatus = Boolean(
     speedCfg && (speedCfg.runCount > 0 || speedCfg.running || speedCfg.lastError),
+  );
+
+  const ipCfg = snapshot.ipAutoUpdate;
+  const ipLastRun = formatShortTime(ipCfg?.lastAttemptAt || ipCfg?.lastSuccessAt, locale);
+  const ipNextRun = formatShortTime(ipCfg?.nextAttemptAt, locale);
+  const showIpStatus = Boolean(
+    ipCfg && (ipLastRun !== "—" || (ipCfg.running && ipNextRun !== "—") || ipCfg.lastError),
   );
 
   const formatFieldList = <T extends object>(
@@ -762,6 +797,30 @@ export function SettingsPage({
               </div>
             )}
 
+            {showSchedStatus && (
+              <div className="space-y-2">
+                {(schedLastRun !== "—" || (snapshot.scheduler.running && schedNextRun !== "—")) && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--muted)] tabular-nums">
+                    {schedLastRun !== "—" && (
+                      <span>{t("settings.lastRun", { time: schedLastRun })}</span>
+                    )}
+                    {snapshot.scheduler.running && schedNextRun !== "—" && (
+                      <span>{t("settings.nextRun", { time: schedNextRun })}</span>
+                    )}
+                  </div>
+                )}
+                {snapshot.scheduler.lastError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span className="leading-snug break-words">{snapshot.scheduler.lastError}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {schedError && (
               <div
                 role="alert"
@@ -794,6 +853,39 @@ export function SettingsPage({
             title={t("settings.speedTestTitle")}
             description={t("settings.speedTestDesc")}
           >
+            <Badge tone={speedCfg?.running ? "success" : "neutral"} dot>
+              {speedCfg?.running ? t("common.active") : t("common.paused")}
+            </Badge>
+            {onSpeedTestRuntimeAction && (
+              <Button
+                variant="ghost"
+                size="sm"
+                aria-label={`${t("settings.speedTestTitle")} ${
+                  speedCfg?.running ? t("settings.schedStop") : t("settings.schedStart")
+                }`}
+                icon={
+                  speedCfg?.running ? (
+                    <Square className="w-3 h-3" />
+                  ) : (
+                    <Play className="w-3 h-3" />
+                  )
+                }
+                loading={togglingSpeedRuntime}
+                disabled={savingSpeed}
+                onClick={async () => {
+                  setTogglingSpeedRuntime(true);
+                  try {
+                    await onSpeedTestRuntimeAction(speedCfg?.running ? "stop" : "start");
+                  } catch {
+                    // toast shown by controller
+                  } finally {
+                    setTogglingSpeedRuntime(false);
+                  }
+                }}
+              >
+                {speedCfg?.running ? t("settings.schedStop") : t("settings.schedStart")}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -1140,6 +1232,30 @@ export function SettingsPage({
               </div>
             </div>
 
+            {showIpStatus && (
+              <div className="space-y-2">
+                {(ipLastRun !== "—" || (ipCfg?.running && ipNextRun !== "—")) && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--muted)] tabular-nums">
+                    {ipLastRun !== "—" && (
+                      <span>{t("settings.lastRun", { time: ipLastRun })}</span>
+                    )}
+                    {ipCfg?.running && ipNextRun !== "—" && (
+                      <span>{t("settings.nextRun", { time: ipNextRun })}</span>
+                    )}
+                  </div>
+                )}
+                {ipCfg?.lastError && (
+                  <div
+                    role="alert"
+                    className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span className="leading-snug break-words">{ipCfg.lastError}</span>
+                  </div>
+                )}
+              </div>
+            )}
+
             {ipError && (
               <div
                 role="alert"
@@ -1405,6 +1521,47 @@ export function SettingsPage({
                     />
                   </label>
                 </div>
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] grid grid-cols-1 sm:grid-cols-3 gap-3 text-[12px] text-[var(--text-secondary)]">
+                  <label className="block space-y-1">
+                    <span>{t("settings.advProxyListen")}</span>
+                    <input
+                      value={advProxyListen}
+                      onChange={(e) => {
+                        setAdvProxyListen(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder="127.0.0.1:443"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)]"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.advProxyHttpListen")}</span>
+                    <input
+                      value={advProxyHttpListen}
+                      onChange={(e) => {
+                        setAdvProxyHttpListen(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder="127.0.0.1:80"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)]"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.advLoopbackIP")}</span>
+                    <input
+                      value={advLoopbackIP}
+                      onChange={(e) => {
+                        setAdvLoopbackIP(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder="127.0.0.1"
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)]"
+                    />
+                  </label>
+                </div>
                 <SettingRow
                   title={t("settings.advDnsServerTitle")}
                   description={t("settings.advDnsServerDesc")}
@@ -1504,6 +1661,9 @@ export function SettingsPage({
                           logMaxFileMBDraft: advLogMaxMB,
                           logMaxBackupsDraft: advLogBackups,
                           responseHeaderTimeoutSecDraft: advHeaderTimeout,
+                          proxyListen: advProxyListen,
+                          proxyHttpListen: advProxyHttpListen,
+                          loopbackIP: advLoopbackIP,
                           dnsServerEnabled: advDnsEnabled,
                           dnsServerListen: advDnsListen,
                           customFeedUrlsText: advFeedUrlsText,
@@ -1525,8 +1685,11 @@ export function SettingsPage({
                               preferFamily: advPreferFamily,
                               logMaxFileMB: validated.values.logMaxFileMB,
                               logMaxBackups: validated.values.logMaxBackups,
+                              proxyListen: validated.values.proxyListen,
+                              proxyHttpListen: validated.values.proxyHttpListen,
                               proxyResponseHeaderTimeoutSec:
                                 validated.values.proxyResponseHeaderTimeoutSec,
+                              loopbackIP: validated.values.loopbackIP,
                               dnsServerEnabled: advDnsEnabled,
                               dnsServerListen: validated.values.dnsServerListen,
                             },
@@ -1540,9 +1703,12 @@ export function SettingsPage({
                             setAdvPreferFamily(result.mergedDraft.preferFamily);
                             setAdvLogMaxMB(String(result.mergedDraft.logMaxFileMB));
                             setAdvLogBackups(String(result.mergedDraft.logMaxBackups));
+                            setAdvProxyListen(result.mergedDraft.proxyListen);
+                            setAdvProxyHttpListen(result.mergedDraft.proxyHttpListen);
                             setAdvHeaderTimeout(
                               String(result.mergedDraft.proxyResponseHeaderTimeoutSec),
                             );
+                            setAdvLoopbackIP(result.mergedDraft.loopbackIP);
                             setAdvDnsEnabled(result.mergedDraft.dnsServerEnabled);
                             setAdvDnsListen(result.mergedDraft.dnsServerListen);
                             setAdvConflictFields(result.conflictingFields);
@@ -1550,6 +1716,9 @@ export function SettingsPage({
                           } else if (result?.status === "saved") {
                             setAdvBaseVersion(result.version);
                             setAdvBaseValues(result.values);
+                            setAdvProxyListen(result.values.proxyListen);
+                            setAdvProxyHttpListen(result.values.proxyHttpListen);
+                            setAdvLoopbackIP(result.values.loopbackIP);
                             setAdvConflictFields([]);
                             setAdvDirty(false);
                           } else {
@@ -1678,6 +1847,76 @@ export function SettingsPage({
               <Badge tone="primary">{t("settings.licenseLabel")}: MITNC-1.0</Badge>
             </div>
           </div>
+          {serviceStatus && (
+            <div className="border-t border-[var(--divider)] bg-[var(--surface-subtle)] px-5 py-3 space-y-2.5">
+              <button
+                type="button"
+                aria-expanded={enginePanelOpen}
+                onClick={() => setEnginePanelOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text)] cursor-pointer"
+              >
+                {enginePanelOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                {t("settings.enginePanelToggle")}
+              </button>
+              {enginePanelOpen && (
+                <div className="space-y-2.5 select-text">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
+                      <Badge tone={serviceStatus.coreRunning ? "success" : "warn"} dot>
+                        {serviceStatus.coreRunning
+                          ? t("settings.engineStatusRunning")
+                          : t("settings.engineStatusStopped")}
+                      </Badge>
+                      <span className="font-mono">
+                        {t("settings.enginePid", { pid: serviceStatus.pid })}
+                      </span>
+                      {typeof serviceStatus.corePid === "number" && (
+                        <span className="font-mono">
+                          {t("settings.engineCorePid", { pid: serviceStatus.corePid })}
+                        </span>
+                      )}
+                      <span>
+                        {t("settings.engineRestarts", { count: serviceStatus.restartCount })}
+                      </span>
+                    </div>
+                    {onRestartCore && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<RotateCw className="w-3.5 h-3.5" />}
+                        loading={restartingCore}
+                        onClick={async () => {
+                          setRestartingCore(true);
+                          try {
+                            await onRestartCore();
+                          } catch {
+                            // error toast already shown by controller
+                          } finally {
+                            setRestartingCore(false);
+                          }
+                        }}
+                      >
+                        {t("settings.engineRestartCore")}
+                      </Button>
+                    )}
+                  </div>
+                  {serviceStatus.lastError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[var(--warn-soft)] text-[var(--warn)] text-[12px] flex items-start gap-2 select-text"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span className="leading-snug break-words">{serviceStatus.lastError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {snapshot.info?.paths && (
             <div className="border-t border-[var(--divider)] bg-[var(--surface-subtle)] px-5 py-3 space-y-2">
               <button

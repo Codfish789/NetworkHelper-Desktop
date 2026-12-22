@@ -124,8 +124,35 @@ function isLoopbackHost(host: string): boolean {
 }
 
 /**
+ * Returns true when `raw` is strictly a loopback IPv4 (`127.0.0.0/8`) or IPv6 (`::1`) address
+ * (no hostnames, ports, CIDR prefixes, or non-loopback addresses).
+ */
+export function isValidLoopbackIP(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed) || trimmed.includes("/") || trimmed.includes("%")) {
+    return false;
+  }
+  if (trimmed.includes(":")) {
+    const groups = parseStrictIPv6(trimmed);
+    if (!groups) return false;
+    return (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0 &&
+      groups[6] === 0 &&
+      groups[7] === 1
+    );
+  }
+  const v4 = parseStrictIPv4(trimmed);
+  return v4 !== null && v4[0] === 127;
+}
+
+/**
  * Returns true when `raw` is a valid loopback `host:port` (or `[::1]:port`) listen address
- * with port 1..65535, matching Core's `dnsServer.listen` constraint.
+ * with port 1..65535, matching Core's `dnsServer.listen` / `proxy.listen` constraint.
  */
 export function isValidLoopbackListen(raw: string): boolean {
   const trimmed = raw.trim();
@@ -147,6 +174,40 @@ export function isValidLoopbackListen(raw: string): boolean {
   if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
   const port = Number(portStr);
   return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Returns true when `raw` is `"off"` (case-insensitive) or a valid loopback `host:port` address.
+ */
+export function isValidLoopbackListenOrOff(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.toLowerCase() === "off") return true;
+  return isValidLoopbackListen(trimmed);
+}
+
+/**
+ * Normalizes a loopback `host:port` string to detect canonical collisions (e.g. `[::1]:443` vs `[0:0:0:0:0:0:0:1]:443`).
+ */
+function canonicalLoopbackListenKey(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]:");
+    if (closeIdx > 1) {
+      const host = trimmed.slice(1, closeIdx);
+      const port = trimmed.slice(closeIdx + 2);
+      if (parseStrictIPv6(host)) {
+        return `[::1]:${port}`;
+      }
+    }
+  }
+  return trimmed;
+}
+
+export function doLoopbackListenAddrsCollide(a: string, b: string): boolean {
+  const normA = canonicalLoopbackListenKey(a);
+  const normB = canonicalLoopbackListenKey(b);
+  if (!normA || !normB || normA === "off" || normB === "off") return false;
+  return normA === normB;
 }
 
 /**
@@ -442,6 +503,10 @@ export type AdvancedValidationErrorKey =
   | "settings.validationLogMaxFileMBRange"
   | "settings.validationLogMaxBackupsRange"
   | "settings.validationResponseHeaderTimeoutRange"
+  | "settings.validationProxyListen"
+  | "settings.validationProxyHttpListen"
+  | "settings.validationProxyListenCollision"
+  | "settings.validationLoopbackIP"
   | "settings.validationDnsServerListen"
   | "settings.validationCustomFeedUrls";
 
@@ -449,6 +514,9 @@ export function validateAdvancedSettingsDraft(input: {
   logMaxFileMBDraft: string;
   logMaxBackupsDraft: string;
   responseHeaderTimeoutSecDraft: string;
+  proxyListen?: string;
+  proxyHttpListen?: string;
+  loopbackIP?: string;
   dnsServerEnabled: boolean;
   dnsServerListen: string;
   customFeedUrlsText: string;
@@ -457,6 +525,9 @@ export function validateAdvancedSettingsDraft(input: {
     logMaxFileMB: number;
     logMaxBackups: number;
     proxyResponseHeaderTimeoutSec: number;
+    proxyListen: string;
+    proxyHttpListen: string;
+    loopbackIP: string;
     dnsServerListen: string;
     customFeedUrls: string[];
   },
@@ -482,6 +553,25 @@ export function validateAdvancedSettingsDraft(input: {
   ) {
     return { ok: false, errorKey: "settings.validationResponseHeaderTimeoutRange" };
   }
+  const proxyListen =
+    input.proxyListen === undefined ? "127.0.0.1:443" : input.proxyListen.trim();
+  if (!isValidLoopbackListen(proxyListen)) {
+    return { ok: false, errorKey: "settings.validationProxyListen" };
+  }
+  const rawProxyHttpListen =
+    input.proxyHttpListen === undefined ? "127.0.0.1:80" : input.proxyHttpListen.trim();
+  if (!isValidLoopbackListenOrOff(rawProxyHttpListen)) {
+    return { ok: false, errorKey: "settings.validationProxyHttpListen" };
+  }
+  const proxyHttpListen =
+    rawProxyHttpListen.toLowerCase() === "off" ? "off" : rawProxyHttpListen;
+  if (doLoopbackListenAddrsCollide(proxyListen, proxyHttpListen)) {
+    return { ok: false, errorKey: "settings.validationProxyListenCollision" };
+  }
+  const loopbackIP = input.loopbackIP === undefined ? "127.0.0.1" : input.loopbackIP.trim();
+  if (!isValidLoopbackIP(loopbackIP)) {
+    return { ok: false, errorKey: "settings.validationLoopbackIP" };
+  }
   const dnsServerListen = input.dnsServerListen.trim();
   if (input.dnsServerEnabled) {
     if (!isValidLoopbackListen(dnsServerListen)) {
@@ -505,6 +595,9 @@ export function validateAdvancedSettingsDraft(input: {
       logMaxFileMB,
       logMaxBackups,
       proxyResponseHeaderTimeoutSec,
+      proxyListen,
+      proxyHttpListen,
+      loopbackIP,
       dnsServerListen: dnsServerListen || "127.0.0.1:53",
       customFeedUrls,
     },

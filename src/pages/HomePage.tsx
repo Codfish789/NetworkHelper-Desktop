@@ -266,7 +266,7 @@ export function HomePage({
   const rules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
   const safeBackups = Array.isArray(backups) ? backups : [];
   const isActivated = snapshot.hosts.entryCount > 0;
-  const isWorking = activeJob?.kind === "preview" || activeJob?.kind === "apply";
+  const isWorking = activeJob?.kind === "apply";
   const hasActiveJob = Boolean(activeJob);
   const proxyLockedOn = snapshot.modes.sniGuard && snapshot.proxy.running;
 

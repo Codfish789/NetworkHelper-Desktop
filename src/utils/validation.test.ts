@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  doLoopbackListenAddrsCollide,
   formatShortTime,
   formatThroughput,
   isRoutablePublicIP,
   isValidHostsDomain,
   isValidHostsIP,
+  isValidLoopbackIP,
   isValidLoopbackListen,
+  isValidLoopbackListenOrOff,
   isValidSubscriptionInterval,
   parseClampedInt,
   parseStrictInteger,
@@ -285,6 +288,9 @@ describe("validation helpers", () => {
       logMaxFileMBDraft: "10",
       logMaxBackupsDraft: "5",
       responseHeaderTimeoutSecDraft: "120",
+      proxyListen: "127.0.0.1:443",
+      proxyHttpListen: "127.0.0.1:80",
+      loopbackIP: "127.0.0.1",
       dnsServerEnabled: true,
       dnsServerListen: "127.0.0.1:5353",
       customFeedUrlsText: "https://example.com/ips.txt\nhttps://cdn.example.org/v4.txt",
@@ -295,6 +301,30 @@ describe("validation helpers", () => {
         logMaxFileMB: 10,
         logMaxBackups: 5,
         proxyResponseHeaderTimeoutSec: 120,
+        proxyListen: "127.0.0.1:443",
+        proxyHttpListen: "127.0.0.1:80",
+        loopbackIP: "127.0.0.1",
+        dnsServerListen: "127.0.0.1:5353",
+        customFeedUrls: ["https://example.com/ips.txt", "https://cdn.example.org/v4.txt"],
+      },
+    });
+    // proxyHttpListen accepts "off" (case-insensitive normalized to "off") and IPv6 loopback values pass
+    expect(
+      validateAdvancedSettingsDraft({
+        ...validAdv,
+        proxyListen: "[::1]:8443",
+        proxyHttpListen: "OFF",
+        loopbackIP: "::1",
+      }),
+    ).toEqual({
+      ok: true,
+      values: {
+        logMaxFileMB: 10,
+        logMaxBackups: 5,
+        proxyResponseHeaderTimeoutSec: 120,
+        proxyListen: "[::1]:8443",
+        proxyHttpListen: "off",
+        loopbackIP: "::1",
         dnsServerListen: "127.0.0.1:5353",
         customFeedUrls: ["https://example.com/ips.txt", "https://cdn.example.org/v4.txt"],
       },
@@ -314,6 +344,49 @@ describe("validation helpers", () => {
     expect(
       validateAdvancedSettingsDraft({ ...validAdv, responseHeaderTimeoutSecDraft: "3601" }),
     ).toEqual({ ok: false, errorKey: "settings.validationResponseHeaderTimeoutRange" });
+    // Strict loopback checks reject non-loopback proxyListen, proxyHttpListen, and loopbackIP
+    for (const badListen of ["0.0.0.0:443", "192.168.1.10:443", "off", "127.0.0.1", ""]) {
+      expect(validateAdvancedSettingsDraft({ ...validAdv, proxyListen: badListen })).toEqual({
+        ok: false,
+        errorKey: "settings.validationProxyListen",
+      });
+    }
+    for (const badHttpListen of ["0.0.0.0:80", "10.0.0.1:8080", "127.0.0.1:0", ""]) {
+      expect(
+        validateAdvancedSettingsDraft({ ...validAdv, proxyHttpListen: badHttpListen }),
+      ).toEqual({
+        ok: false,
+        errorKey: "settings.validationProxyHttpListen",
+      });
+    }
+    expect(
+      validateAdvancedSettingsDraft({
+        ...validAdv,
+        proxyListen: "127.0.0.1:8443",
+        proxyHttpListen: "127.0.0.1:8443",
+      }),
+    ).toEqual({
+      ok: false,
+      errorKey: "settings.validationProxyListenCollision",
+    });
+    for (const badLoopback of ["0.0.0.0", "192.168.1.1", "1.1.1.1", "localhost", "127.0.0.1:443", "127.0.0.0/8", "::", "fe80::1", ""]) {
+      expect(validateAdvancedSettingsDraft({ ...validAdv, loopbackIP: badLoopback })).toEqual({
+        ok: false,
+        errorKey: "settings.validationLoopbackIP",
+      });
+    }
+    expect(isValidLoopbackIP("127.0.0.1")).toBe(true);
+    expect(isValidLoopbackIP("127.0.0.53")).toBe(true);
+    expect(isValidLoopbackIP("::1")).toBe(true);
+    expect(isValidLoopbackIP("0:0:0:0:0:0:0:1")).toBe(true);
+    expect(isValidLoopbackIP("192.168.1.1")).toBe(false);
+    expect(isValidLoopbackIP("localhost")).toBe(false);
+    expect(isValidLoopbackListenOrOff("off")).toBe(true);
+    expect(isValidLoopbackListenOrOff("OFF")).toBe(true);
+    expect(isValidLoopbackListenOrOff("127.0.0.1:8080")).toBe(true);
+    expect(isValidLoopbackListenOrOff("0.0.0.0:8080")).toBe(false);
+    expect(doLoopbackListenAddrsCollide("[::1]:443", "[0:0:0:0:0:0:0:1]:443")).toBe(true);
+    expect(doLoopbackListenAddrsCollide("127.0.0.1:443", "off")).toBe(false);
     expect(validateAdvancedSettingsDraft({ ...validAdv, dnsServerListen: "0.0.0.0:53" })).toEqual({
       ok: false,
       errorKey: "settings.validationDnsServerListen",

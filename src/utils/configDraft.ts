@@ -35,7 +35,10 @@ export interface AdvancedSettingsValues {
   preferFamily: PreferFamily;
   logMaxFileMB: number;
   logMaxBackups: number;
+  proxyListen: string;
+  proxyHttpListen: string;
   proxyResponseHeaderTimeoutSec: number;
+  loopbackIP: string;
   dnsServerEnabled: boolean;
   dnsServerListen: string;
 }
@@ -180,6 +183,7 @@ export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSetting
   const cfgProbe = asRecord(snapshot.config?.probe);
   const cfgLog = asRecord(snapshot.config?.logging);
   const cfgProxy = asRecord(snapshot.config?.proxy);
+  const cfgHosts = asRecord(snapshot.config?.hosts);
   const cfgDns = asRecord(snapshot.config?.dnsServer);
   const rawFeeds = Array.isArray(cfgIp?.customFeedUrls)
     ? cfgIp.customFeedUrls
@@ -206,11 +210,23 @@ export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSetting
       typeof cfgLog?.maxBackups === "number" && cfgLog.maxBackups >= 1
         ? cfgLog.maxBackups
         : (snapshot.logging?.maxBackups ?? 5),
+    proxyListen:
+      typeof cfgProxy?.listen === "string" && cfgProxy.listen.trim()
+        ? cfgProxy.listen.trim()
+        : snapshot.proxy.listen?.trim() || "127.0.0.1:443",
+    proxyHttpListen:
+      typeof cfgProxy?.httpListen === "string" && cfgProxy.httpListen.trim()
+        ? cfgProxy.httpListen.trim()
+        : snapshot.proxy.httpListen?.trim() || "127.0.0.1:80",
     proxyResponseHeaderTimeoutSec:
       typeof cfgProxy?.responseHeaderTimeoutSec === "number" &&
       cfgProxy.responseHeaderTimeoutSec >= 0
         ? cfgProxy.responseHeaderTimeoutSec
         : 120,
+    loopbackIP:
+      typeof cfgHosts?.loopbackIP === "string" && cfgHosts.loopbackIP.trim()
+        ? cfgHosts.loopbackIP.trim()
+        : snapshot.hosts.loopbackIP?.trim() || "127.0.0.1",
     dnsServerEnabled:
       typeof cfgDns?.enabled === "boolean"
         ? cfgDns.enabled
@@ -369,9 +385,12 @@ export function buildAdvancedPatch(
   if (diff.preferFamily !== undefined) patch.preferFamily = diff.preferFamily;
   if (diff.logMaxFileMB !== undefined) patch.logMaxFileMB = diff.logMaxFileMB;
   if (diff.logMaxBackups !== undefined) patch.logMaxBackups = diff.logMaxBackups;
+  if (diff.proxyListen !== undefined) patch.proxyListen = diff.proxyListen;
+  if (diff.proxyHttpListen !== undefined) patch.proxyHttpListen = diff.proxyHttpListen;
   if (diff.proxyResponseHeaderTimeoutSec !== undefined) {
     patch.proxyResponseHeaderTimeoutSec = diff.proxyResponseHeaderTimeoutSec;
   }
+  if (diff.loopbackIP !== undefined) patch.loopbackIP = diff.loopbackIP;
   const ipInner: Record<string, unknown> = {};
   if (diff.refreshCloudflarePool !== undefined) {
     ipInner.refreshCloudflarePool = diff.refreshCloudflarePool;

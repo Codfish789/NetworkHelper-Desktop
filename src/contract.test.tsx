@@ -145,7 +145,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(document.documentElement.lang).toBe("zh-CN");
   });
 
-  it("opens PreviewApplyModal on unwrapped ApplyPlan, streams log.entry, renders direct ResolverNodeResult[], and surfaces tray-error", async () => {
+  it("ignores legacy preview events without opening modals, streams log.entry, renders direct ResolverNodeResult[], and surfaces tray-error", async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -153,7 +153,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
     });
 
-    // Unwrapped ApplyPlan directly in job.report
+    // Legacy preview job completions must not open any removed Preview modal
     act(() => {
       emitTauri("core-event", {
         type: "job.completed",
@@ -184,10 +184,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
 
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("Review Changes")).toBeInTheDocument();
-    expect(within(dialog).getByText("github.com")).toBeInTheDocument();
-    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     // Direct ResolverNodeResult[] array + live `log.entry` SSE
     act(() => {
@@ -558,78 +555,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
     expect(await screen.findByText(/hosts file is read-only/)).toBeInTheDocument();
-
-    // If a preview event is explicitly emitted, PreviewApplyModal still supports 0-diff loopback & empty states
-    act(() => {
-      emitTauri("core-event", {
-        type: "job.completed",
-        payload: {
-          jobId: "preview-job-1",
-          kind: "preview",
-          source: "desktop",
-          status: "completed",
-          seq: 12,
-          done: 1,
-          total: 1,
-          startedAt: "2026-12-05T00:00:02Z",
-          updatedAt: "2026-12-05T00:00:02Z",
-          report: {
-            planId: "plan-loopback-refresh",
-            createdAt: "2026-12-05T00:00:02Z",
-            expiresAt: "2026-12-05T00:05:02Z",
-            mode: "loopback",
-            configVersion: 12,
-            rulesVersion: 8,
-            hostsDigest: "sha256:loop",
-            consumed: false,
-            entries: [{ domain: "github.com", ip: "127.0.0.1", ruleId: "github-core" }],
-            changes: [{ action: "unchanged", domain: "github.com", oldIp: "127.0.0.1", newIp: "127.0.0.1" }],
-            results: [{ ruleId: "github-core", ruleName: "GitHub", group: "Developer", status: "ok", durationMs: 12, measuredAt: "2026-12-05T00:00:02Z" }],
-            summary: { added: 0, replaced: 0, removed: 0, unchanged: 1 },
-          },
-        },
-      });
-    });
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/optimized upstream edge IPs/i)).toBeInTheDocument();
-    const applyBtn = within(dialog).getByRole("button", { name: "Apply Changes" });
-    expect(applyBtn).toBeEnabled();
-    await user.click(applyBtn);
-
-    // Empty entries plan disables Apply Changes with dedicated no-candidates message
-    act(() => {
-      emitTauri("core-event", {
-        type: "job.completed",
-        payload: {
-          jobId: "empty-job-2",
-          kind: "preview",
-          source: "desktop",
-          status: "completed",
-          seq: 13,
-          done: 0,
-          total: 0,
-          startedAt: "2026-12-05T00:00:00Z",
-          updatedAt: "2026-12-05T00:00:00Z",
-          report: {
-            planId: "plan-empty",
-            createdAt: "2026-12-05T00:00:00Z",
-            expiresAt: "2026-12-05T00:05:00Z",
-            mode: "direct",
-            configVersion: 12,
-            rulesVersion: 8,
-            hostsDigest: "sha256:empty",
-            consumed: false,
-            entries: [],
-            changes: [],
-            results: [],
-            summary: { added: 0, replaced: 0, removed: 0, unchanged: 0 },
-          },
-        },
-      });
-    });
-    const emptyDialog = await screen.findByRole("dialog");
-    expect(within(emptyDialog).getByText(/No enabled rules or reachable candidates/i)).toBeInTheDocument();
-    expect(within(emptyDialog).getByRole("button", { name: "Apply Changes" })).toBeDisabled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("guards Subscription Sync & Apply Now and tray-cert-required with HTTPS cert prompt, and surfaces cloudflareRefresh lastError", async () => {
@@ -1830,8 +1756,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.7.2",
-            latestVersion: "1.7.2",
+            currentVersion: "1.7.3",
+            latestVersion: "1.7.3",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1853,7 +1779,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.7.2")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.7.3")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -2586,44 +2512,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Stop" }));
     expect(await screen.findByText(/Applied with warnings:.*state persistence warning/i)).toBeInTheDocument();
 
-    // 4. Preview commit with hostsCommitted=true, partialSuccess=true, success=false -> warning toast & closes dialog
-    act(() => {
-      emitTauri("core-event", {
-        type: "job.completed",
-        payload: {
-          jobId: "preview-partial-1",
-          kind: "preview",
-          source: "desktop",
-          status: "completed",
-          seq: 40,
-          done: 1,
-          total: 1,
-          startedAt: "2026-12-12T00:00:00Z",
-          updatedAt: "2026-12-12T00:00:01Z",
-          report: {
-            planId: "plan-partial-1",
-            createdAt: "2026-12-12T00:00:01Z",
-            expiresAt: "2026-12-12T00:05:01Z",
-            mode: "direct",
-            configVersion: 12,
-            rulesVersion: 8,
-            hostsDigest: "sha256:p1",
-            consumed: false,
-            entries: [{ domain: "github.com", ip: "140.82.121.4", ruleId: "github-core" }],
-            changes: [{ action: "add", domain: "github.com", newIp: "140.82.121.4" }],
-            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
-          },
-        },
-      });
-    });
-    const previewDialog = await screen.findByRole("dialog");
-    await user.click(within(previewDialog).getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findByText(/Applied with warnings:.*preview dns flush failed/i)).toBeInTheDocument();
-    await waitFor(() => {
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    });
-
-    // 5. Async apply job completing with hostsCommitted=true, partialSuccess=true, success=false -> warning toast!
+    // 4. Async apply job completing with hostsCommitted=true, partialSuccess=true, success=false -> warning toast!
     act(() => {
       emitTauri("core-event", {
         type: "job.completed",
@@ -3085,12 +2974,13 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Preview Changes" })).not.toBeInTheDocument();
 
+    // Direct apply returning a >50% drop-protection warning prompts with a Force Apply confirmation dialog
     act(() => {
       emitTauri("core-event", {
         type: "job.completed",
         payload: {
-          jobId: "prev-1",
-          kind: "preview",
+          jobId: "apply-drop-1",
+          kind: "apply",
           source: "desktop",
           status: "completed",
           seq: 2,
@@ -3099,19 +2989,11 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           startedAt: "2026-12-10T00:00:00Z",
           updatedAt: "2026-12-10T00:00:01Z",
           report: {
-            planId: "plan-skip-1",
-            createdAt: "2026-12-10T00:00:01Z",
-            expiresAt: "2026-12-10T00:05:01Z",
-            mode: "ip",
-            modes: snap.modes,
-            configVersion: 12,
-            rulesVersion: 8,
-            hostsDigest: "sha256:x",
-            consumed: false,
-            entries: [],
-            changes: [{ action: "add", domain: "github.com", newIp: "140.82.121.4" }],
-            results: [],
-            summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 },
+            action: "apply",
+            success: true,
+            hostsCommitted: true,
+            partialSuccess: true,
+            entryCount: 1,
             skippedNoCandidate: 1,
             skippedRules: ["discord-voice"],
             warnings: ["Candidate count dropped >50%; pass force=true to apply."],
@@ -3120,12 +3002,18 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
 
-    const previewDialog = await screen.findByRole("dialog");
-    expect(within(previewDialog).getByText(/1 rule\(s\) skipped/i)).toBeInTheDocument();
-    expect(within(previewDialog).getByText("discord-voice")).toBeInTheDocument();
-    expect(within(previewDialog).getByText(/dropped >50%/i)).toBeInTheDocument();
-    expect(within(previewDialog).getByRole("button", { name: "Force Apply" })).toBeInTheDocument();
-    await user.keyboard("{Escape}");
+    const forceDialog = await screen.findByRole("dialog");
+    expect(within(forceDialog).getByText("Force apply hosts changes?")).toBeInTheDocument();
+    expect(within(forceDialog).getByText(/dropped >50%/i)).toBeInTheDocument();
+    await user.click(within(forceDialog).getByRole("button", { name: "Force Apply" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_start_apply", {
+        fresh: true,
+        withSpeed: false,
+        ruleIds: undefined,
+        force: true,
+      });
+    });
 
     // Rules reset & Subscriptions contract
     await user.click(screen.getByRole("button", { name: "Rules" }));
@@ -3390,4 +3278,168 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
     expect(await screen.findByText("Background")).toBeInTheDocument();
   });
+
+  it("forwards Force sync in Sync All, wires Speed Test runtime Start/Stop + telemetry, enforces loopback Advanced settings, and exposes Background Engine Restart Core safely", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.scheduler.lastError = "scheduler probe timeout";
+    snap.ipAutoUpdate = {
+      ...snap.ipAutoUpdate!,
+      lastAttemptAt: "2026-12-10T08:00:00Z",
+      nextAttemptAt: "2026-12-10T14:00:00Z",
+      lastError: "custom feed 502",
+    };
+    snap.speedTestSchedule = {
+      ...snap.speedTestSchedule!,
+      running: true,
+    };
+    let svcStatus = {
+      pid: 4210,
+      coreRunning: true,
+      corePid: 5396,
+      restartCount: 1,
+      lastError: "previous crash recovered",
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "core_sync_all_subscriptions":
+          return [];
+        case "core_speed_test_action":
+          if (args?.action === "stop" && snap.speedTestSchedule) {
+            snap.speedTestSchedule.running = false;
+          } else if (args?.action === "start" && snap.speedTestSchedule) {
+            snap.speedTestSchedule.running = true;
+          }
+          return structuredClone(snap.speedTestSchedule);
+        case "core_patch_config": {
+          const patch = (args?.patch ?? {}) as Record<string, unknown>;
+          if (typeof patch.proxyListen === "string") {
+            snap.proxy.listen = patch.proxyListen;
+            (snap.config.proxy as Record<string, unknown>).listen = patch.proxyListen;
+          }
+          if (typeof patch.proxyHttpListen === "string") {
+            snap.proxy.httpListen = patch.proxyHttpListen;
+            (snap.config.proxy as Record<string, unknown>).httpListen = patch.proxyHttpListen;
+          }
+          if (typeof patch.loopbackIP === "string") {
+            snap.hosts.loopbackIP = patch.loopbackIP;
+          }
+          snap.configVersion += 1;
+          return { version: snap.configVersion };
+        }
+        case "engine_service_status":
+          return { ...svcStatus };
+        case "engine_restart_core":
+          svcStatus = {
+            pid: 4210,
+            coreRunning: true,
+            corePid: 6888,
+            restartCount: 2,
+            lastError: "",
+          };
+          return { ...svcStatus };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Home" })).toBeInTheDocument();
+
+    // 1. Subscriptions Sync All forwards force: false when unchecked and force: true when Force sync is checked
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    await user.click(screen.getByRole("button", { name: "Sync All" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_sync_all_subscriptions", {
+        force: false,
+        apply: false,
+      });
+    });
+
+    await user.click(screen.getByRole("checkbox", { name: /Force sync/i }));
+    await user.click(screen.getByRole("button", { name: "Sync All" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_sync_all_subscriptions", {
+        force: true,
+        apply: false,
+      });
+    });
+
+    // 2. Settings: Scheduler & Edge IP Auto-Update surface lastError, and Scheduled Speed Test runtime Stop/Start works
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByText("scheduler probe timeout")).toBeInTheDocument();
+    expect(screen.getByText("custom feed 502")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Scheduled Speed Test Stop" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_speed_test_action", { action: "stop" });
+    });
+    await user.click(await screen.findByRole("button", { name: "Scheduled Speed Test Start" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_speed_test_action", { action: "start" });
+    });
+
+    // 3. Settings Advanced: rejects non-loopback proxyListen and saves valid loopback + "off"
+    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    const proxyListenInput = screen.getByLabelText("Proxy HTTPS listen (loopback)");
+    const proxyHttpInput = screen.getByLabelText("Proxy HTTP listen (loopback or off)");
+    const loopbackIpInput = screen.getByLabelText("Hosts loopback IP");
+
+    await user.clear(proxyListenInput);
+    await user.type(proxyListenInput, "0.0.0.0:443");
+    const saveBtns = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveBtns[saveBtns.length - 1]);
+    expect(screen.getByText(/must be a valid loopback host:port/i)).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("core_patch_config", expect.anything());
+
+    await user.clear(proxyListenInput);
+    await user.type(proxyListenInput, "127.0.0.1:8443");
+    await user.clear(proxyHttpInput);
+    await user.type(proxyHttpInput, "off");
+    await user.clear(loopbackIpInput);
+    await user.type(loopbackIpInput, "127.0.0.2");
+    await user.click(saveBtns[saveBtns.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: {
+          expectedVersion: 12,
+          proxyListen: "127.0.0.1:8443",
+          proxyHttpListen: "off",
+          loopbackIP: "127.0.0.2",
+        },
+      });
+    });
+
+    // 4. Settings About -> Background Engine collapsible panel shows PID/restarts/lastError and triggers engine_restart_core
+    const engineToggle = await screen.findByRole("button", { name: "Background Engine" });
+    await user.click(engineToggle);
+    expect(screen.getByText("Engine PID: 4210")).toBeInTheDocument();
+    expect(screen.getByText("Core PID: 5396")).toBeInTheDocument();
+    expect(screen.getByText("Restarts: 1")).toBeInTheDocument();
+    expect(screen.getByText("previous crash recovered")).toBeInTheDocument();
+
+    // Verify zero forbidden service/core install copy even with Background Engine expanded
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Restart Core" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("engine_restart_core", undefined);
+      expect(screen.getByText("Core PID: 6888")).toBeInTheDocument();
+      expect(screen.getByText("Restarts: 2")).toBeInTheDocument();
+    });
+  }, 15_000);
 });

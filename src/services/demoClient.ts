@@ -1,5 +1,4 @@
 import type {
-  ApplyPlan,
   AuditEntry,
   CoreSnapshot,
   DNSResolveResponse,
@@ -58,42 +57,6 @@ export function applyDemoOptimization(s: CoreSnapshot): CoreSnapshot {
       entries: DEMO_HOST_ENTRIES,
     },
     lastAppliedAt: new Date().toISOString(),
-  };
-}
-
-export function buildDemoPreviewPlan(s: CoreSnapshot): ApplyPlan {
-  const now = Date.now();
-  const existingMap = new Map(s.hosts.entries.map((e) => [e.domain, e.ip]));
-  const changes = DEMO_HOST_ENTRIES.map((entry) => {
-    const oldIp = existingMap.get(entry.domain);
-    if (!oldIp) return { action: "add" as const, domain: entry.domain, newIp: entry.ip, ruleId: entry.ruleId };
-    if (oldIp !== entry.ip) {
-      return { action: "replace" as const, domain: entry.domain, oldIp, newIp: entry.ip, ruleId: entry.ruleId };
-    }
-    return { action: "unchanged" as const, domain: entry.domain, oldIp, newIp: entry.ip, ruleId: entry.ruleId };
-  });
-  return {
-    planId: `demo-plan-${now.toString(16)}`,
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + 5 * 60 * 1000).toISOString(),
-    mode: s.hosts.mode,
-    modes: s.modes,
-    configVersion: s.configVersion,
-    rulesVersion: s.rulesVersion,
-    hostsDigest: s.hosts.digest,
-    consumed: false,
-    entries: DEMO_HOST_ENTRIES,
-    changes,
-    results: s.lastResults ?? [],
-    summary: {
-      added: changes.filter((c) => c.action === "add").length,
-      replaced: changes.filter((c) => c.action === "replace").length,
-      removed: 0,
-      unchanged: changes.filter((c) => c.action === "unchanged").length,
-    },
-    skippedNoCandidate: 0,
-    skippedRules: [],
-    warnings: [],
   };
 }
 
@@ -310,12 +273,31 @@ export function applyDemoAdvanced(s: CoreSnapshot, next: AdvancedSettingsValues)
       },
       proxy: {
         ...((s.config?.proxy as Record<string, unknown> | undefined) ?? {}),
+        listen: next.proxyListen,
+        httpListen: next.proxyHttpListen,
         responseHeaderTimeoutSec: next.proxyResponseHeaderTimeoutSec,
+      },
+      hosts: {
+        ...((s.config?.hosts as Record<string, unknown> | undefined) ?? {}),
+        loopbackIP: next.loopbackIP,
       },
       dnsServer: {
         enabled: next.dnsServerEnabled,
         listen: next.dnsServerListen,
       },
+    },
+    hosts: {
+      ...s.hosts,
+      loopbackIP: next.loopbackIP,
+    },
+    proxy: {
+      ...s.proxy,
+      listen: next.proxyListen,
+      httpListen: next.proxyHttpListen,
+      restartRequired:
+        s.proxy.restartRequired ||
+        (s.proxy.running &&
+          (s.proxy.listen !== next.proxyListen || s.proxy.httpListen !== next.proxyHttpListen)),
     },
     scheduler: { ...s.scheduler, refreshOnStartup: next.refreshOnStartup },
     ipAutoUpdate: s.ipAutoUpdate

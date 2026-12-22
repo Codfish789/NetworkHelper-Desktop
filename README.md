@@ -36,7 +36,7 @@
 
 `NetworkHelper-Desktop` provides a focused 5-page desktop interface:
 
-- **Home**: Switch Operating Modes, trigger direct **Start / Update / Stop** or click **Preview Changes** for Preview-then-Commit diffs before applying, inspect **Active Mappings**, edit the system hosts file in the **Manual Hosts Editor**, and restore from **Backup History**.
+- **Home**: Switch Operating Modes, trigger direct **Start / Update / Stop**, inspect **Active Mappings**, edit the system hosts file in the **Manual Hosts Editor**, and restore from **Backup History**.
 - **Rules**: Manage collapsible built-in and custom rule groups (including per-rule and built-in resets) as well as remote cloud rule subscriptions (with dry-run diffs and SHA-256 / Ed25519 verification).
 - **Proxy**: Control the local SNI Guard proxy, manage or export the HTTPS Root CA certificate, inspect active upstreams and SNI cache, run DNS lookups, and inspect or refresh 6-provider CDN edge IP pools.
 - **Activity**: View **Diagnostics** (Probe Results, Health Check, Environment Checkup, DNS Resolvers), **Audit History**, **Jobs**, and filter/export **Live Logs** for both Core and Desktop.
