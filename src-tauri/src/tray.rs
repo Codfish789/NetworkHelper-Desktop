@@ -3,6 +3,7 @@ use crate::i18n::Locale;
 use crate::service_bridge::ServiceBridge;
 use reqwest::Method;
 use std::sync::{OnceLock, RwLock};
+use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -10,10 +11,127 @@ use tracing::{info, warn};
 
 pub const MAIN_TRAY_ID: &str = "main-tray";
 
+const EMBEDDED_TRAY_ICON_PNG: &[u8] = include_bytes!("../icons/32x32.png");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayBadgeStatus {
+    Active,
+    Warning,
+    Stopped,
+}
+
+impl TrayBadgeStatus {
+    pub(crate) fn badge_rgba(self) -> [u8; 4] {
+        match self {
+            TrayBadgeStatus::Active => [16, 185, 129, 255], // emerald green (#10b981)
+            TrayBadgeStatus::Warning => [245, 158, 11, 255], // amber (#f59e0b)
+            TrayBadgeStatus::Stopped => [148, 163, 184, 255], // muted gray (#94a3b8)
+        }
+    }
+}
+
+/// Composites a crisp antialiased status dot with a contrasting border ring onto the bottom-right
+/// corner of an RGBA tray icon buffer.
+pub(crate) fn composite_status_dot(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    status: TrayBadgeStatus,
+) -> Vec<u8> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width < 8 || height < 8 || expected == 0 || rgba.len() != expected {
+        return rgba.to_vec();
+    }
+
+    let mut out = rgba.to_vec();
+    let min_dim = width.min(height) as f32;
+    let radius = (min_dim * 0.21).clamp(3.0, min_dim * 0.30);
+    let border_width = (min_dim * 0.055).clamp(1.0, 2.5);
+    let outer_radius = radius + border_width;
+    let margin = (min_dim * 0.04).clamp(1.0, 3.0);
+    let cx = (width as f32 - outer_radius - margin).max(outer_radius);
+    let cy = (height as f32 - outer_radius - margin).max(outer_radius);
+
+    let fill = status.badge_rgba();
+    let ring = [15u8, 23u8, 42u8, 235u8];
+
+    let blend_pixel = |dst: &mut [u8], src: [u8; 4], coverage: f32| {
+        let sa = (src[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return;
+        }
+        let da = dst[3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
+            return;
+        }
+        for c in 0..3 {
+            let sc = src[c] as f32 / 255.0;
+            let dc = dst[c] as f32 / 255.0;
+            let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            dst[c] = (oc * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+
+    let y_start = (cy - outer_radius - 1.5).floor().max(0.0) as u32;
+    let y_end = (cy + outer_radius + 1.5).ceil().min(height as f32) as u32;
+    let x_start = (cx - outer_radius - 1.5).floor().max(0.0) as u32;
+    let x_end = (cx + outer_radius + 1.5).ceil().min(width as f32) as u32;
+
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            if dist <= outer_radius + 0.75 {
+                let outer_cov = (outer_radius + 0.5 - dist).clamp(0.0, 1.0);
+                if outer_cov > 0.0 {
+                    blend_pixel(&mut out[idx..idx + 4], ring, outer_cov);
+                }
+                let inner_cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                if inner_cov > 0.0 {
+                    blend_pixel(&mut out[idx..idx + 4], fill, inner_cov);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn base_tray_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    static BASE: OnceLock<Option<(Vec<u8>, u32, u32)>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        Image::from_bytes(EMBEDDED_TRAY_ICON_PNG)
+            .ok()
+            .map(|img| (img.rgba().to_vec(), img.width(), img.height()))
+    })
+    .clone()
+}
+
+fn build_badged_tray_icon(app: &AppHandle, status: TrayBadgeStatus) -> Option<Image<'static>> {
+    if let Some((rgba, w, h)) = base_tray_icon_rgba() {
+        let composited = composite_status_dot(&rgba, w, h, status);
+        return Some(Image::new_owned(composited, w, h));
+    }
+    app.default_window_icon().map(|icon| {
+        let composited = composite_status_dot(icon.rgba(), icon.width(), icon.height(), status);
+        Image::new_owned(composited, icon.width(), icon.height())
+    })
+}
+
 #[derive(Debug, Clone)]
 struct TrayStatusState {
     locale: Locale,
     active: bool,
+    warning: bool,
     entry_count: usize,
     effective_mode: String,
 }
@@ -23,8 +141,21 @@ impl Default for TrayStatusState {
         Self {
             locale: Locale::detect_system(),
             active: false,
+            warning: false,
             entry_count: 0,
             effective_mode: String::new(),
+        }
+    }
+}
+
+impl TrayStatusState {
+    fn badge_status(&self) -> TrayBadgeStatus {
+        if self.warning {
+            TrayBadgeStatus::Warning
+        } else if self.active && self.entry_count > 0 {
+            TrayBadgeStatus::Active
+        } else {
+            TrayBadgeStatus::Stopped
         }
     }
 }
@@ -103,6 +234,9 @@ fn apply_tray_state(app: &AppHandle, state: &TrayStatusState) -> Result<(), Stri
             .locale
             .format_tray_status(state.active, state.entry_count);
         let _ = tray.set_tooltip(Some(tooltip));
+        if let Some(icon) = build_badged_tray_icon(app, state.badge_status()) {
+            let _ = tray.set_icon(Some(icon));
+        }
     }
     Ok(())
 }
@@ -122,6 +256,7 @@ pub fn update_tray_status(
     active: bool,
     entry_count: usize,
     effective_mode: &str,
+    warning: Option<bool>,
 ) -> Result<(), String> {
     let normalized_mode = effective_mode.trim().to_ascii_lowercase();
     let snap = {
@@ -129,6 +264,9 @@ pub fn update_tray_status(
         guard.active = active && entry_count > 0;
         guard.entry_count = entry_count;
         guard.effective_mode = normalized_mode;
+        if let Some(w) = warning {
+            guard.warning = w;
+        }
         guard.clone()
     };
     apply_tray_state(app, &snap)
@@ -171,12 +309,18 @@ pub(crate) fn snapshot_requires_ca_trust(snapshot: &serde_json::Value) -> bool {
 }
 
 pub fn reset_tray_tooltip(app: &AppHandle, locale: Locale) {
-    let (active, entry_count) = {
-        let guard = tray_state().read().unwrap_or_else(|e| e.into_inner());
-        (guard.active, guard.entry_count)
+    let snap = {
+        let mut guard = tray_state().write().unwrap_or_else(|e| e.into_inner());
+        guard.warning = false;
+        guard.clone()
     };
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
-        let _ = tray.set_tooltip(Some(locale.format_tray_status(active, entry_count)));
+        let _ = tray.set_tooltip(Some(
+            locale.format_tray_status(snap.active, snap.entry_count),
+        ));
+        if let Some(icon) = build_badged_tray_icon(app, snap.badge_status()) {
+            let _ = tray.set_icon(Some(icon));
+        }
     }
 }
 
@@ -188,8 +332,15 @@ pub fn notify_tray_error(app: &AppHandle, locale: Locale, action: &str, message:
         .and_then(|w| w.is_visible().ok())
         .map(|visible| !visible)
         .unwrap_or(true);
+    {
+        let mut guard = tray_state().write().unwrap_or_else(|e| e.into_inner());
+        guard.warning = true;
+    }
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
         let _ = tray.set_tooltip(Some(locale.format_tray_error_tooltip(message)));
+        if let Some(icon) = build_badged_tray_icon(app, TrayBadgeStatus::Warning) {
+            let _ = tray.set_icon(Some(icon));
+        }
     }
     let _ = app.emit(
         "tray-error",
@@ -341,7 +492,9 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
         .menu(&menu)
         .tooltip(s.status_idle);
 
-    if let Some(icon) = app.default_window_icon() {
+    if let Some(icon) = build_badged_tray_icon(app, initial_state.badge_status()) {
+        builder = builder.icon(icon);
+    } else if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
 
@@ -526,6 +679,7 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                                         count > 0,
                                         count,
                                         cur_mode,
+                                        None,
                                     );
                                     return;
                                 }
@@ -558,6 +712,7 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                                 entry_count > 0,
                                 entry_count,
                                 eff_mode,
+                                Some(false),
                             );
                             reset_tray_tooltip(&app_handle, loc);
                             info!(mode = eff_mode, "Tray mode switched");
@@ -615,9 +770,66 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_apply_outcome_issue, snapshot_is_passthrough_sni, snapshot_requires_ca_trust,
-        snapshot_requires_ca_trust_for_sni,
+        base_tray_icon_rgba, composite_status_dot, extract_apply_outcome_issue,
+        snapshot_is_passthrough_sni, snapshot_requires_ca_trust,
+        snapshot_requires_ca_trust_for_sni, TrayBadgeStatus, TrayStatusState,
     };
+
+    #[test]
+    fn composite_status_dot_paints_distinct_active_warning_and_stopped_badges() {
+        let (base_rgba, width, height) =
+            base_tray_icon_rgba().expect("embedded 32x32 tray PNG must decode");
+        assert_eq!(width, 32);
+        assert_eq!(height, 32);
+        assert_eq!(base_rgba.len(), 32 * 32 * 4);
+
+        let active = composite_status_dot(&base_rgba, width, height, TrayBadgeStatus::Active);
+        let warning = composite_status_dot(&base_rgba, width, height, TrayBadgeStatus::Warning);
+        let stopped = composite_status_dot(&base_rgba, width, height, TrayBadgeStatus::Stopped);
+
+        assert_eq!(active.len(), base_rgba.len());
+        assert_ne!(active, base_rgba);
+        assert_ne!(active, warning);
+        assert_ne!(active, stopped);
+        assert_ne!(warning, stopped);
+
+        // Verify dot center pixel in bottom-right quadrant reflects each status color cleanly.
+        let sample_x = (width as f32 - 32.0 * 0.21 - 32.0 * 0.055 - 1.28).round() as usize;
+        let sample_y = (height as f32 - 32.0 * 0.21 - 32.0 * 0.055 - 1.28).round() as usize;
+        let idx = (sample_y * width as usize + sample_x) * 4;
+        // Emerald green: G > R and G > B
+        assert!(active[idx + 1] > active[idx] && active[idx + 1] > active[idx + 2]);
+        assert_eq!(active[idx + 3], 255);
+        // Amber: R > G > B
+        assert!(warning[idx] > warning[idx + 1] && warning[idx + 1] > warning[idx + 2]);
+        assert_eq!(warning[idx + 3], 255);
+        // Muted slate gray: B >= G >= R and balanced neutral tone
+        assert!(stopped[idx + 2] >= stopped[idx + 1] && stopped[idx + 1] >= stopped[idx]);
+        assert_eq!(stopped[idx + 3], 255);
+
+        // Top-left corner stays untouched by the bottom-right status dot.
+        assert_eq!(&active[0..4], &base_rgba[0..4]);
+
+        // Malformed / tiny buffers return unchanged without panicking.
+        let tiny = vec![1, 2, 3, 4];
+        assert_eq!(
+            composite_status_dot(&tiny, 1, 1, TrayBadgeStatus::Active),
+            tiny
+        );
+        assert_eq!(
+            composite_status_dot(&tiny, 32, 32, TrayBadgeStatus::Active),
+            tiny
+        );
+
+        // State-to-badge mapping precedence: Warning > Active > Stopped.
+        let mut st = TrayStatusState::default();
+        assert_eq!(st.badge_status(), TrayBadgeStatus::Stopped);
+        st.active = true;
+        st.entry_count = 3;
+        assert_eq!(st.badge_status(), TrayBadgeStatus::Active);
+        st.warning = true;
+        assert_eq!(st.badge_status(), TrayBadgeStatus::Warning);
+    }
 
     #[test]
     fn snapshot_requires_ca_trust_guards_untrusted_sni_guard_only_and_skips_passthrough() {

@@ -1756,8 +1756,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.8.0",
-            latestVersion: "1.8.0",
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1779,7 +1779,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.8.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.9.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -3525,8 +3525,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return {};
         case "check_desktop_update":
           return {
-            currentVersion: "1.8.0",
-            latestVersion: "1.8.0",
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -3553,6 +3553,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         active: false,
         entryCount: 0,
         effectiveMode: "combined",
+        warning: false,
       });
     });
 
@@ -3624,5 +3625,173 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("check_desktop_update", undefined);
     });
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+  }, 15_000);
+
+  it("integrates Phase-3 IPC contracts: proxyStats, diagnosticsHistory, firefoxPolicy, alertsTest, checkCoreUpdate, tray warning, and Phase-3 config patches", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.proxy.lastError = "listener degraded";
+    snap.alerts = {
+      enabled: true,
+      provider: "webhook",
+      urlConfigured: true,
+      tokenConfigured: true,
+      sentCount: 2,
+      failedCount: 0,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "already_connected", detail: "ok" };
+        case "desktop_get_preferences":
+          return {
+            autostart: false,
+            startMinimized: false,
+            closeToTray: true,
+            persistCore: false,
+            autoCheckUpdates: false,
+            desktopNotifications: true,
+            logLevel: "info",
+            onboardingCompleted: true,
+          };
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "tray_update_status":
+          return null;
+        case "core_proxy_stats":
+          return {
+            items: [
+              {
+                host: "github.com",
+                requests: 12,
+                successes: 12,
+                errors: 0,
+                caTrustErrors: 0,
+                bytesIn: 4096,
+                bytesOut: 65536,
+                avgLatencyMs: 24.5,
+                lastLatencyMs: 22.1,
+                lastSniMode: "passthrough",
+                lastUpstreamIp: "140.82.121.4",
+                lastStatus: 200,
+              },
+            ],
+            totalBytesIn: 4096,
+            totalBytesOut: 65536,
+            sniHits: { passthrough: 12 },
+          };
+        case "core_reset_proxy_stats":
+          return { reset: true };
+        case "core_diagnostics_history":
+          return {
+            points: [
+              { timestamp: "2026-12-25T08:00:00Z", avgLatencyMs: 32, avgSpeedKBps: 9000, okRules: 2, totalRules: 2 },
+              { timestamp: "2026-12-25T09:00:00Z", avgLatencyMs: 26, avgSpeedKBps: 12000, okRules: 2, totalRules: 2 },
+            ],
+          };
+        case "core_ca_firefox_policy":
+          return {
+            policyJson: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+            paths: { windows: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json" },
+            certPath: "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem",
+          };
+        case "core_alerts_test":
+          return { sent: true, provider: "webhook", statusCode: 200 };
+        case "check_core_update":
+          return {
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.1",
+            updateAvailable: true,
+            checkedAt: "2026-12-25T10:00:00Z",
+            noReleaseYet: false,
+          };
+        case "core_patch_config":
+          snap.configVersion += 1;
+          return { version: snap.configVersion };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("tray_update_status", {
+        active: false,
+        entryCount: 0,
+        effectiveMode: "combined",
+        warning: true,
+      });
+    });
+
+    // 1. Proxy -> Forward HTTP/SOCKS5 + Extra Ports + QUIC patch & Firefox Enterprise Policy fetch
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_ca_firefox_policy", undefined);
+    });
+
+    const forwardInput = screen.getByLabelText("Forward HTTP/SOCKS5 listen (loopback)");
+    await user.clear(forwardInput);
+    await user.type(forwardInput, "127.0.0.1:7890");
+    const extraPortsInput = screen.getByLabelText("Extra loopback ports (comma-separated)");
+    await user.clear(extraPortsInput);
+    await user.type(extraPortsInput, "8443");
+    await user.click(screen.getByRole("switch", { name: "Block Local UDP/443 QUIC" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({
+          proxyForwardListen: "127.0.0.1:7890",
+          proxyExtraPorts: [8443],
+          proxyBlockQuic: true,
+        }),
+      });
+    });
+
+    // 2. Activity -> Diagnostics loads core_proxy_stats & core_diagnostics_history and resets stats
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_proxy_stats", { limit: 100 });
+      expect(invokeMock).toHaveBeenCalledWith("core_diagnostics_history", { limit: 100 });
+    });
+    expect(await screen.findByText("github.com")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_reset_proxy_stats", undefined);
+    });
+
+    // 3. Settings -> Probe Tuning dualStackLoopback, Alerts masked token badge + Test Alert + Core update check
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: /Probe & Scoring Tuning/i }));
+    await user.click(screen.getByRole("switch", { name: "Dual-stack loopback (127.0.0.1 + ::1)" }));
+    const tuningSaves = screen.getAllByRole("button", { name: "Save" });
+    await user.click(tuningSaves[tuningSaves.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({
+          hosts: expect.objectContaining({ dualStackLoopback: true }),
+        }),
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Alerts & Notifications/i }));
+    expect(screen.getByText("Configured")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Send Test Alert" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_alerts_test", undefined);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Check Core" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("check_core_update", undefined);
+    });
+    expect(await screen.findByText("v1.9.1 available")).toBeInTheDocument();
   }, 15_000);
 });

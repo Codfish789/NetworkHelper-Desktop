@@ -211,6 +211,177 @@ export function doLoopbackListenAddrsCollide(a: string, b: string): boolean {
 }
 
 /**
+ * Returns true strictly for a valid custom CDN provider ID (`^[a-z0-9][a-z0-9-]{1,31}$`).
+ */
+export function isValidCustomCdnProviderId(raw: string): boolean {
+  return /^[a-z0-9][a-z0-9-]{1,31}$/.test(raw.trim());
+}
+
+/**
+ * Returns true for a globally routable public IP or public CIDR (/12..32 IPv4, /24..128 IPv6).
+ */
+export function isRoutablePublicIPOrCIDR(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /\s/.test(s)) return false;
+  if (!s.includes("/")) return isRoutablePublicIP(s);
+  const parts = s.split("/");
+  if (parts.length !== 2) return false;
+  const [addr, bitsStr] = parts;
+  if (!/^\d{1,3}$/.test(bitsStr)) return false;
+  const bits = Number(bitsStr);
+  if (addr.includes(":")) {
+    if (!Number.isInteger(bits) || bits < 24 || bits > 128) return false;
+    const v6 = parseStrictIPv6(addr);
+    return v6 ? isRoutablePublicIPv6(v6) : false;
+  }
+  if (!Number.isInteger(bits) || bits < 12 || bits > 32) return false;
+  const v4 = parseStrictIPv4(addr);
+  return v4 ? isRoutablePublicIPv4(v4) : false;
+}
+
+export const PROXY_MAX_EXTRA_PORTS = 8;
+
+/**
+ * Extracts a numeric port (1..65535) from a `host:port` or `[::1]:port` listen string, or null.
+ */
+export function extractListenPort(addr?: string): number | null {
+  const trimmed = (addr ?? "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "off") return null;
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx < 0) return null;
+  const portStr = trimmed.slice(colonIdx + 1);
+  if (!/^[1-9]\d{0,4}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+/**
+ * Parses a comma/whitespace-separated list of loopback extra proxy ports (1..65535, max 8, unique).
+ */
+export function parseProxyExtraPorts(
+  raw: string,
+  reservedPorts: number[] = [],
+):
+  | { ok: true; ports: number[] }
+  | { ok: false; errorKey: "proxy.extraPortsInvalid" | "proxy.extraPortsLimit" | "proxy.extraPortsCollision" } {
+  const tokens = raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (tokens.length > PROXY_MAX_EXTRA_PORTS) {
+    return { ok: false, errorKey: "proxy.extraPortsLimit" };
+  }
+  const reserved = new Set(reservedPorts.filter((p) => Number.isInteger(p) && p > 0));
+  const seen = new Set<number>();
+  const ports: number[] = [];
+  for (const tok of tokens) {
+    if (!/^[1-9]\d{0,4}$/.test(tok)) {
+      return { ok: false, errorKey: "proxy.extraPortsInvalid" };
+    }
+    const p = Number(tok);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      return { ok: false, errorKey: "proxy.extraPortsInvalid" };
+    }
+    if (seen.has(p) || reserved.has(p)) {
+      return { ok: false, errorKey: "proxy.extraPortsCollision" };
+    }
+    seen.add(p);
+    ports.push(p);
+  }
+  return { ok: true, ports };
+}
+
+/**
+ * Validates an alert webhook / push endpoint URL aligned with Core's ValidateAlertURL:
+ * https:// to a public host or loopback, or http:// strictly to loopback.
+ */
+export function isValidAlertUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (/\s/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const scheme = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (!host) return false;
+    const isLb = isLoopbackHost(host);
+    if (scheme === "http:") {
+      return isLb;
+    }
+    if (scheme !== "https:") {
+      return false;
+    }
+    if (isLb) return true;
+    if (parseStrictIPv4(host) !== null || parseStrictIPv6(host) !== null) {
+      return isRoutablePublicIP(host);
+    }
+    return isValidExactRuleDomain(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validates a single upstream DNS resolver entry aligned with Core's validateResolver.
+ */
+export function isValidResolverEntry(resolver: {
+  type: string;
+  address: string;
+  serverName?: string;
+}): boolean {
+  const kind = resolver.type.trim().toLowerCase();
+  const addr = resolver.address.trim();
+  if (kind === "system") return true;
+  if (!addr || /\s/.test(addr)) return false;
+  if (kind === "doh") {
+    try {
+      const u = new URL(addr);
+      if (u.protocol !== "https:") return false;
+      const host = u.hostname.replace(/^\[|\]$/g, "");
+      if (!host || isLoopbackHost(host)) return false;
+      if (parseStrictIPv4(host) !== null || parseStrictIPv6(host) !== null) {
+        return isRoutablePublicIP(host);
+      }
+      return isValidExactRuleDomain(host);
+    } catch {
+      return false;
+    }
+  }
+  if (kind === "dot" || kind === "udp") {
+    let host = addr;
+    if (addr.startsWith("[")) {
+      const close = addr.indexOf("]");
+      if (close <= 1) return false;
+      host = addr.slice(1, close);
+      const rest = addr.slice(close + 1);
+      if (rest) {
+        if (!rest.startsWith(":")) return false;
+        const p = parseStrictInteger(rest.slice(1));
+        if (p === null || p < 1 || p > 65535) return false;
+      }
+    } else if (addr.includes(":") && addr.indexOf(":") === addr.lastIndexOf(":")) {
+      const idx = addr.lastIndexOf(":");
+      host = addr.slice(0, idx);
+      const p = parseStrictInteger(addr.slice(idx + 1));
+      if (p === null || p < 1 || p > 65535) return false;
+    }
+    const hostOk =
+      parseStrictIPv4(host) !== null || parseStrictIPv6(host) !== null
+        ? isRoutablePublicIP(host)
+        : isValidExactRuleDomain(host);
+    if (!hostOk) return false;
+    if (kind === "dot" && resolver.serverName?.trim()) {
+      return isValidExactRuleDomain(resolver.serverName.trim());
+    }
+    return true;
+  }
+  return false;
+}
+
+export const ALERT_MIN_COOLDOWN_SEC = 60;
+export const ALERT_MAX_COOLDOWN_SEC = 86400;
+
+/**
  * Returns true strictly for globally routable public IPv4 or IPv6 addresses.
  */
 export function isRoutablePublicIP(raw: string): boolean {

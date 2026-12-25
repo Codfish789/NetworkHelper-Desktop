@@ -22,6 +22,7 @@ import {
   buildAdvancedPatch,
   buildIpAutoUpdatePatch,
   buildLoggingPatch,
+  buildProbeTuningPatch,
   buildSchedulerPatch,
   buildSpeedTestPatch,
   executeConfigGroupSaveWithRebase,
@@ -35,15 +36,19 @@ import {
   type ConfigSaveResult,
   type IpAutoUpdateSettingsValues,
   type LoggingSettingsValues,
+  type ProbeTuningSettingsValues,
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "./utils/configDraft";
 import { doLoopbackListenAddrsCollide, formatShortTime } from "./utils/validation";
 import type {
+  AlertsPatch,
+  AlertTestResponse,
   ApplyOutcome,
   CAStatus,
   CloudflarePoolStatus,
   CoreSnapshot,
+  CoreUpdateCheckResult,
   DomainDiagnoseReport,
   HostsBackupDocument,
   HostsRawDocument,
@@ -51,6 +56,7 @@ import type {
   JobSnapshot,
   NavPage,
   ProxySniMode,
+  ResolverConfig,
   Rule,
   Subscription,
   SubscriptionPatch,
@@ -100,7 +106,7 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   dnsServerListen: "settings.advDnsServerListen",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.8.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.9.0";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -140,9 +146,14 @@ export function App() {
   const [upgradeBannerDismissed, setUpgradeBannerDismissed] = useState(false);
   const [dirtyPages, setDirtyPages] = useState<Set<NavPage>>(() => new Set());
   const [pendingNavPage, setPendingNavPage] = useState<NavPage | null>(null);
+  const [focusRulesSearchSeq, setFocusRulesSearchSeq] = useState(0);
+  const [focusDiagnoseSeq, setFocusDiagnoseSeq] = useState(0);
+  const [coreUpdateChecking, setCoreUpdateChecking] = useState(false);
+  const [coreUpdateInfo, setCoreUpdateInfo] = useState<CoreUpdateCheckResult | null>(null);
   const [demoHostsRaw, setDemoHostsRaw] = useState<HostsRawDocument>(() => ({
     ...DEMO_HOSTS_RAW,
   }));
+  const demoTrafficClearedRef = useRef(false);
 
   useEffect(() => {
     if (!ctrl.trayCertAction) return;
@@ -345,6 +356,87 @@ export function App() {
     );
     if (job) ctrl.trackStartedJob(job);
   };
+
+  const stopOptimization = async () => {
+    if (!isDesktop) {
+      ctrl.updateDemoSnapshot((s) => ({
+        ...s,
+        hosts: { ...s.hosts, entryCount: 0, entries: [] },
+      }));
+      ctrl.pushToast("success", t("toast.optimizationStopped"));
+      return;
+    }
+    const outcome = (await ctrl.runAction(
+      () => desktopClient.restoreHosts(false),
+      undefined,
+      true,
+    )) as ApplyOutcome | undefined;
+    void ctrl.refreshBackups();
+    notifyApplyOutcome({
+      outcome,
+      t,
+      pushToast: ctrl.pushToast,
+      successKey: "toast.optimizationStopped",
+      fallbackError: "Restore failed",
+      onCommitted: ctrl.bumpHostsCommitSeq,
+      throwOnFailure: true,
+    });
+  };
+
+  const handleToggleStartStopShortcutRef = useRef<() => void>(() => {});
+  handleToggleStartStopShortcutRef.current = () => {
+    const cur = ctrl.snapshotRef.current ?? snapshot;
+    if (!cur || ctrl.activeJob) return;
+    if (cur.hosts.entryCount > 0) {
+      void stopOptimization().catch(() => {});
+      return;
+    }
+    if (cur.modes.sniGuard && !cur.ca.systemTrusted && !isZeroMitmPassthrough(cur)) {
+      setPendingCertAction({ kind: "optimize" });
+      return;
+    }
+    void startOptimization().catch(() => {});
+  };
+
+  const handleNavigateRef = useRef(handleNavigate);
+  handleNavigateRef.current = handleNavigate;
+
+  // Global in-app keyboard shortcuts (safely ignored while editing inputs or when modals are open).
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable ||
+          Boolean(target.closest?.('[contenteditable="true"]'))
+        ) {
+          return;
+        }
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+
+      const key = e.key.toLowerCase();
+      if (e.shiftKey && key === "s") {
+        e.preventDefault();
+        handleToggleStartStopShortcutRef.current();
+      } else if (!e.shiftKey && key === "k") {
+        e.preventDefault();
+        handleNavigateRef.current("rules");
+        setFocusRulesSearchSeq((n) => n + 1);
+      } else if (e.shiftKey && key === "d") {
+        e.preventDefault();
+        handleNavigateRef.current("activity");
+        setFocusDiagnoseSeq((n) => n + 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const applyProxyAction = async (action: "start" | "stop" | "restart") => {
     if (!isDesktop) {
@@ -902,31 +994,7 @@ export function App() {
                     }
                     await startOptimization();
                   }}
-                  onStop={async () => {
-                    if (!isDesktop) {
-                      ctrl.updateDemoSnapshot((s) => ({
-                        ...s,
-                        hosts: { ...s.hosts, entryCount: 0, entries: [] },
-                      }));
-                      ctrl.pushToast("success", t("toast.optimizationStopped"));
-                      return;
-                    }
-                    const outcome = (await ctrl.runAction(
-                      () => desktopClient.restoreHosts(false),
-                      undefined,
-                      true,
-                    )) as ApplyOutcome | undefined;
-                    void ctrl.refreshBackups();
-                    notifyApplyOutcome({
-                      outcome,
-                      t,
-                      pushToast: ctrl.pushToast,
-                      successKey: "toast.optimizationStopped",
-                      fallbackError: "Restore failed",
-                      onCommitted: ctrl.bumpHostsCommitSeq,
-                      throwOnFailure: true,
-                    });
-                  }}
+                  onStop={stopOptimization}
                   onRestoreBackup={async (backupId) => {
                     if (!isDesktop) {
                       ctrl.pushToast("success", t("toast.backupRestored"));
@@ -1007,6 +1075,7 @@ export function App() {
                 <RulesPage
                   snapshot={snapshot}
                   activeJob={ctrl.activeJob}
+                  focusSearchSeq={focusRulesSearchSeq}
                   onProbe={async (ruleIds) => {
                     if (!isDesktop) {
                       ctrl.pushToast("info", t("common.probe"));
@@ -1432,6 +1501,54 @@ export function App() {
                       // error toast already surfaced
                     }
                   }}
+                  onFetchFirefoxPolicy={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      return demo.buildDemoFirefoxPolicy(snapshot.ca.certPath);
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.caFirefoxPolicy(), undefined, false)
+                      .catch(() => undefined);
+                  }}
+                  onSaveForwardOptions={async ({
+                    proxyForwardListen,
+                    proxyExtraPorts,
+                    proxyBlockQuic,
+                  }) => {
+                    if (!isDesktop) {
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          proxy: {
+                            ...((s.config?.proxy as Record<string, unknown> | undefined) ?? {}),
+                            forwardListen: proxyForwardListen,
+                            extraPorts: proxyExtraPorts,
+                            blockQuic: proxyBlockQuic,
+                          },
+                        },
+                        proxy: {
+                          ...s.proxy,
+                          forwardListen: proxyForwardListen,
+                          extraPorts: proxyExtraPorts,
+                          blockQuic: proxyBlockQuic,
+                          restartRequired: s.proxy.running,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.proxyUpdated"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () =>
+                        patchConfigWithVersion({
+                          proxyForwardListen,
+                          proxyExtraPorts,
+                          proxyBlockQuic,
+                        }),
+                      "toast.proxyUpdated",
+                    );
+                  }}
                   onRedirectAction={async (action) => {
                     if (!isDesktop) {
                       ctrl.updateDemoSnapshot((s) => ({
@@ -1489,6 +1606,32 @@ export function App() {
                       "toast.edgeIpsUpdated",
                     );
                   }}
+                  onUpdateProviderSource={async (providerId, sourceUrl) => {
+                    const nextSources: Record<string, string> = {};
+                    const cfgProbe = snapshot.config?.probe as
+                      | { cdnSources?: Record<string, unknown> }
+                      | undefined;
+                    if (cfgProbe?.cdnSources && typeof cfgProbe.cdnSources === "object") {
+                      for (const [k, v] of Object.entries(cfgProbe.cdnSources)) {
+                        if (typeof v === "string" && v.trim()) nextSources[k] = v.trim();
+                      }
+                    }
+                    const cleanUrl = sourceUrl.trim();
+                    if (cleanUrl) nextSources[providerId] = cleanUrl;
+                    else delete nextSources[providerId];
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      ctrl.updateDemoSnapshot((s) =>
+                        demo.applyDemoProviderSource(s, providerId, cleanUrl),
+                      );
+                      ctrl.pushToast("success", t("toast.cdnSourceSaved"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => patchConfigWithVersion({ cdnSources: nextSources }),
+                      "toast.cdnSourceSaved",
+                    );
+                  }}
                   onRefreshPool={async (provider) => {
                     if (!isDesktop) {
                       const demo = await getDemo();
@@ -1539,6 +1682,7 @@ export function App() {
                   logStore={ctrl.logStore}
                   desktopLogs={ctrl.desktopLogs}
                   jobRunning={Boolean(ctrl.activeJob)}
+                  focusDiagnoseSeq={focusDiagnoseSeq}
                   onRunProbe={async (fresh, withSpeed, force) => {
                     if (!isDesktop) {
                       ctrl.pushToast("info", t("common.probe"));
@@ -1634,6 +1778,39 @@ export function App() {
                       );
                       return undefined;
                     }
+                  }}
+                  onFetchProxyStats={async (limit) => {
+                    if (!isDesktop) {
+                      if (demoTrafficClearedRef.current) {
+                        return { items: [], totalBytesIn: 0, totalBytesOut: 0, sniHits: {} };
+                      }
+                      const demo = await getDemo();
+                      return demo.buildDemoProxyStats();
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.proxyStats(limit), undefined, false)
+                      .catch(() => undefined);
+                  }}
+                  onResetProxyStats={async () => {
+                    if (!isDesktop) {
+                      demoTrafficClearedRef.current = true;
+                      ctrl.pushToast("success", t("toast.proxyStatsReset"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => desktopClient.resetProxyStats(),
+                      "toast.proxyStatsReset",
+                      false,
+                    );
+                  }}
+                  onFetchDiagnosticsHistory={async (limit) => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      return demo.buildDemoDiagnosticsHistory();
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.diagnosticsHistory(limit), undefined, false)
+                      .catch(() => undefined);
                   }}
                   onFlushHosts={async () => {
                     if (!isDesktop) {
@@ -1854,6 +2031,30 @@ export function App() {
                   updateChecking={ctrl.updateChecking}
                   updateInstalling={ctrl.updateInstalling}
                   updateInfo={ctrl.updateInfo}
+                  coreUpdateChecking={coreUpdateChecking}
+                  coreUpdateInfo={coreUpdateInfo}
+                  onCheckCoreUpdate={async () => {
+                    setCoreUpdateChecking(true);
+                    try {
+                      if (!isDesktop) {
+                        const demo = await getDemo();
+                        setCoreUpdateInfo(
+                          demo.buildDemoCoreUpdateCheck(snapshot.info?.version || "1.4.3"),
+                        );
+                        return;
+                      }
+                      const res = await ctrl.runAction(
+                        () => desktopClient.checkCoreUpdate(),
+                        undefined,
+                        false,
+                      );
+                      if (res) setCoreUpdateInfo(res);
+                    } catch {
+                      // error toast already surfaced
+                    } finally {
+                      setCoreUpdateChecking(false);
+                    }
+                  }}
                   autoInstallUpdates={ctrl.autoInstallUpdates}
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}
                   onCheckUpdates={ctrl.openManualUpdateCheck}
@@ -2070,6 +2271,154 @@ export function App() {
                       return;
                     }
                     ctrl.pushToast("success", t("toast.edgeIpsUpdated"));
+                  }}
+                  onSaveResolvers={async ({
+                    resolvers,
+                    fallbackToSystem,
+                  }: {
+                    resolvers: ResolverConfig[];
+                    fallbackToSystem: boolean;
+                  }) => {
+                    if (!isDesktop) {
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          resolvers,
+                          fallbackToSystem,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.resolversSaved"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => patchConfigWithVersion({ resolvers, fallbackToSystem }),
+                      "toast.resolversSaved",
+                    );
+                  }}
+                  onSaveProbeTuning={async (values: ProbeTuningSettingsValues) => {
+                    const patch = buildProbeTuningPatch(values);
+                    if (!isDesktop) {
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        configVersion: s.configVersion + 1,
+                        config: {
+                          ...s.config,
+                          probe: {
+                            ...((s.config?.probe as Record<string, unknown> | undefined) ?? {}),
+                            timeoutMs: values.timeoutMs,
+                            concurrency: values.concurrency,
+                            samples: values.samples,
+                            rounds: values.rounds,
+                            icmp: values.icmp,
+                            tlsCheck: values.tlsCheck,
+                          },
+                          score: {
+                            latencyWeight: values.latencyWeight,
+                            speedWeight: values.speedWeight,
+                          },
+                          hosts: {
+                            ...((s.config?.hosts as Record<string, unknown> | undefined) ?? {}),
+                            dualStackLoopback: values.dualStackLoopback,
+                          },
+                          proxy: {
+                            ...((s.config?.proxy as Record<string, unknown> | undefined) ?? {}),
+                            allowAll: values.proxyAllowAll,
+                            allowedDomains: values.proxyAllowedDomains,
+                          },
+                        },
+                        proxy: {
+                          ...s.proxy,
+                          allowAll: values.proxyAllowAll,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.probeTuningSaved"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => patchConfigWithVersion(patch),
+                      "toast.probeTuningSaved",
+                    );
+                  }}
+                  onSaveAlerts={async (alertsPatch: AlertsPatch) => {
+                    if (!isDesktop) {
+                      ctrl.updateDemoSnapshot((s) => {
+                        const prevAlerts =
+                          (s.config?.alerts as Record<string, unknown> | undefined) ?? {};
+                        const nextTokenConfigured =
+                          alertsPatch.token !== undefined
+                            ? alertsPatch.token.length > 0
+                            : Boolean(s.alerts?.tokenConfigured ?? prevAlerts.tokenConfigured);
+                        return {
+                          ...s,
+                          configVersion: s.configVersion + 1,
+                          config: {
+                            ...s.config,
+                            alerts: {
+                              ...prevAlerts,
+                              enabled: alertsPatch.enabled ?? prevAlerts.enabled,
+                              provider: alertsPatch.provider ?? prevAlerts.provider,
+                              url: alertsPatch.url ?? prevAlerts.url,
+                              chatId: alertsPatch.chatId ?? prevAlerts.chatId,
+                              events: alertsPatch.events ?? prevAlerts.events,
+                              cooldownSec: alertsPatch.cooldownSec ?? prevAlerts.cooldownSec,
+                              tokenConfigured: nextTokenConfigured,
+                            },
+                          },
+                          alerts: {
+                            enabled: Boolean(alertsPatch.enabled ?? s.alerts?.enabled ?? false),
+                            provider: String(alertsPatch.provider ?? s.alerts?.provider ?? "webhook"),
+                            urlConfigured: Boolean((alertsPatch.url ?? prevAlerts.url) || alertsPatch.provider === "telegram"),
+                            tokenConfigured: nextTokenConfigured,
+                            sentCount: s.alerts?.sentCount ?? 0,
+                            failedCount: s.alerts?.failedCount ?? 0,
+                            lastSentAt: s.alerts?.lastSentAt,
+                            lastError: s.alerts?.lastError,
+                          },
+                        };
+                      });
+                      ctrl.pushToast("success", t("toast.alertsSaved"));
+                      return;
+                    }
+                    await ctrl.runAction(
+                      () => patchConfigWithVersion({ alerts: alertsPatch }),
+                      "toast.alertsSaved",
+                    );
+                  }}
+                  onTestAlert={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const res = demo.buildDemoAlertTest(snapshot.alerts?.provider);
+                      ctrl.pushToast(
+                        "success",
+                        t("toast.alertTestSuccess", {
+                          provider: res.provider || "webhook",
+                          status: res.statusCode ?? 200,
+                        }),
+                      );
+                      return res;
+                    }
+                    const res = (await ctrl.runAction(
+                      () => desktopClient.alertsTest(),
+                      undefined,
+                      true,
+                    )) as AlertTestResponse | undefined;
+                    if (res?.sent) {
+                      ctrl.pushToast(
+                        "success",
+                        t("toast.alertTestSuccess", {
+                          provider: res.provider || "webhook",
+                          status: res.statusCode ?? 200,
+                        }),
+                      );
+                    } else if (res) {
+                      ctrl.pushToast(
+                        "error",
+                        t("toast.alertTestFailed", { error: res.error || "failed" }),
+                      );
+                    }
+                    return res;
                   }}
                   onSaveAdvanced={async (submission) => {
                     if (!isDesktop) {

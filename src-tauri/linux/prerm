@@ -82,6 +82,43 @@ if [ -f /etc/hosts ] && [ ! -L /etc/hosts ]; then
   fi
 fi
 
+# Fail-safe cleanup of NetworkHelper Local Root CA anchors from system trust stores (refusing symlinks).
+CA_REMOVED=0
+for ca_anchor in \
+  /usr/local/share/ca-certificates/networkhelper-ca.crt \
+  /etc/pki/trust/anchors/networkhelper-ca.pem \
+  /etc/ca-certificates/trust-source/anchors/networkhelper-ca.crt \
+  /etc/pki/ca-trust/source/anchors/networkhelper-ca.pem
+do
+  if [ -f "$ca_anchor" ] && [ ! -L "$ca_anchor" ]; then
+    rm -f "$ca_anchor" || true
+    CA_REMOVED=1
+  fi
+done
+if [ "$CA_REMOVED" -eq 1 ]; then
+  if command -v update-ca-certificates >/dev/null 2>&1; then
+    update-ca-certificates --fresh >/dev/null 2>&1 || true
+  elif command -v update-ca-trust >/dev/null 2>&1; then
+    update-ca-trust extract >/dev/null 2>&1 || true
+  fi
+fi
+
+# Fail-safe cleanup of Linux loopback redirect rules installed by NetworkHelper (iptables/ip6tables/nftables).
+for ipt_cmd in iptables ip6tables; do
+  if command -v "$ipt_cmd" >/dev/null 2>&1; then
+    i=0
+    while [ "$i" -lt 16 ] && "$ipt_cmd" -w 5 -t nat -C OUTPUT -j NETWORKHELPER_REDIRECT >/dev/null 2>&1; do
+      "$ipt_cmd" -w 5 -t nat -D OUTPUT -j NETWORKHELPER_REDIRECT >/dev/null 2>&1 || break
+      i=$((i + 1))
+    done
+    "$ipt_cmd" -w 5 -t nat -F NETWORKHELPER_REDIRECT >/dev/null 2>&1 || true
+    "$ipt_cmd" -w 5 -t nat -X NETWORKHELPER_REDIRECT >/dev/null 2>&1 || true
+  fi
+done
+if command -v nft >/dev/null 2>&1; then
+  nft delete table inet networkhelper_redirect >/dev/null 2>&1 || true
+fi
+
 # Fail-safe cleanup of per-user XDG autostart desktop entries so uninstall leaves no dead startup entries.
 for autostart_file in /root/.config/autostart/networkhelper-desktop.desktop /home/*/.config/autostart/networkhelper-desktop.desktop; do
   if [ -f "$autostart_file" ] && [ ! -L "$autostart_file" ]; then

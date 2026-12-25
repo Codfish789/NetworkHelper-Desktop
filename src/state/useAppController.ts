@@ -222,6 +222,8 @@ export function useAppController() {
   const toastTimersRef = useRef<Map<number, number>>(new Map());
   const localeRef = useRef(locale);
   localeRef.current = locale;
+  const desktopPrefsRef = useRef<DesktopPreferences>(desktopPrefs);
+  desktopPrefsRef.current = desktopPrefs;
   const snapshotRef = useRef<CoreSnapshot | null>(snapshot);
   snapshotRef.current = snapshot;
   const activePageRef = useRef<NavPage>(activePage);
@@ -657,7 +659,7 @@ export function useAppController() {
       setLastInstallResult(null);
       try {
         if (!isDesktop) {
-          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.8.0");
+          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.9.0");
           setUpdateInfo({
             currentVersion: cur,
             latestVersion: cur,
@@ -711,12 +713,15 @@ export function useAppController() {
           }
           if (notifiedUpdateVerRef.current !== res.latestVersion) {
             notifiedUpdateVerRef.current = res.latestVersion;
-            pushToast(
-              "info",
-              translate(localeRef.current, "update.availableToast", {
-                version: res.latestVersion,
-              }),
-            );
+            const toastText = translate(localeRef.current, "update.availableToast", {
+              version: res.latestVersion,
+            });
+            pushToast("info", toastText);
+            if (desktopPrefsRef.current.desktopNotifications && document.hidden) {
+              void desktopClient
+                .desktopNotify("NetworkHelper Desktop", toastText)
+                .catch(() => {});
+            }
           }
         }
       } catch (e) {
@@ -940,9 +945,26 @@ export function useAppController() {
               }
             }
           } else if (job.kind === "health" && job.report) {
-            if (isDesktopSource) {
-              const rep = normalizeHealthReport(job.report);
-              if (rep) setHealth(rep);
+            const rep = normalizeHealthReport(job.report);
+            if (rep) {
+              if (isDesktopSource) {
+                setHealth(rep);
+              }
+              if (
+                rep.unhealthy > 0 &&
+                desktopPrefsRef.current.desktopNotifications &&
+                document.hidden
+              ) {
+                void desktopClient
+                  .desktopNotify(
+                    "NetworkHelper Desktop",
+                    translate(localeRef.current, "activity.healthOkCount", {
+                      healthy: rep.healthy,
+                      total: rep.total,
+                    }),
+                  )
+                  .catch(() => {});
+              }
             }
           } else if (job.kind === "resolvers") {
             const nodes = extractResolverNodes(job.report);
@@ -972,6 +994,19 @@ export function useAppController() {
         }
 
         if (REFRESH_EVENT_TYPES.has(type)) {
+          if (
+            type === "scheduler.event" &&
+            payload &&
+            String(payload.kind || "").toLowerCase() === "unhealthy" &&
+            desktopPrefsRef.current.desktopNotifications &&
+            document.hidden
+          ) {
+            const detail =
+              typeof payload.message === "string" && payload.message.trim()
+                ? payload.message.trim()
+                : translate(localeRef.current, "settings.alertsEventHealthFail");
+            void desktopClient.desktopNotify("NetworkHelper Desktop", detail).catch(() => {});
+          }
           scheduleSnapshotRefresh();
           if (type === "hosts.applied" || type === "hosts.restored") {
             bumpHostsCommitSeq();
@@ -1089,17 +1124,22 @@ export function useAppController() {
     return () => window.clearInterval(timer);
   }, [desktopPrefs.autoCheckUpdates, engineReadyAttempted, isDesktop]);
 
-  // Keep system tray status indicator and active mode radio items synced with latest snapshot.
+  // Keep system tray status indicator, badge dot, and active mode radio items synced with latest snapshot.
   useEffect(() => {
     if (!isDesktop || !snapshot) return;
     const entryCount = snapshot.hosts?.entryCount ?? 0;
     const active = entryCount > 0;
     const effectiveMode = snapshot.modes?.effectiveMode || "off";
-    const key = `${active}|${entryCount}|${effectiveMode}`;
+    const warning = Boolean(
+      snapshot.proxy?.lastError ||
+        snapshot.hosts?.writeError ||
+        (health && health.unhealthy > 0),
+    );
+    const key = `${active}|${entryCount}|${effectiveMode}|${warning}`;
     if (lastTrayStatusKeyRef.current === key) return;
     lastTrayStatusKeyRef.current = key;
-    void desktopClient.updateTrayStatus(active, entryCount, effectiveMode).catch(() => {});
-  }, [isDesktop, snapshot]);
+    void desktopClient.updateTrayStatus(active, entryCount, effectiveMode, warning).catch(() => {});
+  }, [health, isDesktop, snapshot]);
 
   // Refresh contextual data on page transitions
   useEffect(() => {

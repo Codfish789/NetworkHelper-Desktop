@@ -52,6 +52,8 @@ pub struct DesktopPreferences {
     pub log_level: String,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
 }
 
 impl Default for DesktopPreferences {
@@ -64,6 +66,7 @@ impl Default for DesktopPreferences {
             persist_core: false,
             log_level: default_log_level(),
             onboarding_completed: false,
+            desktop_notifications: true,
         }
     }
 }
@@ -969,6 +972,7 @@ mod tests {
         assert!(!defaults.persist_core);
         assert_eq!(defaults.log_level, "info");
         assert!(!defaults.onboarding_completed);
+        assert!(defaults.desktop_notifications);
 
         let custom = DesktopPreferences {
             autostart: true,
@@ -978,6 +982,7 @@ mod tests {
             persist_core: true,
             log_level: "DEBUG".into(),
             onboarding_completed: true,
+            desktop_notifications: false,
         };
         let saved = save_preferences_to(&dir, &custom).expect("save prefs");
         assert_eq!(saved.log_level, "debug");

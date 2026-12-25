@@ -6,15 +6,202 @@ export type PreferFamily = "dual" | "ipv4" | "ipv6" | "ipv4_only" | "ipv6_only";
 export type ProxySniMode = "auto" | "random" | "empty" | "real" | "fragment" | "passthrough";
 export type RuleModeOverride = "hosts_optimize" | "sni_guard" | "combined" | "";
 export type RulePreferFamily = "auto" | PreferFamily | "";
-export type CdnProviderId =
+export type BuiltinCdnProviderId =
   | "cloudflare"
   | "fastly"
   | "cloudfront"
   | "akamai"
   | "gcore"
   | "bunny"
-  | "";
+  | "google-gfe"
+  | "azure-frontdoor";
+export type CdnProviderId = BuiltinCdnProviderId | "" | (string & {});
 export type DesktopLogLevel = "error" | "warn" | "info" | "debug" | "trace";
+export type AlertProvider = "webhook" | "telegram" | "gotify" | "bark";
+export type AlertEventName =
+  | "health_fail"
+  | "ip_update_fail"
+  | "subscription_fail"
+  | "ca_expiring";
+export type ResolverType = "doh" | "dot" | "udp" | "system";
+
+export interface ResolverConfig {
+  type: ResolverType | string;
+  address: string;
+  name?: string;
+  serverName?: string;
+  enabled?: boolean;
+}
+
+export interface ProbeConfig {
+  timeoutMs: number;
+  concurrency: number;
+  samples: number;
+  rounds: number;
+  resolveConcurrency?: number;
+  resolveTimeoutMs?: number;
+  resolveEarlyExitMs?: number;
+  icmp: boolean;
+  icmpTimeoutMs?: number;
+  tlsCheck: boolean;
+  maxCandidatesPerRule?: number;
+  maxTlsProbes?: number;
+  sniRescue?: boolean;
+  maxRescueTlsProbes?: number;
+  preferFamily: PreferFamily;
+  reuseWithinMinutes?: number;
+  cloudflareOptimize?: boolean;
+  cloudflareSource?: string;
+  cloudflareCustomIPs?: string[];
+  cdnCustomIPs?: Record<string, string[]>;
+  cdnSources?: Record<string, string>;
+  cloudflareCacheDays?: number;
+}
+
+export interface ProbePatch {
+  timeoutMs?: number;
+  concurrency?: number;
+  samples?: number;
+  rounds?: number;
+  resolveConcurrency?: number;
+  resolveTimeoutMs?: number;
+  resolveEarlyExitMs?: number;
+  icmp?: boolean;
+  icmpTimeoutMs?: number;
+  tlsCheck?: boolean;
+  maxCandidatesPerRule?: number;
+  maxTlsProbes?: number;
+  sniRescue?: boolean;
+  maxRescueTlsProbes?: number;
+  preferFamily?: PreferFamily;
+  reuseWithinMinutes?: number;
+  cloudflareOptimize?: boolean;
+  cloudflareSource?: string;
+  cloudflareCacheDays?: number;
+}
+
+export interface SpeedConfig {
+  enabled: boolean;
+  seconds: number;
+  maxBytes: number;
+  probeUrl: string;
+}
+
+export interface SpeedPatch {
+  enabled?: boolean;
+  seconds?: number;
+  maxBytes?: number;
+  probeUrl?: string;
+}
+
+export interface ScoreConfig {
+  latencyWeight: number;
+  speedWeight: number;
+}
+
+export interface ScorePatch {
+  latencyWeight?: number;
+  speedWeight?: number;
+}
+
+export interface HostsConfig {
+  mode: "ip" | "loopback";
+  loopbackIP: string;
+  dualStackLoopback?: boolean;
+  tag: string;
+  flushDns: boolean;
+  flushTimes: number;
+  backup: boolean;
+}
+
+export interface HostsPatch {
+  loopbackIP?: string;
+  dualStackLoopback?: boolean;
+  tag?: string;
+  flushDns?: boolean;
+  flushTimes?: number;
+  backup?: boolean;
+}
+
+export interface ProxyConfig {
+  enabled: boolean;
+  listen: string;
+  httpListen: string;
+  forwardListen?: string;
+  extraPorts?: number[];
+  blockQuic?: boolean;
+  caDir?: string;
+  insecureUpstream?: boolean;
+  sniMode: ProxySniMode;
+  allowedDomains?: string[];
+  allowAll: boolean;
+  idleTimeoutSec: number;
+  maxConnections: number;
+  responseHeaderTimeoutSec: number;
+}
+
+export interface AlertsConfig {
+  enabled: boolean;
+  provider?: AlertProvider | string;
+  url?: string;
+  tokenConfigured?: boolean;
+  chatId?: string;
+  events?: string[];
+  cooldownSec?: number;
+}
+
+export interface AlertsPatch {
+  enabled?: boolean;
+  provider?: AlertProvider | string;
+  url?: string;
+  token?: string;
+  chatId?: string;
+  events?: string[];
+  cooldownSec?: number;
+}
+
+export interface AlertsStatus {
+  enabled: boolean;
+  provider?: string;
+  urlConfigured: boolean;
+  tokenConfigured: boolean;
+  sentCount: number;
+  failedCount: number;
+  lastSentAt?: string;
+  lastError?: string;
+}
+
+export interface AlertTestResponse {
+  sent: boolean;
+  provider?: string;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface Config {
+  schemaVersion?: number;
+  language?: string;
+  modes?: { hostsOptimize: boolean; sniGuard: boolean };
+  logging?: { level: string; fileEnabled: boolean; maxFileMB: number; maxBackups: number };
+  probe?: Partial<ProbeConfig>;
+  speed?: Partial<SpeedConfig>;
+  score?: Partial<ScoreConfig>;
+  hosts?: Partial<HostsConfig>;
+  proxy?: Partial<ProxyConfig>;
+  dnsServer?: Partial<DNSServerConfig>;
+  alerts?: AlertsConfig;
+  scheduler?: {
+    refreshIntervalSec: number;
+    healthCheckSec: number;
+    refreshOnStartup: boolean;
+    autoStart: boolean;
+  };
+  ipAutoUpdate?: Record<string, unknown>;
+  speedTestSchedule?: Record<string, unknown>;
+  resolvers?: ResolverConfig[];
+  fallbackToSystem?: boolean;
+  [key: string]: unknown;
+}
 
 export interface HealthCheckItem {
   domain: string;
@@ -152,6 +339,12 @@ export interface ProxyStatus {
   listen: string;
   httpListen: string;
   httpListenError?: string;
+  forwardListen?: string;
+  forwardListenError?: string;
+  forwardConns: number;
+  extraPorts?: number[];
+  blockQuic?: boolean;
+  quicBlockedCount?: number;
   sniMode: string;
   allowAll: boolean;
   allowedCount: number;
@@ -161,9 +354,56 @@ export interface ProxyStatus {
   httpsRequests: number;
   httpRequests: number;
   tunneledConns: number;
+  bytesIn?: number;
+  bytesOut?: number;
   certCacheSize: number;
   lastUpstreamIp?: string;
   lastError?: string;
+}
+
+export interface DomainTrafficStat {
+  host: string;
+  requests: number;
+  successes: number;
+  errors: number;
+  caTrustErrors: number;
+  bytesIn: number;
+  bytesOut: number;
+  avgLatencyMs: number;
+  lastLatencyMs: number;
+  lastSniMode?: string;
+  lastUpstreamIp?: string;
+  lastStatus?: number;
+  lastError?: string;
+  lastSeenAt?: string;
+}
+
+export interface ProxyDomainStatsResponse {
+  items: DomainTrafficStat[];
+  totalBytesIn: number;
+  totalBytesOut: number;
+  sniHits: Record<string, number>;
+}
+
+export interface FirefoxPolicyResponse {
+  policyJson: string;
+  paths: Record<string, string>;
+  certPath: string;
+}
+
+export interface ProbeHistoryPoint {
+  timestamp: string;
+  kind: "probe" | "apply" | "speedtest" | "health" | string;
+  totalRules: number;
+  okRules: number;
+  noCandidate: number;
+  avgLatencyMs: number;
+  avgSpeedKBps?: number;
+  entryCount?: number;
+}
+
+export interface DiagnosticsHistoryResponse {
+  points: ProbeHistoryPoint[];
 }
 
 export interface ProxyUpstreamsResponse {
@@ -196,6 +436,7 @@ export interface DNSServerStatus {
   listen: string;
   queries: number;
   ruleHits: number;
+  httpsSuppressed?: number;
   lastError?: string;
 }
 
@@ -279,12 +520,16 @@ export interface CandidateMetric {
   tcpReachable: boolean;
   tcpLatencyMs: number;
   jitterMs: number;
+  tcpSuccesses?: number;
+  tcpAttempts?: number;
+  packetLoss?: number;
   icmpLatencyMs?: number;
   tlsChecked: boolean;
   tlsValid: boolean;
   tlsLatencyMs?: number;
   tlsErrorKind?: string;
   tlsError?: string;
+  httpStatus?: number;
   domainTlsValid?: Record<string, boolean>;
   resolvedDomains?: string[];
   speedBytesSec?: number;
@@ -453,6 +698,7 @@ export interface DomainDiagnoseReport {
   tcpLatencyMs?: number;
   strategies: DomainStrategyCheck[];
   httpStatus?: number;
+  echSupported?: boolean;
   verdict:
     | "healthy"
     | "sni_blocked"
@@ -672,6 +918,7 @@ export interface CoreSnapshot {
   hosts: HostsStatus;
   proxy: ProxyStatus;
   dnsServer?: DNSServerStatus;
+  alerts?: AlertsStatus;
   ca: CAStatus;
   redirect: RedirectStatus;
   scheduler: SchedulerStatus;
@@ -694,6 +941,7 @@ export interface DesktopPreferences {
   persistCore: boolean;
   logLevel: DesktopLogLevel | string;
   onboardingCompleted: boolean;
+  desktopNotifications: boolean;
 }
 
 export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
@@ -704,6 +952,7 @@ export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
   persistCore: false,
   logLevel: "info",
   onboardingCompleted: true,
+  desktopNotifications: true,
 };
 
 export interface TrayErrorEvent {
@@ -756,6 +1005,17 @@ export interface UpdateProgressEvent {
   percent?: number;
 }
 
+export interface CoreUpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName?: string;
+  publishedAt?: string;
+  releaseUrl?: string;
+  checkedAt: string;
+  noReleaseYet: boolean;
+}
+
 export interface UpdateInstallResult {
   version: string;
   assetName: string;
@@ -766,6 +1026,7 @@ export interface UpdateInstallResult {
   checksumVerified: boolean;
   signatureVerified: boolean;
   reusedCached: boolean;
+  guidance?: string;
 }
 
 export interface ConfigPatchRequest {
@@ -782,6 +1043,9 @@ export interface ConfigPatchRequest {
   proxyEnabled?: boolean;
   proxyListen?: string;
   proxyHttpListen?: string;
+  proxyForwardListen?: string;
+  proxyExtraPorts?: number[];
+  proxyBlockQuic?: boolean;
   proxySniMode?: ProxySniMode;
   proxyAllowAll?: boolean;
   proxyAllowedDomains?: string[];
@@ -795,6 +1059,12 @@ export interface ConfigPatchRequest {
   cdnSources?: Record<string, string>;
   speedEnabled?: boolean;
   preferFamily?: PreferFamily;
+  resolvers?: ResolverConfig[];
+  fallbackToSystem?: boolean;
+  probe?: ProbePatch;
+  speed?: SpeedPatch;
+  score?: ScorePatch;
+  hosts?: HostsPatch;
   ipAutoUpdate?: {
     enabled?: boolean;
     intervalSec?: number;
@@ -815,6 +1085,7 @@ export interface ConfigPatchRequest {
   logMaxFileMB?: number;
   logMaxBackups?: number;
   dnsServer?: DNSServerPatch;
+  alerts?: AlertsPatch;
 }
 
 export interface SpeedTestRunRequest {

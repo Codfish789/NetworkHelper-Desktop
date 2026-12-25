@@ -687,7 +687,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.8.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.9.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -1247,5 +1247,204 @@ describe("NetworkHelper Desktop UI", () => {
       "redirect_install",
       "disable_http_80",
     ]);
+  });
+
+  it("supports Phase-3 Proxy features: 8 built-in CDN providers, custom provider + feed URL, loopback-only Forward Proxy/Extra Ports/QUIC, and Firefox Enterprise Policy", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+
+    // All 8 built-in CDN providers appear
+    const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
+    for (const provider of [
+      "Cloudflare",
+      "Fastly",
+      "AWS CloudFront",
+      "Akamai",
+      "Gcore",
+      "Bunny CDN",
+      "Google GFE",
+      "Azure Front Door",
+    ]) {
+      expect(within(providerTabs).getByRole("tab", { name: new RegExp(provider) })).toBeInTheDocument();
+    }
+
+    // Add a custom CDN provider + HTTPS feed URL
+    await user.click(screen.getByRole("button", { name: "Add Custom Provider" }));
+    await user.type(screen.getByPlaceholderText("Provider ID (e.g. my-cdn)"), "my-edge");
+    const feedInputs = screen.getAllByPlaceholderText("https://example.com/ips.txt");
+    await user.type(feedInputs[0], "https://cdn.example.net/edge-ips.txt");
+    const addButtons = screen.getAllByRole("button", { name: "Add Custom Provider" });
+    await user.click(addButtons[addButtons.length - 1]);
+    expect(await within(providerTabs).findByRole("tab", { name: /my-edge/i })).toBeInTheDocument();
+
+    // Forward HTTP/SOCKS5 Proxy rejects non-loopback address and saves valid loopback + extra ports + QUIC toggle
+    const forwardInput = screen.getByLabelText("Forward HTTP/SOCKS5 listen (loopback)");
+    await user.clear(forwardInput);
+    await user.type(forwardInput, "0.0.0.0:7890");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/valid loopback host:port/i);
+
+    await user.clear(forwardInput);
+    await user.type(forwardInput, "127.0.0.1:7890");
+    const extraPortsInput = screen.getByLabelText("Extra loopback ports (comma-separated)");
+    await user.clear(extraPortsInput);
+    await user.type(extraPortsInput, "8443, 8888");
+    await user.click(screen.getByRole("switch", { name: "Block Local UDP/443 QUIC" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/HTTP_PROXY.*127\.0\.0\.1:7890/)).toBeInTheDocument();
+
+    // CA runtime hints show Docker + Firefox Enterprise Policy fetched from Core/Demo
+    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    expect(await screen.findByText("Firefox Enterprise Policy (policies.json)")).toBeInTheDocument();
+    expect((await screen.findAllByText(/ImportEnterpriseRoots/)).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/docker run -v/)).toBeInTheDocument();
+  });
+
+  it("supports Phase-3 Diagnostics observability: Live Domain Traffic, SVG Trend Chart, expandable Probe Details, ECH badge, and VPN/TUN Doctor item", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+
+    // Inline SVG Latency & Speed Trend Chart renders from diagnostics history
+    expect(await screen.findByRole("img", { name: "Latency and speed history trend chart" })).toBeInTheDocument();
+
+    // Live Domain Traffic table loads, filters by host, and supports Reset
+    expect(await screen.findByText("Live Domain Traffic")).toBeInTheDocument();
+    expect(await screen.findByText("github.com")).toBeInTheDocument();
+    const trafficSearch = screen.getByPlaceholderText("Filter host, IP, or SNI mode…");
+    await user.type(trafficSearch, "steam");
+    expect(screen.queryByText("github.com")).not.toBeInTheDocument();
+    expect(screen.getByText("store.steampowered.com")).toBeInTheDocument();
+    await user.clear(trafficSearch);
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    expect(await screen.findByText(/No proxied domain traffic/i)).toBeInTheDocument();
+
+    // Expandable Probe Results row reveals per-domain selections & candidate metrics
+    await user.click(screen.getByRole("button", { name: /Show details GitHub Core & API/i }));
+    expect(await screen.findByText(/Per-Domain Selections/i)).toBeInTheDocument();
+    expect(screen.getByText(/Candidate Measurements/i)).toBeInTheDocument();
+    expect(screen.getByText("140.82.121.3")).toBeInTheDocument();
+
+    // Test a Domain displays ECH badge when echSupported is true
+    const diagInput = screen.getByLabelText("Test a Domain");
+    await user.type(diagInput, "cloudflare.com");
+    await user.click(screen.getByRole("button", { name: "Diagnose" }));
+    expect(await screen.findByText("ECH")).toBeInTheDocument();
+
+    // Doctor renders VPN / TUN badge for vpn-conflict
+    const ctxVal = {
+      locale: "en-US" as const,
+      setLocale: () => {},
+      t: (key: Parameters<typeof translate>[1], vars?: Record<string, string | number>) =>
+        translate("en-US", key, vars),
+    };
+    render(
+      <I18nContext.Provider value={ctxVal}>
+        <DiagnosticsTab
+          snapshot={DEMO_SNAPSHOT}
+          doctor={{
+            checkedAt: "2026-12-25T10:00:00Z",
+            problems: 0,
+            warnings: 1,
+            items: [
+              {
+                id: "vpn-conflict",
+                name: "VPN / TUN Interface",
+                status: "warn",
+                detail: "utun3 active on default route",
+              },
+            ],
+          }}
+          health={null}
+          resolvers={[]}
+          jobRunning={false}
+          onRunProbe={async () => {}}
+          onRunHealth={async () => {}}
+          onRunCheckup={async () => {}}
+          onTestDns={async () => {}}
+        />
+      </I18nContext.Provider>,
+    );
+    expect(screen.getByText("VPN / TUN")).toBeInTheDocument();
+  });
+
+  it("supports Phase-3 Rules productivity (status filters, sort, group datalist, multi-format import) and Settings collapsible editors + keyboard shortcuts", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Global shortcut Ctrl+K jumps directly to Rules & focuses filter search input
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const rulesSearch = await screen.findByPlaceholderText("Filter rules or domains…");
+    expect(document.activeElement).toBe(rulesSearch);
+
+    // Status filter chips filter Disabled vs OK rules
+    await user.click(screen.getByRole("button", { name: "Disabled" }));
+    expect(screen.getByText("Docker Hub Registry")).toBeInTheDocument();
+    expect(screen.queryByText("GitHub Core & API")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "All" }));
+
+    // Sort selector switches between Default, Fastest Latency, and Name
+    const sortSelect = screen.getByRole("combobox", { name: "Sort rules" });
+    await user.selectOptions(sortSelect, "latency");
+    expect(sortSelect).toHaveValue("latency");
+    await user.selectOptions(sortSelect, "name");
+    expect(sortSelect).toHaveValue("name");
+
+    // Rule Editor includes <datalist> populated with existing rule groups
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const ruleDialog = screen.getByRole("dialog");
+    const groupInput = within(ruleDialog).getByLabelText("Group");
+    const datalistId = groupInput.getAttribute("list");
+    expect(datalistId).toBeTruthy();
+    const datalist = document.getElementById(datalistId!);
+    expect(
+      Array.from(datalist?.querySelectorAll("option") ?? []).map((o) => o.value),
+    ).toContain("Developer");
+    await user.keyboard("{Escape}");
+
+    // Import modal advertises multi-format support (YAML/JSON CloudPack, Hosts, Plain, Clash/geosite)
+    await user.click(screen.getByRole("button", { name: "Import" }));
+    const importDialog = screen.getByRole("dialog");
+    expect(within(importDialog).getByText(/Clash\/geosite/i)).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+
+    // Global shortcut Ctrl+Shift+D jumps to Activity Diagnostics & focuses Test a Domain input
+    fireEvent.keyDown(window, { key: "D", ctrlKey: true, shiftKey: true });
+    const diagInput = await screen.findByLabelText("Test a Domain");
+    expect(document.activeElement).toBe(diagInput);
+
+    // Settings keeps all new Phase-3 sections collapsed by default (3 Save buttons), then expands them cleanly
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(3);
+
+    // Expand Upstream DNS Resolvers
+    await user.click(screen.getByRole("button", { name: /Upstream DNS Resolvers/i }));
+    expect(screen.getByText("Cloudflare DoH")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Name"), "Quad9 DoH");
+    await user.type(screen.getByLabelText("Address"), "https://dns.quad9.net/dns-query");
+    await user.click(screen.getByRole("button", { name: "Add Resolver" }));
+    expect(screen.getByText("Quad9 DoH")).toBeInTheDocument();
+
+    // Expand Probe & Scoring Tuning
+    await user.click(screen.getByRole("button", { name: /Probe & Scoring Tuning/i }));
+    expect(
+      screen.getByRole("switch", { name: "Dual-stack loopback (127.0.0.1 + ::1)" }),
+    ).toBeInTheDocument();
+
+    // Expand Alerts & Notifications and trigger Send Test Alert
+    await user.click(screen.getByRole("button", { name: /Alerts & Notifications/i }));
+    expect(screen.getByRole("switch", { name: "Desktop native notifications" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Send Test Alert" }));
+    expect(await screen.findByText(/Test alert delivered/i)).toBeInTheDocument();
+
+    // Core Engine Update Check button works with zero forbidden service/sidecar text
+    await user.click(screen.getByRole("button", { name: "Check Core" }));
+    expect(await screen.findByText(/Core Engine v/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
   });
 });

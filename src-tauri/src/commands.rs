@@ -12,9 +12,10 @@ use crate::prefs::{
 use crate::service_bridge::{EnsureEngineReadyResult, ServiceBridge};
 use crate::tray::{update_tray_locale, update_tray_status};
 use crate::updater::{
-    cancel_update_download, check_desktop_update as run_check_desktop_update,
-    download_and_install_update as run_download_and_install_update, UpdateCheckResult,
-    UpdateInstallResult,
+    cancel_update_download, check_core_update as run_check_core_update,
+    check_desktop_update as run_check_desktop_update,
+    download_and_install_update as run_download_and_install_update, CoreUpdateCheckResult,
+    UpdateCheckResult, UpdateInstallResult,
 };
 use reqwest::Method;
 use serde_json::Value;
@@ -80,8 +81,9 @@ pub fn tray_update_status(
     active: bool,
     entry_count: usize,
     effective_mode: String,
+    warning: Option<bool>,
 ) -> Result<(), String> {
-    update_tray_status(&app, active, entry_count, &effective_mode)
+    update_tray_status(&app, active, entry_count, &effective_mode, warning)
 }
 
 #[tauri::command]
@@ -781,6 +783,66 @@ pub async fn core_proxy_sni_cache(state: State<'_, AppState>) -> Result<Value, S
         .await
 }
 
+fn build_proxy_stats_path(limit: Option<u32>) -> String {
+    match limit {
+        Some(n) => format!("/api/v1/proxy/stats?limit={}", n.clamp(1, 500)),
+        None => "/api/v1/proxy/stats".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn core_proxy_stats(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Value, String> {
+    let path = build_proxy_stats_path(limit);
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_reset_proxy_stats(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::DELETE, "/api/v1/proxy/stats", None)
+        .await
+}
+
+fn build_diagnostics_history_path(limit: Option<u32>) -> String {
+    match limit {
+        Some(n) => format!("/api/v1/diagnostics/history?limit={}", n.clamp(1, 500)),
+        None => "/api/v1/diagnostics/history".to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn core_diagnostics_history(
+    state: State<'_, AppState>,
+    limit: Option<u32>,
+) -> Result<Value, String> {
+    let path = build_diagnostics_history_path(limit);
+    state.core.request(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn core_ca_firefox_policy(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::GET, "/api/v1/ca/firefox-policy", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn core_alerts_test(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/alerts/test",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
 fn build_dns_resolve_path(domain: &str, fresh: Option<bool>) -> Result<String, String> {
     let trimmed = domain.trim();
     if trimmed.is_empty() || trimmed.len() > 255 {
@@ -1235,6 +1297,214 @@ pub async fn engine_restart_core(state: State<'_, AppState>) -> Result<Value, St
     state.service.restart_core_via_service(&state.core).await
 }
 
+// --- Native OS Notification & Core Release Check commands ---
+
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_notify_args(title: &str, body: &str) -> Vec<String> {
+    vec![
+        "-e".into(),
+        "on run argv".into(),
+        "-e".into(),
+        "display notification (item 2 of argv) with title (item 1 of argv)".into(),
+        "-e".into(),
+        "end run".into(),
+        "--".into(),
+        title.to_string(),
+        body.to_string(),
+    ]
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_notify_args(title: &str, body: &str) -> Vec<String> {
+    vec![
+        "--app-name=NetworkHelper Desktop".into(),
+        "--".into(),
+        title.to_string(),
+        body.to_string(),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    dst.fill(0);
+    if N <= 1 {
+        return;
+    }
+    let mut i = 0;
+    for unit in text.encode_utf16() {
+        if i >= N - 1 {
+            break;
+        }
+        dst[i] = unit;
+        i += 1;
+    }
+    dst[i] = 0;
+}
+
+#[cfg(target_os = "windows")]
+fn send_native_os_notification(title: String, body: String) -> Result<bool, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_APPLICATION,
+    };
+
+    static NOTIFY_ID_SEQ: AtomicU32 = AtomicU32::new(7100);
+    let uid = NOTIFY_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+
+    std::thread::Builder::new()
+        .name("nh-win-notify".into())
+        .spawn(move || {
+            let class_name: Vec<u16> = OsStr::new("STATIC")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    0,
+                    0,
+                    null(),
+                )
+            };
+            if hwnd == 0 {
+                return;
+            }
+            let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = uid;
+            nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
+            nid.hIcon = unsafe { LoadIconW(0, IDI_APPLICATION) };
+            nid.dwInfoFlags = NIIF_INFO;
+            copy_wide_fixed(&mut nid.szTip, "NetworkHelper Desktop");
+            copy_wide_fixed(&mut nid.szInfoTitle, &title);
+            copy_wide_fixed(&mut nid.szInfo, &body);
+
+            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+            if added != 0 {
+                std::thread::sleep(Duration::from_secs(6));
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
+            }
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+        })
+        .map_err(|e| format!("failed to spawn Windows notification thread: {}", e))?;
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn send_native_os_notification(title: String, body: String) -> Result<bool, String> {
+    use std::process::{Command, Stdio};
+    let args = build_macos_notify_args(&title, &body);
+    Command::new("/usr/bin/osascript")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to dispatch macOS notification via osascript: {}", e))?;
+    Ok(true)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+fn send_native_os_notification(title: String, body: String) -> Result<bool, String> {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    let bin = if Path::new("/usr/bin/notify-send").is_file() {
+        "/usr/bin/notify-send"
+    } else if Path::new("/bin/notify-send").is_file() {
+        "/bin/notify-send"
+    } else {
+        "notify-send"
+    };
+    let args = build_linux_notify_args(&title, &body);
+    match Command::new(bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!(
+            "failed to dispatch Linux notification via notify-send: {}",
+            err
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn desktop_notify(title: String, body: String) -> Result<bool, String> {
+    let clean_title = sanitize_notification_text(&title, 62);
+    let clean_body = sanitize_notification_text(&body, 240);
+    if clean_title.is_empty() || clean_body.is_empty() {
+        return Err("notification title and body must not be empty".into());
+    }
+    tokio::task::spawn_blocking(move || send_native_os_notification(clean_title, clean_body))
+        .await
+        .map_err(|e| format!("desktop notify task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn check_core_update(
+    state: State<'_, AppState>,
+) -> Result<CoreUpdateCheckResult, String> {
+    let info = state
+        .core
+        .request(Method::GET, "/api/v1/info", None)
+        .await?;
+    let running_version = info
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "running Core /api/v1/info response missing version".to_string())?;
+    run_check_core_update(running_version).await
+}
+
 // --- Official GitHub Releases Updater commands ---
 
 #[tauri::command]
@@ -1426,5 +1696,50 @@ mod tests {
         assert!(build_diagnose_domain_payload("https://github.com/foo", None).is_err());
         assert!(build_diagnose_domain_payload("bad domain", None).is_err());
         assert!(build_diagnose_domain_payload(&"a".repeat(256), None).is_err());
+
+        assert_eq!(build_proxy_stats_path(None), "/api/v1/proxy/stats");
+        assert_eq!(
+            build_proxy_stats_path(Some(0)),
+            "/api/v1/proxy/stats?limit=1"
+        );
+        assert_eq!(
+            build_proxy_stats_path(Some(50)),
+            "/api/v1/proxy/stats?limit=50"
+        );
+        assert_eq!(
+            build_proxy_stats_path(Some(9999)),
+            "/api/v1/proxy/stats?limit=500"
+        );
+
+        assert_eq!(
+            build_diagnostics_history_path(None),
+            "/api/v1/diagnostics/history"
+        );
+        assert_eq!(
+            build_diagnostics_history_path(Some(0)),
+            "/api/v1/diagnostics/history?limit=1"
+        );
+        assert_eq!(
+            build_diagnostics_history_path(Some(100)),
+            "/api/v1/diagnostics/history?limit=100"
+        );
+        assert_eq!(
+            build_diagnostics_history_path(Some(9999)),
+            "/api/v1/diagnostics/history?limit=500"
+        );
+
+        assert_eq!(
+            sanitize_notification_text("  Hello\nWorld\x07!  ", 60),
+            "Hello World!"
+        );
+        assert_eq!(sanitize_notification_text("abcdef", 4), "abcd…");
+        let mac_args = build_macos_notify_args("Title \"quoted\"", "Body $(whoami)");
+        assert_eq!(mac_args.last().unwrap(), "Body $(whoami)");
+        assert!(mac_args.contains(&"on run argv".to_string()));
+        let linux_args = build_linux_notify_args("-title", "body");
+        assert_eq!(
+            linux_args,
+            vec!["--app-name=NetworkHelper Desktop", "--", "-title", "body"]
+        );
     }
 }

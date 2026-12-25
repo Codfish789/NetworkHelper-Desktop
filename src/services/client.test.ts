@@ -335,4 +335,111 @@ describe("desktopClient", () => {
     trayUpdateHandler!();
     expect(updateFired).toBe(1);
   });
+
+  it("wires Phase-3 IPC commands (proxyStats, resetProxyStats, diagnosticsHistory, caFirefoxPolicy, alertsTest, desktopNotify, checkCoreUpdate) and normalizes Phase-3 fields", async () => {
+    expect(normalizeDesktopPreferences({}).desktopNotifications).toBe(true);
+    expect(normalizeDesktopPreferences({ desktopNotifications: false }).desktopNotifications).toBe(
+      false,
+    );
+
+    setTauriRuntime(true);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "core_proxy_stats":
+          return {
+            items: null,
+            totalBytesIn: 1024,
+            totalBytesOut: 2048,
+            sniHits: { passthrough: 3 },
+          };
+        case "core_reset_proxy_stats":
+          return { reset: true };
+        case "core_diagnostics_history":
+          return {
+            points: [
+              {
+                timestamp: "2026-12-25T10:00:00Z",
+                avgLatencyMs: 28.5,
+                avgSpeedKBps: 10240,
+                okRules: 2,
+                totalRules: 2,
+              },
+            ],
+          };
+        case "core_ca_firefox_policy":
+          return {
+            policyJson: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+            paths: { windows: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json" },
+            certPath: "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem",
+          };
+        case "core_alerts_test":
+          return { sent: true, provider: "webhook", statusCode: 200 };
+        case "desktop_notify":
+          return true;
+        case "check_core_update":
+          return {
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.1",
+            updateAvailable: true,
+            checkedAt: "2026-12-25T10:00:00Z",
+            noReleaseYet: false,
+          };
+        case "core_diagnose_domain":
+          return {
+            domain: "cloudflare.com",
+            resolvedIps: ["104.16.132.229"],
+            strategies: [],
+            verdict: "healthy",
+            durationMs: 95,
+            echSupported: true,
+          };
+        default:
+          return undefined;
+      }
+    });
+
+    const stats = await desktopClient.proxyStats(50);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_proxy_stats", { limit: 50 });
+    expect(stats.items).toEqual([]);
+    expect(stats.totalBytesIn).toBe(1024);
+    expect(stats.sniHits).toEqual({ passthrough: 3 });
+
+    await desktopClient.resetProxyStats();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_reset_proxy_stats", undefined);
+
+    const hist = await desktopClient.diagnosticsHistory(100);
+    expect(invokeMock).toHaveBeenLastCalledWith("core_diagnostics_history", { limit: 100 });
+    expect(hist.points).toHaveLength(1);
+    expect(hist.points[0].avgLatencyMs).toBe(28.5);
+
+    const ff = await desktopClient.caFirefoxPolicy();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_ca_firefox_policy", undefined);
+    expect(ff.policyJson).toContain("ImportEnterpriseRoots");
+    expect(ff.paths.windows).toContain("policies.json");
+
+    const alertRes = await desktopClient.alertsTest();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_alerts_test", undefined);
+    expect(alertRes.sent).toBe(true);
+    expect(alertRes.statusCode).toBe(200);
+
+    const notified = await desktopClient.desktopNotify("Title", "Body");
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_notify", { title: "Title", body: "Body" });
+    expect(notified).toBe(true);
+
+    const coreUpd = await desktopClient.checkCoreUpdate();
+    expect(invokeMock).toHaveBeenLastCalledWith("check_core_update", undefined);
+    expect(coreUpd.updateAvailable).toBe(true);
+    expect(coreUpd.latestVersion).toBe("1.9.1");
+
+    const diag = await desktopClient.diagnoseDomain("cloudflare.com");
+    expect(diag.echSupported).toBe(true);
+
+    await desktopClient.updateTrayStatus(true, 10, "combined", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("tray_update_status", {
+      active: true,
+      entryCount: 10,
+      effectiveMode: "combined",
+      warning: true,
+    });
+  });
 });

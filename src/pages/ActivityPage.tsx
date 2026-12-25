@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   AuditEntry,
   CoreSnapshot,
   DesktopLogsSnapshot,
+  DiagnosticsHistoryResponse,
   DNSResolveResponse,
   DoctorReport,
   DomainDiagnoseReport,
@@ -11,6 +12,7 @@ import type {
   JobSnapshot,
   LogEntry,
   LogQueryOptions,
+  ProxyDomainStatsResponse,
   ProxySNICacheEntry,
   ResolverNodeResult,
 } from "../types/api";
@@ -42,6 +44,7 @@ interface ActivityPageProps {
   logStore?: CoreLogStore;
   desktopLogs: DesktopLogsSnapshot | null;
   jobRunning: boolean;
+  focusDiagnoseSeq?: number;
   onRunProbe: (fresh: boolean, withSpeed: boolean, force?: boolean) => Promise<void>;
   onRunHealth: () => Promise<void>;
   onRunCheckup: () => Promise<void>;
@@ -54,6 +57,9 @@ interface ActivityPageProps {
   onFetchProxyDiagnostics?: () => Promise<
     { upstreams: Record<string, string[]>; sniCache: ProxySNICacheEntry[] } | undefined
   >;
+  onFetchProxyStats?: (limit?: number) => Promise<ProxyDomainStatsResponse | undefined>;
+  onResetProxyStats?: () => Promise<void>;
+  onFetchDiagnosticsHistory?: (limit?: number) => Promise<DiagnosticsHistoryResponse | undefined>;
   onFlushHosts?: () => Promise<void>;
   onPreviewBackup?: (backupId: string) => Promise<void>;
   onRestoreInitialHosts?: () => Promise<void>;
@@ -78,6 +84,12 @@ interface ActivityPageProps {
 export function ActivityPage(props: ActivityPageProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<ActivitySection>("diagnostics");
+
+  useEffect(() => {
+    if (props.focusDiagnoseSeq && props.focusDiagnoseSeq > 0) {
+      setTab("diagnostics");
+    }
+  }, [props.focusDiagnoseSeq]);
 
   return (
     <PageShell
@@ -105,6 +117,7 @@ export function ActivityPage(props: ActivityPageProps) {
             health={props.health}
             resolvers={props.resolvers}
             jobRunning={props.jobRunning}
+            focusDiagnoseSeq={props.focusDiagnoseSeq}
             onRunProbe={props.onRunProbe}
             onRunHealth={props.onRunHealth}
             onRunCheckup={props.onRunCheckup}
@@ -115,6 +128,9 @@ export function ActivityPage(props: ActivityPageProps) {
             onResolveDns={props.onResolveDns}
             onClearDnsCache={props.onClearDnsCache}
             onFetchProxyDiagnostics={props.onFetchProxyDiagnostics}
+            onFetchProxyStats={props.onFetchProxyStats}
+            onResetProxyStats={props.onResetProxyStats}
+            onFetchDiagnosticsHistory={props.onFetchDiagnosticsHistory}
             onFlushHosts={props.onFlushHosts}
             onPreviewBackup={props.onPreviewBackup}
             onRestoreInitialHosts={props.onRestoreInitialHosts}

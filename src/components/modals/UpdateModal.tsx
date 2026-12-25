@@ -396,6 +396,15 @@ export function UpdateModal({
           </div>
         )}
 
+        {installMatchesLatest && lastInstallResult?.guidance && !installing && (
+          <div
+            role="status"
+            className="px-3 py-2 rounded-xl bg-[var(--surface-subtle)] border border-[var(--divider)] text-[var(--text-secondary)] text-[12px] select-text break-words"
+          >
+            {lastInstallResult.guidance}
+          </div>
+        )}
+
         {/* Inline Error Alert */}
         {updateError && (
           <div

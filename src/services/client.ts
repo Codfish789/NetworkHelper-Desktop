@@ -2,16 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   DEFAULT_DESKTOP_PREFERENCES,
+  type AlertTestResponse,
   type ApplyOutcome,
   type AuditEntry,
   type CloudflarePoolStatus,
   type CoreSnapshot,
+  type CoreUpdateCheckResult,
   type DesktopLogsSnapshot,
   type DesktopPreferences,
+  type DiagnosticsHistoryResponse,
   type DNSResolveResponse,
   type DoctorReport,
   type DomainDiagnoseReport,
   type EngineServiceStatus,
+  type FirefoxPolicyResponse,
   type FlushResult,
   type HealthReport,
   type HostsBackupDocument,
@@ -22,6 +26,7 @@ import {
   type JobSnapshot,
   type LogEntry,
   type LogQueryOptions,
+  type ProxyDomainStatsResponse,
   type ProxySNICacheResponse,
   type ProxyUpstreamsResponse,
   type Rule,
@@ -102,6 +107,10 @@ export function normalizeDesktopPreferences(
       typeof raw?.onboardingCompleted === "boolean"
         ? raw.onboardingCompleted
         : DEFAULT_DESKTOP_PREFERENCES.onboardingCompleted,
+    desktopNotifications:
+      typeof raw?.desktopNotifications === "boolean"
+        ? raw.desktopNotifications
+        : DEFAULT_DESKTOP_PREFERENCES.desktopNotifications,
   };
 }
 
@@ -160,6 +169,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
       running: false,
       listen: "",
       httpListen: "",
+      forwardConns: 0,
       sniMode: "auto",
       allowAll: false,
       allowedCount: 0,
@@ -170,6 +180,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
       tunneledConns: 0,
       certCacheSize: 0,
       ...(src.proxy as Partial<CoreSnapshot["proxy"]> | undefined),
+      extraPorts: arr(src.proxy?.extraPorts),
     },
     dnsServer: src.dnsServer
       ? {
@@ -178,8 +189,25 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
           listen: typeof src.dnsServer.listen === "string" ? src.dnsServer.listen : "127.0.0.1:53",
           queries: typeof src.dnsServer.queries === "number" ? src.dnsServer.queries : 0,
           ruleHits: typeof src.dnsServer.ruleHits === "number" ? src.dnsServer.ruleHits : 0,
+          httpsSuppressed:
+            typeof src.dnsServer.httpsSuppressed === "number"
+              ? src.dnsServer.httpsSuppressed
+              : undefined,
           lastError:
             typeof src.dnsServer.lastError === "string" ? src.dnsServer.lastError : undefined,
+        }
+      : undefined,
+    alerts: src.alerts
+      ? {
+          enabled: Boolean(src.alerts.enabled),
+          provider: typeof src.alerts.provider === "string" ? src.alerts.provider : "webhook",
+          urlConfigured: Boolean(src.alerts.urlConfigured),
+          tokenConfigured: Boolean(src.alerts.tokenConfigured),
+          sentCount: typeof src.alerts.sentCount === "number" ? src.alerts.sentCount : 0,
+          failedCount: typeof src.alerts.failedCount === "number" ? src.alerts.failedCount : 0,
+          lastSentAt:
+            typeof src.alerts.lastSentAt === "string" ? src.alerts.lastSentAt : undefined,
+          lastError: typeof src.alerts.lastError === "string" ? src.alerts.lastError : undefined,
         }
       : undefined,
     ca: {
@@ -281,6 +309,8 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
     lastResults: arr(src.lastResults).map((r) => ({
       ...r,
       selections: arr(r.selections),
+      candidates: arr(r.candidates),
+      resolverStats: arr(r.resolverStats),
       cdnProviders: arr(r.cdnProviders),
     })),
   };
@@ -328,6 +358,7 @@ export function normalizeDomainDiagnose(
     tcpLatencyMs: typeof raw?.tcpLatencyMs === "number" ? raw.tcpLatencyMs : undefined,
     strategies: arr(raw?.strategies),
     httpStatus: typeof raw?.httpStatus === "number" && raw.httpStatus > 0 ? raw.httpStatus : undefined,
+    echSupported: Boolean(raw?.echSupported),
     verdict: typeof raw?.verdict === "string" && raw.verdict ? raw.verdict : "no_candidate",
     recommendedAction:
       typeof raw?.recommendedAction === "string" && raw.recommendedAction
@@ -390,8 +421,19 @@ export const desktopClient = {
         typeof res?.lastError === "string" && res.lastError.trim() ? res.lastError : undefined,
     })),
   setUiLocale: (locale: string) => call<string>("set_ui_locale", { locale }),
-  updateTrayStatus: (active: boolean, entryCount: number, effectiveMode: string) =>
-    call<void>("tray_update_status", { active, entryCount, effectiveMode }),
+  updateTrayStatus: (
+    active: boolean,
+    entryCount: number,
+    effectiveMode: string,
+    warning?: boolean,
+  ) => {
+    const args: Record<string, unknown> = { active, entryCount, effectiveMode };
+    if (typeof warning === "boolean") args.warning = warning;
+    return call<void>("tray_update_status", args);
+  },
+  desktopNotify: (title: string, body: string) =>
+    call<boolean>("desktop_notify", { title, body }),
+  checkCoreUpdate: () => call<CoreUpdateCheckResult>("check_core_update"),
 
   getPreferences: () =>
     call<Partial<DesktopPreferences> | null>("desktop_get_preferences").then(
@@ -532,6 +574,38 @@ export const desktopClient = {
   proxySniCache: () =>
     call<ProxySNICacheResponse>("core_proxy_sni_cache").then((res) => ({
       entries: arr(res?.entries),
+    })),
+  proxyStats: (limit?: number) =>
+    call<ProxyDomainStatsResponse>(
+      "core_proxy_stats",
+      typeof limit === "number" ? { limit } : undefined,
+    ).then((res) => ({
+      items: arr(res?.items),
+      totalBytesIn: typeof res?.totalBytesIn === "number" ? res.totalBytesIn : 0,
+      totalBytesOut: typeof res?.totalBytesOut === "number" ? res.totalBytesOut : 0,
+      sniHits:
+        res?.sniHits && typeof res.sniHits === "object" ? { ...res.sniHits } : {},
+    })),
+  resetProxyStats: () => call<{ reset: boolean }>("core_reset_proxy_stats"),
+  diagnosticsHistory: (limit?: number) =>
+    call<DiagnosticsHistoryResponse>(
+      "core_diagnostics_history",
+      typeof limit === "number" ? { limit } : undefined,
+    ).then((res) => ({
+      points: arr(res?.points),
+    })),
+  caFirefoxPolicy: () =>
+    call<FirefoxPolicyResponse>("core_ca_firefox_policy").then((res) => ({
+      policyJson: typeof res?.policyJson === "string" ? res.policyJson : "",
+      paths: res?.paths && typeof res.paths === "object" ? { ...res.paths } : {},
+      certPath: typeof res?.certPath === "string" ? res.certPath : "",
+    })),
+  alertsTest: () =>
+    call<AlertTestResponse>("core_alerts_test").then((res) => ({
+      sent: Boolean(res?.sent),
+      provider: typeof res?.provider === "string" ? res.provider : undefined,
+      statusCode: typeof res?.statusCode === "number" ? res.statusCode : undefined,
+      error: typeof res?.error === "string" ? res.error : undefined,
     })),
   downloadCaCert: () => call<string>("core_download_ca_cert"),
   caAction: (action: "init" | "install" | "remove") => call("core_ca_action", { action }),

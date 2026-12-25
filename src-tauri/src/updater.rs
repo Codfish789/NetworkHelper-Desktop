@@ -22,6 +22,12 @@ const OFFICIAL_RELEASES_PAGE_URL: &str =
     "https://github.com/Codfish789/NetworkHelper-Desktop/releases";
 const OFFICIAL_REPO_PAGE_PREFIX: &str = "https://github.com/Codfish789/NetworkHelper-Desktop/";
 
+pub const OFFICIAL_CORE_GITHUB_REPO: &str = "Codfish789/NetworkHelper-Core";
+const CORE_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Codfish789/NetworkHelper-Core/releases/latest";
+const CORE_RELEASES_PAGE_URL: &str = "https://github.com/Codfish789/NetworkHelper-Core/releases";
+const CORE_REPO_PAGE_PREFIX: &str = "https://github.com/Codfish789/NetworkHelper-Core/";
+
 /// Optional compile-time pinned 32-byte Ed25519 release-signing public key (64-char hex or base64).
 /// When configured (non-empty), `SHA256SUMS*.txt` manifests MUST carry a valid `.sig` file signed
 /// by the corresponding private key (fail-closed). When unset, unsigned dev/release builds are
@@ -140,6 +146,19 @@ pub struct UpdateProgressEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CoreUpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_name: Option<String>,
+    pub published_at: Option<String>,
+    pub release_url: Option<String>,
+    pub checked_at: String,
+    pub no_release_yet: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateInstallResult {
     pub version: String,
     pub asset_name: String,
@@ -150,6 +169,8 @@ pub struct UpdateInstallResult {
     pub checksum_verified: bool,
     pub signature_verified: bool,
     pub reused_cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -272,15 +293,19 @@ pub fn validate_github_https_url(raw: &str) -> Result<Url, String> {
     }
 }
 
-fn validate_release_page_url(raw: Option<&str>) -> Option<String> {
+fn validate_release_page_url_with_prefix(raw: Option<&str>, prefix: &str) -> Option<String> {
     let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
     let parsed = validate_github_https_url(trimmed).ok()?;
     let serialized = parsed.as_str();
-    if serialized.starts_with(OFFICIAL_REPO_PAGE_PREFIX) {
+    if serialized.starts_with(prefix) {
         Some(serialized.to_string())
     } else {
         None
     }
+}
+
+fn validate_release_page_url(raw: Option<&str>) -> Option<String> {
+    validate_release_page_url_with_prefix(raw, OFFICIAL_REPO_PAGE_PREFIX)
 }
 
 fn build_github_client() -> Result<reqwest::Client, String> {
@@ -790,8 +815,11 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubRelease>, String> {
-    let url = validate_github_https_url(LATEST_RELEASE_API_URL)?;
+async fn fetch_latest_release_from(
+    client: &reqwest::Client,
+    api_url: &str,
+) -> Result<Option<GitHubRelease>, String> {
+    let url = validate_github_https_url(api_url)?;
     let resp = tokio::time::timeout(
         Duration::from_secs(API_REQUEST_TIMEOUT_SECS),
         client
@@ -823,6 +851,116 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubR
         return Ok(None);
     }
     Ok(Some(rel))
+}
+
+async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubRelease>, String> {
+    fetch_latest_release_from(client, LATEST_RELEASE_API_URL).await
+}
+
+/// Checks the official `Codfish789/NetworkHelper-Core` GitHub Releases endpoint (read-only)
+/// against the running Core instance's version.
+pub async fn check_core_update(running_version: &str) -> Result<CoreUpdateCheckResult, String> {
+    let current = normalize_semver_str(running_version).unwrap_or_else(|| {
+        running_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string()
+    });
+    let checked_at = format_utc_timestamp(SystemTime::now());
+    let client = build_github_client()?;
+
+    let Some(release) = fetch_latest_release_from(&client, CORE_LATEST_RELEASE_API_URL).await?
+    else {
+        return Ok(CoreUpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            release_name: None,
+            published_at: None,
+            release_url: Some(CORE_RELEASES_PAGE_URL.to_string()),
+            checked_at,
+            no_release_yet: true,
+        });
+    };
+
+    let Some(latest) = normalize_semver_str(&release.tag_name) else {
+        return Ok(CoreUpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: current,
+            update_available: false,
+            release_name: None,
+            published_at: None,
+            release_url: validate_release_page_url_with_prefix(
+                release.html_url.as_deref(),
+                CORE_REPO_PAGE_PREFIX,
+            )
+            .or_else(|| Some(CORE_RELEASES_PAGE_URL.to_string())),
+            checked_at,
+            no_release_yet: true,
+        });
+    };
+
+    let update_available = is_newer_version(&current, &latest);
+    info!(
+        repo = OFFICIAL_CORE_GITHUB_REPO,
+        current = %current,
+        latest = %latest,
+        update_available,
+        "Checked official NetworkHelper-Core release status"
+    );
+    Ok(CoreUpdateCheckResult {
+        current_version: current,
+        latest_version: latest,
+        update_available,
+        release_name: release
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        published_at: release
+            .published_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string()),
+        release_url: validate_release_page_url_with_prefix(
+            release.html_url.as_deref(),
+            CORE_REPO_PAGE_PREFIX,
+        )
+        .or_else(|| Some(CORE_RELEASES_PAGE_URL.to_string())),
+        checked_at,
+        no_release_yet: false,
+    })
+}
+
+pub(crate) fn platform_install_guidance(os: &str, asset_name: &str) -> Option<String> {
+    match os {
+        "macos" => Some(format!(
+            "Verified disk image '{}' opened. Drag NetworkHelper Desktop.app into Applications to complete the update.",
+            asset_name
+        )),
+        "linux" => {
+            let lower = asset_name.to_ascii_lowercase();
+            if lower.ends_with(".deb") {
+                Some(format!(
+                    "Verified package '{}' saved. Install with: sudo apt install ./{}",
+                    asset_name, asset_name
+                ))
+            } else if lower.ends_with(".rpm") {
+                Some(format!(
+                    "Verified package '{}' saved. Install with: sudo dnf install ./{}",
+                    asset_name, asset_name
+                ))
+            } else {
+                Some(format!(
+                    "Verified AppImage '{}' saved. Mark executable (chmod +x) and replace your existing AppImage.",
+                    asset_name
+                ))
+            }
+        }
+        _ => None,
+    }
 }
 
 struct VerifiedChecksumManifest {
@@ -1830,6 +1968,7 @@ pub(crate) async fn download_and_install_update(
         drop(verified_handle);
         None
     };
+    let guidance = platform_install_guidance(os, &sanitized_name);
     Ok((
         UpdateInstallResult {
             version: latest,
@@ -1841,6 +1980,7 @@ pub(crate) async fn download_and_install_update(
             checksum_verified: true,
             signature_verified,
             reused_cached,
+            guidance,
         },
         exit_guard,
     ))
@@ -2332,6 +2472,33 @@ mod tests {
         assert!(platform_supports_auto_install("windows"));
         assert!(!platform_supports_auto_install("linux"));
         assert!(!platform_supports_auto_install("macos"));
+        assert!(platform_install_guidance("windows", "setup.exe").is_none());
+        assert!(platform_install_guidance("macos", "app.dmg")
+            .unwrap()
+            .contains("Applications"));
+        assert!(platform_install_guidance("linux", "app.deb")
+            .unwrap()
+            .contains("apt install"));
+        assert!(platform_install_guidance("linux", "app.rpm")
+            .unwrap()
+            .contains("dnf install"));
+        assert!(platform_install_guidance("linux", "app.AppImage")
+            .unwrap()
+            .contains("chmod +x"));
+        assert!(validate_github_https_url(CORE_LATEST_RELEASE_API_URL).is_ok());
+        assert_eq!(
+            validate_release_page_url_with_prefix(
+                Some("https://github.com/Codfish789/NetworkHelper-Core/releases/tag/v1.7.0"),
+                CORE_REPO_PAGE_PREFIX
+            )
+            .as_deref(),
+            Some("https://github.com/Codfish789/NetworkHelper-Core/releases/tag/v1.7.0")
+        );
+        assert!(validate_release_page_url_with_prefix(
+            Some("https://github.com/evil/NetworkHelper-Core/releases/tag/v1.7.0"),
+            CORE_REPO_PAGE_PREFIX
+        )
+        .is_none());
     }
 
     #[test]

@@ -43,9 +43,13 @@ import {
 } from "../../components/ui";
 import { RuleEditorModal } from "../../components/modals/RuleEditorModal";
 
+type RuleStatusFilter = "all" | "ok" | "no_candidate" | "disabled";
+type RuleSortOrder = "default" | "latency" | "name";
+
 interface RulesTabProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
+  focusSearchSeq?: number;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
@@ -84,6 +88,7 @@ function groupIcon(groupName: string) {
 export function RulesTab({
   snapshot,
   activeJob,
+  focusSearchSeq = 0,
   onProbe,
   onCancelJob,
   onSaveRule,
@@ -99,6 +104,8 @@ export function RulesTab({
 }: RulesTabProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>("all");
+  const [sortOrder, setSortOrder] = useState<RuleSortOrder>("default");
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => new Set());
   const [initializedDefaultOpen, setInitializedDefaultOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<Rule | null>(null);
@@ -122,6 +129,21 @@ export function RulesTab({
   const [resettingBuiltins, setResettingBuiltins] = useState(false);
   const [resettingRuleId, setResettingRuleId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (focusSearchSeq > 0) {
+      searchInputRef.current?.focus();
+    }
+  }, [focusSearchSeq]);
+
+  const probeResultByRule = useMemo(() => {
+    const map = new Map<string, NonNullable<CoreSnapshot["lastResults"]>[number]>();
+    for (const r of snapshot.lastResults ?? []) {
+      map.set(r.ruleId, r);
+    }
+    return map;
+  }, [snapshot.lastResults]);
 
   const latencyByRule = useMemo(() => {
     const map = new Map<string, number>();
@@ -132,6 +154,19 @@ export function RulesTab({
   }, [snapshot.lastResults]);
 
   const rules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
+
+  const existingGroups = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of rules) {
+      const g = (r.group || "Custom").trim();
+      if (g && !seen.has(g)) {
+        seen.add(g);
+        out.push(g);
+      }
+    }
+    return out;
+  }, [rules]);
 
   const groupedSections = useMemo<GroupedRules[]>(() => {
     const q = query.trim().toLowerCase();
@@ -145,6 +180,20 @@ export function RulesTab({
       stats.total += 1;
       if (rule.enabled) stats.enabled += 1;
       unfilteredCounts.set(groupName, stats);
+
+      if (statusFilter !== "all") {
+        const res = probeResultByRule.get(rule.id);
+        const st = res?.status?.toLowerCase() ?? "";
+        if (statusFilter === "disabled") {
+          if (rule.enabled) continue;
+        } else if (statusFilter === "ok") {
+          if (!rule.enabled || (st !== "ok" && st !== "reused" && !res?.sniRescued)) continue;
+        } else if (statusFilter === "no_candidate") {
+          if (!rule.enabled || (st !== "no_candidate" && st !== "failed" && st !== "sni_blocked")) {
+            continue;
+          }
+        }
+      }
 
       if (q) {
         const matches =
@@ -162,7 +211,17 @@ export function RulesTab({
     }
 
     return order.map((name) => {
-      const list = byName.get(name)!;
+      const list = [...byName.get(name)!];
+      if (sortOrder === "latency") {
+        list.sort((a, b) => {
+          const la = latencyByRule.get(a.id) ?? Number.POSITIVE_INFINITY;
+          const lb = latencyByRule.get(b.id) ?? Number.POSITIVE_INFINITY;
+          if (la !== lb) return la - lb;
+          return a.name.localeCompare(b.name);
+        });
+      } else if (sortOrder === "name") {
+        list.sort((a, b) => a.name.localeCompare(b.name));
+      }
       const stats = unfilteredCounts.get(name) ?? { total: list.length, enabled: 0 };
       return {
         name,
@@ -171,7 +230,7 @@ export function RulesTab({
         enabledCount: stats.enabled,
       };
     });
-  }, [query, rules]);
+  }, [latencyByRule, probeResultByRule, query, rules, sortOrder, statusFilter]);
 
   // Expand the first group by default once rules are loaded
   useEffect(() => {
@@ -190,7 +249,7 @@ export function RulesTab({
     });
   };
 
-  const searching = query.trim().length > 0;
+  const searching = query.trim().length > 0 || statusFilter !== "all";
   const allRulesEnabled = rules.length > 0 && rules.every((r) => r.enabled);
   const hasBuiltins = rules.some((r) => r.builtin);
 
@@ -302,6 +361,7 @@ export function RulesTab({
         <div className="relative flex-1 min-w-[200px] max-w-[340px]">
           <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={searchInputRef}
             aria-label={t("rules.searchPlaceholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -398,24 +458,64 @@ export function RulesTab({
         </div>
       </div>
 
-      {/* Scene Presets */}
+      {/* Scene Presets, Status Filter Chips & Sort */}
       {rules.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-          <span className="text-[var(--muted)] mr-1">{t("rules.presetsLabel")}</span>
-          {SCENE_PRESETS.map((preset) => (
-            <Button
-              key={preset.id}
-              variant="secondary"
-              size="sm"
-              className="!h-7 !px-2.5 !text-[11.5px]"
-              aria-label={`${t("rules.presetsLabel")}: ${t(preset.labelKey)}`}
-              loading={applyingPreset === preset.id}
-              disabled={Boolean(applyingPreset && applyingPreset !== preset.id)}
-              onClick={() => void handleApplyPreset(preset)}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[var(--muted)] mr-1">{t("rules.presetsLabel")}</span>
+            {SCENE_PRESETS.map((preset) => (
+              <Button
+                key={preset.id}
+                variant="secondary"
+                size="sm"
+                className="!h-7 !px-2.5 !text-[11.5px]"
+                aria-label={`${t("rules.presetsLabel")}: ${t(preset.labelKey)}`}
+                loading={applyingPreset === preset.id}
+                disabled={Boolean(applyingPreset && applyingPreset !== preset.id)}
+                onClick={() => void handleApplyPreset(preset)}
+              >
+                {t(preset.labelKey)}
+              </Button>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1" role="group" aria-label={t("rules.tabRules")}>
+              {(
+                [
+                  ["all", t("rules.filterAll")],
+                  ["ok", t("rules.filterOk")],
+                  ["no_candidate", t("rules.filterNoCandidate")],
+                  ["disabled", t("rules.filterDisabled")],
+                ] as const
+              ).map(([val, label]) => (
+                <button
+                  key={val}
+                  type="button"
+                  aria-pressed={statusFilter === val}
+                  onClick={() => setStatusFilter(val)}
+                  className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors ${
+                    statusFilter === val
+                      ? "bg-[var(--primary-soft)] text-[var(--primary-text)]"
+                      : "bg-[var(--surface)] border border-[var(--divider)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <select
+              aria-label={t("rules.sortLabel")}
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value as RuleSortOrder)}
+              className="h-7 px-2 rounded-md bg-[var(--surface)] border border-[var(--border)] text-[11.5px] text-[var(--text)] cursor-pointer"
             >
-              {t(preset.labelKey)}
-            </Button>
-          ))}
+              <option value="default">{t("rules.sortDefault")}</option>
+              <option value="latency">{t("rules.sortLatency")}</option>
+              <option value="name">{t("rules.sortName")}</option>
+            </select>
+          </div>
         </div>
       )}
 
@@ -584,6 +684,11 @@ export function RulesTab({
         open={editorOpen}
         initialRule={editingRule}
         existingIds={rules.map((r) => r.id)}
+        existingGroups={existingGroups}
+        availableCdnProviders={(snapshot.cloudflare.providers ?? []).map((p) => ({
+          id: p.id,
+          name: p.name,
+        }))}
         onClose={() => setEditorOpen(false)}
         onSave={onSaveRule}
       />
@@ -703,7 +808,7 @@ export function RulesTab({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".yaml,.yml,.json,.txt"
+                  accept=".yaml,.yml,.json,.txt,.list,.hosts,.conf"
                   onChange={(e) => void handleImportFile(e)}
                   className="hidden"
                 />
@@ -729,6 +834,7 @@ export function RulesTab({
                 placeholder={t("rules.importPlaceholder")}
                 className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
               />
+              <p className="text-[11px] text-[var(--muted)]">{t("rules.importFormatsHint")}</p>
             </div>
           ) : (
             <input

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ClipboardEvent } from "react";
+import { useEffect, useId, useState, type ClipboardEvent } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import type {
   CdnProviderId,
@@ -19,6 +19,8 @@ interface RuleEditorModalProps {
   open: boolean;
   initialRule: Rule | null;
   existingIds?: string[];
+  existingGroups?: string[];
+  availableCdnProviders?: { id: string; name: string }[];
   onClose: () => void;
   onSave: (rule: Rule, isEdit: boolean) => Promise<void>;
 }
@@ -47,10 +49,13 @@ export function RuleEditorModal({
   open,
   initialRule,
   existingIds = [],
+  existingGroups = [],
+  availableCdnProviders = [],
   onClose,
   onSave,
 }: RuleEditorModalProps) {
   const { t } = useI18n();
+  const groupListId = useId();
   const isEdit = Boolean(initialRule);
 
   const [id, setId] = useState("");
@@ -304,11 +309,17 @@ export function RuleEditorModal({
               {t("rules.fieldGroup")}
             </span>
             <input
+              list={groupListId}
               value={group}
               onChange={(e) => setGroup(e.target.value)}
               placeholder="Custom"
               className={inputClass}
             />
+            <datalist id={groupListId}>
+              {Array.from(new Set(["Custom", ...existingGroups])).map((grp) => (
+                <option key={grp} value={grp} />
+              ))}
+            </datalist>
           </label>
         </div>
 
@@ -427,6 +438,27 @@ export function RuleEditorModal({
                     <option value="akamai">Akamai</option>
                     <option value="gcore">Gcore</option>
                     <option value="bunny">Bunny CDN</option>
+                    <option value="google-gfe">Google GFE</option>
+                    <option value="azure-frontdoor">Azure Front Door</option>
+                    {availableCdnProviders
+                      .filter(
+                        (p) =>
+                          ![
+                            "cloudflare",
+                            "fastly",
+                            "cloudfront",
+                            "akamai",
+                            "gcore",
+                            "bunny",
+                            "google-gfe",
+                            "azure-frontdoor",
+                          ].includes(p.id),
+                      )
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
                   </select>
                 </label>
 

@@ -19,6 +19,8 @@ import {
   IP_UPDATE_MIN_BACKOFF_SEC,
   IP_UPDATE_MIN_INTERVAL_SEC,
   isRoutablePublicIP,
+  isRoutablePublicIPOrCIDR,
+  isValidCustomCdnProviderId,
   isValidExactRuleDomain,
   isValidLoopbackIP,
   isValidLoopbackListen,
@@ -80,6 +82,8 @@ const VALID_CDN_PROVIDERS = new Set<string>([
   "akamai",
   "gcore",
   "bunny",
+  "google-gfe",
+  "azure-frontdoor",
 ]);
 const VALID_LOG_LEVELS = new Set<string>(["debug", "info", "warn", "error"]);
 const SAFE_CORE_CONFIG_SECTIONS = [
@@ -307,12 +311,30 @@ export function extractSafeCoreConfigPatch(
       const safeMap: Record<string, string[]> = {};
       for (const [provider, rawIps] of Object.entries(cdnCustom)) {
         const pid = provider.trim().toLowerCase();
-        if (!VALID_CDN_PROVIDERS.has(pid)) continue;
-        const ips = sanitizeStringArray(rawIps, isRoutablePublicIP);
+        const isBuiltin = VALID_CDN_PROVIDERS.has(pid);
+        if (!isBuiltin && !isValidCustomCdnProviderId(pid)) continue;
+        const ips = sanitizeStringArray(
+          rawIps,
+          isBuiltin ? isRoutablePublicIP : isRoutablePublicIPOrCIDR,
+        );
         if (ips && ips.length > 0) safeMap[pid] = ips;
       }
       if (Object.keys(safeMap).length > 0) {
         patch.cdnCustomIPs = safeMap;
+      }
+    }
+    const cdnSources = asRecord(probe.cdnSources);
+    if (cdnSources) {
+      const safeSources: Record<string, string> = {};
+      for (const [provider, rawUrl] of Object.entries(cdnSources)) {
+        const pid = provider.trim().toLowerCase();
+        if (!VALID_CDN_PROVIDERS.has(pid) && !isValidCustomCdnProviderId(pid)) continue;
+        if (typeof rawUrl === "string" && /^https:\/\/\S+$/i.test(rawUrl.trim())) {
+          safeSources[pid] = rawUrl.trim();
+        }
+      }
+      if (Object.keys(safeSources).length > 0) {
+        patch.cdnSources = safeSources;
       }
     }
     if (typeof probe.preferFamily === "string") {
@@ -442,7 +464,9 @@ function validateBackupRule(raw: unknown): Rule | null {
   }
   if (typeof obj.cdnProvider === "string") {
     const prov = obj.cdnProvider.trim().toLowerCase();
-    if (VALID_CDN_PROVIDERS.has(prov)) rule.cdnProvider = prov as CdnProviderId;
+    if (VALID_CDN_PROVIDERS.has(prov) || isValidCustomCdnProviderId(prov)) {
+      rule.cdnProvider = prov as CdnProviderId;
+    }
   }
   if (typeof obj.customSni === "string" && isValidExactRuleDomain(obj.customSni)) {
     rule.customSni = obj.customSni.trim().toLowerCase();

@@ -1,4 +1,4 @@
-import type { CoreSnapshot, PreferFamily } from "../types/api";
+import type { CoreSnapshot, PreferFamily, ResolverConfig } from "../types/api";
 
 export interface SchedulerSettingsValues {
   autoStart: boolean;
@@ -26,6 +26,34 @@ export type LogLevelSettingValue = "debug" | "info" | "warn" | "error";
 export interface LoggingSettingsValues {
   logLevel: LogLevelSettingValue;
   logFileEnabled: boolean;
+}
+
+export interface ProbeTuningSettingsValues {
+  timeoutMs: number;
+  concurrency: number;
+  samples: number;
+  rounds: number;
+  icmp: boolean;
+  tlsCheck: boolean;
+  latencyWeight: number;
+  speedWeight: number;
+  dualStackLoopback: boolean;
+  proxyAllowAll: boolean;
+  proxyAllowedDomains: string[];
+}
+
+export interface AlertsSettingsValues {
+  enabled: boolean;
+  provider: "webhook" | "telegram" | "gotify" | "bark";
+  url: string;
+  chatId: string;
+  events: string[];
+  cooldownSec: number;
+}
+
+export interface ResolversSettingsValues {
+  resolvers: ResolverConfig[];
+  fallbackToSystem: boolean;
 }
 
 export interface AdvancedSettingsValues {
@@ -175,6 +203,98 @@ export function normalizePreferFamily(raw?: unknown): PreferFamily {
     return val;
   }
   return "dual";
+}
+
+export function extractProbeTuningSettings(snapshot: CoreSnapshot): ProbeTuningSettingsValues {
+  const cfgProbe = asRecord(snapshot.config?.probe);
+  const cfgScore = asRecord(snapshot.config?.score);
+  const cfgHosts = asRecord(snapshot.config?.hosts);
+  const cfgProxy = asRecord(snapshot.config?.proxy);
+  const rawAllowed = Array.isArray(cfgProxy?.allowedDomains)
+    ? cfgProxy.allowedDomains.map((d) => String(d ?? "").trim()).filter(Boolean)
+    : [];
+  return {
+    timeoutMs:
+      typeof cfgProbe?.timeoutMs === "number" && cfgProbe.timeoutMs > 0
+        ? cfgProbe.timeoutMs
+        : 2000,
+    concurrency:
+      typeof cfgProbe?.concurrency === "number" && cfgProbe.concurrency > 0
+        ? cfgProbe.concurrency
+        : 64,
+    samples:
+      typeof cfgProbe?.samples === "number" && cfgProbe.samples > 0 ? cfgProbe.samples : 3,
+    rounds:
+      typeof cfgProbe?.rounds === "number" && cfgProbe.rounds > 0 ? cfgProbe.rounds : 2,
+    icmp: typeof cfgProbe?.icmp === "boolean" ? cfgProbe.icmp : true,
+    tlsCheck: typeof cfgProbe?.tlsCheck === "boolean" ? cfgProbe.tlsCheck : true,
+    latencyWeight:
+      typeof cfgScore?.latencyWeight === "number" && Number.isFinite(cfgScore.latencyWeight)
+        ? cfgScore.latencyWeight
+        : 0.7,
+    speedWeight:
+      typeof cfgScore?.speedWeight === "number" && Number.isFinite(cfgScore.speedWeight)
+        ? cfgScore.speedWeight
+        : 0.3,
+    dualStackLoopback: Boolean(cfgHosts?.dualStackLoopback ?? false),
+    proxyAllowAll:
+      typeof cfgProxy?.allowAll === "boolean"
+        ? cfgProxy.allowAll
+        : Boolean(snapshot.proxy.allowAll),
+    proxyAllowedDomains: rawAllowed,
+  };
+}
+
+export function extractAlertsSettings(snapshot: CoreSnapshot): AlertsSettingsValues {
+  const cfgAlerts = asRecord(snapshot.config?.alerts);
+  const rawProvider = String(
+    cfgAlerts?.provider ?? snapshot.alerts?.provider ?? "webhook",
+  ).toLowerCase();
+  const provider: AlertsSettingsValues["provider"] =
+    rawProvider === "telegram" || rawProvider === "gotify" || rawProvider === "bark"
+      ? rawProvider
+      : "webhook";
+  const events = Array.isArray(cfgAlerts?.events)
+    ? cfgAlerts.events.map((e) => String(e ?? "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  return {
+    enabled:
+      typeof cfgAlerts?.enabled === "boolean"
+        ? cfgAlerts.enabled
+        : Boolean(snapshot.alerts?.enabled ?? false),
+    provider,
+    url: typeof cfgAlerts?.url === "string" ? cfgAlerts.url.trim() : "",
+    chatId: typeof cfgAlerts?.chatId === "string" ? cfgAlerts.chatId.trim() : "",
+    events,
+    cooldownSec:
+      typeof cfgAlerts?.cooldownSec === "number" && cfgAlerts.cooldownSec >= 60
+        ? cfgAlerts.cooldownSec
+        : 1800,
+  };
+}
+
+export function extractResolversSettings(snapshot: CoreSnapshot): ResolversSettingsValues {
+  const rawList = Array.isArray(snapshot.config?.resolvers)
+    ? (snapshot.config.resolvers as unknown[])
+    : [];
+  const resolvers: ResolverConfig[] = rawList
+    .map((item) => asRecord(item))
+    .filter((rec): rec is Record<string, unknown> => Boolean(rec))
+    .map((rec) => ({
+      type: typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "doh",
+      address: typeof rec.address === "string" ? rec.address.trim() : "",
+      name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined,
+      serverName:
+        typeof rec.serverName === "string" && rec.serverName.trim()
+          ? rec.serverName.trim()
+          : undefined,
+      enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
+    }));
+  const fallbackToSystem =
+    typeof snapshot.config?.fallbackToSystem === "boolean"
+      ? snapshot.config.fallbackToSystem
+      : true;
+  return { resolvers, fallbackToSystem };
 }
 
 export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSettingsValues {
@@ -374,6 +494,34 @@ export function buildLoggingPatch(
   const patch: Record<string, unknown> = {};
   if (diff.logLevel !== undefined) patch.logLevel = diff.logLevel;
   if (diff.logFileEnabled !== undefined) patch.logFileEnabled = diff.logFileEnabled;
+  return patch;
+}
+
+export function buildProbeTuningPatch(
+  diff: Partial<ProbeTuningSettingsValues>,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  const probeInner: Record<string, unknown> = {};
+  if (diff.timeoutMs !== undefined) probeInner.timeoutMs = diff.timeoutMs;
+  if (diff.concurrency !== undefined) probeInner.concurrency = diff.concurrency;
+  if (diff.samples !== undefined) probeInner.samples = diff.samples;
+  if (diff.rounds !== undefined) probeInner.rounds = diff.rounds;
+  if (diff.icmp !== undefined) probeInner.icmp = diff.icmp;
+  if (diff.tlsCheck !== undefined) probeInner.tlsCheck = diff.tlsCheck;
+  if (Object.keys(probeInner).length > 0) patch.probe = probeInner;
+
+  const scoreInner: Record<string, unknown> = {};
+  if (diff.latencyWeight !== undefined) scoreInner.latencyWeight = diff.latencyWeight;
+  if (diff.speedWeight !== undefined) scoreInner.speedWeight = diff.speedWeight;
+  if (Object.keys(scoreInner).length > 0) patch.score = scoreInner;
+
+  if (diff.dualStackLoopback !== undefined) {
+    patch.hosts = { dualStackLoopback: diff.dualStackLoopback };
+  }
+  if (diff.proxyAllowAll !== undefined) patch.proxyAllowAll = diff.proxyAllowAll;
+  if (diff.proxyAllowedDomains !== undefined) {
+    patch.proxyAllowedDomains = diff.proxyAllowedDomains;
+  }
   return patch;
 }
 

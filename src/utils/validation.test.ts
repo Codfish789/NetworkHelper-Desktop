@@ -2,18 +2,24 @@ import { describe, expect, it } from "vitest";
 import {
   doLoopbackListenAddrsCollide,
   extractHostname,
+  extractListenPort,
   formatShortTime,
   formatThroughput,
   isRoutablePublicIP,
+  isRoutablePublicIPOrCIDR,
+  isValidAlertUrl,
+  isValidCustomCdnProviderId,
   isValidExactRuleDomain,
   isValidHostsDomain,
   isValidHostsIP,
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidResolverEntry,
   isValidRuleDomain,
   isValidSubscriptionInterval,
   parseClampedInt,
+  parseProxyExtraPorts,
   parseStrictInteger,
   pickEarliestNextTime,
   validateAdvancedSettingsDraft,
@@ -450,5 +456,70 @@ describe("validation helpers", () => {
     // Manual /etc/hosts domain validation strictly rejects wildcards
     expect(isValidHostsDomain("*.example.com")).toBe(false);
     expect(isValidHostsDomain("github.com")).toBe(true);
+  });
+
+  it("validates Phase-3 custom CDN provider IDs, CIDR entries, extra loopback ports, alert URLs, and resolvers", () => {
+    expect(isValidCustomCdnProviderId("my-cdn")).toBe(true);
+    expect(isValidCustomCdnProviderId("edge01")).toBe(true);
+    expect(isValidCustomCdnProviderId("a")).toBe(false);
+    expect(isValidCustomCdnProviderId("-bad")).toBe(false);
+    expect(isValidCustomCdnProviderId("UpperCase")).toBe(false);
+    expect(isValidCustomCdnProviderId("bad_id")).toBe(false);
+
+    expect(isRoutablePublicIPOrCIDR("1.1.1.1")).toBe(true);
+    expect(isRoutablePublicIPOrCIDR("104.16.0.0/16")).toBe(true);
+    expect(isRoutablePublicIPOrCIDR("2606:4700::/32")).toBe(true);
+    expect(isRoutablePublicIPOrCIDR("10.0.0.0/8")).toBe(false);
+    expect(isRoutablePublicIPOrCIDR("127.0.0.0/8")).toBe(false);
+    expect(isRoutablePublicIPOrCIDR("1.1.1.1/99")).toBe(false);
+
+    expect(extractListenPort("127.0.0.1:443")).toBe(443);
+    expect(extractListenPort("[::1]:8443")).toBe(8443);
+    expect(extractListenPort("off")).toBeNull();
+
+    expect(parseProxyExtraPorts("", [443, 80])).toEqual({ ok: true, ports: [] });
+    expect(parseProxyExtraPorts("8443, 8888", [443, 80])).toEqual({
+      ok: true,
+      ports: [8443, 8888],
+    });
+    expect(parseProxyExtraPorts("8443, 8443", [443, 80])).toEqual({
+      ok: false,
+      errorKey: "proxy.extraPortsCollision",
+    });
+    expect(parseProxyExtraPorts("443", [443, 80])).toEqual({
+      ok: false,
+      errorKey: "proxy.extraPortsCollision",
+    });
+    expect(parseProxyExtraPorts("70000", [443])).toEqual({
+      ok: false,
+      errorKey: "proxy.extraPortsInvalid",
+    });
+    expect(parseProxyExtraPorts("8001,8002,8003,8004,8005,8006,8007,8008,8009", [])).toEqual({
+      ok: false,
+      errorKey: "proxy.extraPortsLimit",
+    });
+
+    expect(isValidAlertUrl("")).toBe(true);
+    expect(isValidAlertUrl("https://hooks.example.com/notify")).toBe(true);
+    expect(isValidAlertUrl("http://127.0.0.1:8080/hook")).toBe(true);
+    expect(isValidAlertUrl("http://hooks.example.com/insecure")).toBe(false);
+    expect(isValidAlertUrl("ftp://hooks.example.com")).toBe(false);
+
+    expect(
+      isValidResolverEntry({ type: "doh", address: "https://1.1.1.1/dns-query" }),
+    ).toBe(true);
+    expect(
+      isValidResolverEntry({ type: "doh", address: "http://1.1.1.1/dns-query" }),
+    ).toBe(false);
+    expect(
+      isValidResolverEntry({
+        type: "dot",
+        address: "1.1.1.1:853",
+        serverName: "cloudflare-dns.com",
+      }),
+    ).toBe(true);
+    expect(isValidResolverEntry({ type: "udp", address: "8.8.8.8:53" })).toBe(true);
+    expect(isValidResolverEntry({ type: "udp", address: "8.8.8.8:99999" })).toBe(false);
+    expect(isValidResolverEntry({ type: "udp", address: "192.168.1.1:53" })).toBe(false);
   });
 });

@@ -67,6 +67,10 @@
     Pop $0
     nsExec::ExecToLog '"$SYSDIR\ipconfig.exe" /flushdns'
     Pop $0
+    ; Fail-safe cleanup of NetworkHelper Local Root CA trust from Windows Root certificate stores.
+    DetailPrint "Removing NetworkHelper Local Root CA trust (fail-safe)..."
+    nsExec::ExecToLog `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { foreach ($$store in @('Cert:\LocalMachine\Root', 'Cert:\CurrentUser\Root')) { if (Test-Path -LiteralPath $$store) { Get-ChildItem -LiteralPath $$store -ErrorAction SilentlyContinue | Where-Object { $$_.Subject -like '*CN=NetworkHelper Local Root CA*' } | ForEach-Object { Remove-Item -LiteralPath $$_.PSPath -Force -ErrorAction SilentlyContinue } } } } catch {}"`
+    Pop $0
     ; Remove per-user autostart registry entry so uninstall leaves no dead startup entry.
     ClearErrors
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NetworkHelperDesktop"

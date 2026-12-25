@@ -2,15 +2,19 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
+  Bell,
   ChevronDown,
   ChevronRight,
   Compass,
   Download,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
+  Send,
   Square,
+  Trash2,
   Undo2,
   Upload,
   Zap,
@@ -18,11 +22,15 @@ import {
 import {
   DEFAULT_DESKTOP_PREFERENCES,
   type AccentPreset,
+  type AlertsPatch,
+  type AlertTestResponse,
   type CoreSnapshot,
+  type CoreUpdateCheckResult,
   type DesktopLogLevel,
   type DesktopPreferences,
   type EngineServiceStatus,
   type PreferFamily,
+  type ResolverConfig,
   type ThemePreference,
   type UpdateCheckResult,
 } from "../types/api";
@@ -31,6 +39,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   CopyButton,
   SegmentedControl,
   SettingRow,
@@ -38,6 +47,8 @@ import {
 } from "../components/ui";
 import { PageShell } from "../components/layout/PageShell";
 import {
+  ALERT_MAX_COOLDOWN_SEC,
+  ALERT_MIN_COOLDOWN_SEC,
   formatShortTime,
   formatThroughput,
   IP_UPDATE_MAX_ATTEMPTS,
@@ -46,10 +57,14 @@ import {
   IP_UPDATE_MIN_ATTEMPTS,
   IP_UPDATE_MIN_BACKOFF_SEC,
   IP_UPDATE_MIN_INTERVAL_SEC,
+  isValidAlertUrl,
+  isValidResolverEntry,
+  isValidRuleDomain,
   LOG_MAX_BACKUPS,
   LOG_MAX_FILE_MB,
   LOG_MIN_BACKUPS,
   LOG_MIN_FILE_MB,
+  parseStrictInteger,
   PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC,
   PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC,
   SCHEDULER_MAX_INTERVAL_SEC,
@@ -62,13 +77,18 @@ import {
 } from "../utils/validation";
 import {
   extractAdvancedSettings,
+  extractAlertsSettings,
   extractIpAutoUpdateSettings,
+  extractProbeTuningSettings,
+  extractResolversSettings,
   extractSchedulerSettings,
   extractSpeedTestSettings,
   type AdvancedSettingsValues,
+  type AlertsSettingsValues,
   type ConfigGroupSubmission,
   type ConfigSaveResult,
   type IpAutoUpdateSettingsValues,
+  type ProbeTuningSettingsValues,
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "../utils/configDraft";
@@ -99,6 +119,13 @@ interface SettingsPageProps {
   onSaveAdvanced?: (
     submission: ConfigGroupSubmission<AdvancedSettingsValues>,
   ) => Promise<ConfigSaveResult<AdvancedSettingsValues> | void>;
+  onSaveResolvers?: (opts: {
+    resolvers: ResolverConfig[];
+    fallbackToSystem: boolean;
+  }) => Promise<void>;
+  onSaveProbeTuning?: (values: ProbeTuningSettingsValues) => Promise<void>;
+  onSaveAlerts?: (patch: AlertsPatch) => Promise<void>;
+  onTestAlert?: () => Promise<AlertTestResponse | undefined>;
   desktopPrefs?: DesktopPreferences;
   onChangeDesktopPrefs?: (next: DesktopPreferences) => Promise<void>;
   onChangeDesktopLogLevel?: (level: DesktopLogLevel) => Promise<void>;
@@ -106,6 +133,9 @@ interface SettingsPageProps {
   updateChecking: boolean;
   updateInstalling: boolean;
   updateInfo: UpdateCheckResult | null;
+  coreUpdateChecking?: boolean;
+  coreUpdateInfo?: CoreUpdateCheckResult | null;
+  onCheckCoreUpdate?: () => Promise<void>;
   autoInstallUpdates: boolean;
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
   onCheckUpdates: () => void;
@@ -179,6 +209,10 @@ export function SettingsPage({
   onToggleIpUpdateRuntime,
   onRunIpUpdateNow,
   onSaveAdvanced,
+  onSaveResolvers,
+  onSaveProbeTuning,
+  onSaveAlerts,
+  onTestAlert,
   desktopPrefs = DEFAULT_DESKTOP_PREFERENCES,
   onChangeDesktopPrefs,
   onChangeDesktopLogLevel,
@@ -186,6 +220,9 @@ export function SettingsPage({
   updateChecking,
   updateInstalling,
   updateInfo,
+  coreUpdateChecking = false,
+  coreUpdateInfo = null,
+  onCheckCoreUpdate,
   autoInstallUpdates,
   onChangeAutoInstallUpdates,
   onCheckUpdates,
@@ -263,7 +300,63 @@ export function SettingsPage({
 
   // Collapsible Advanced Settings draft state
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [resolversOpen, setResolversOpen] = useState(false);
+  const [probeTuningOpen, setProbeTuningOpen] = useState(false);
+  const [alertsOpen, setAlertsOpen] = useState(false);
   const [aboutPathsOpen, setAboutPathsOpen] = useState(false);
+
+  // Upstream DNS Resolvers draft state
+  const [resolversDraft, setResolversDraft] = useState<ResolverConfig[]>(
+    () => extractResolversSettings(snapshot).resolvers,
+  );
+  const [fallbackSystemDraft, setFallbackSystemDraft] = useState<boolean>(
+    () => extractResolversSettings(snapshot).fallbackToSystem,
+  );
+  const [newResolverType, setNewResolverType] = useState<"doh" | "dot" | "udp">("doh");
+  const [newResolverName, setNewResolverName] = useState("");
+  const [newResolverAddress, setNewResolverAddress] = useState("");
+  const [newResolverServerName, setNewResolverServerName] = useState("");
+  const [resolversDirty, setResolversDirty] = useState(false);
+  const [savingResolvers, setSavingResolvers] = useState(false);
+  const [resolversError, setResolversError] = useState<string | null>(null);
+
+  // Probe & Scoring Tuning draft state
+  const initProbeTuning = extractProbeTuningSettings(snapshot);
+  const [ptTimeoutMs, setPtTimeoutMs] = useState(() => String(initProbeTuning.timeoutMs));
+  const [ptConcurrency, setPtConcurrency] = useState(() => String(initProbeTuning.concurrency));
+  const [ptSamples, setPtSamples] = useState(() => String(initProbeTuning.samples));
+  const [ptRounds, setPtRounds] = useState(() => String(initProbeTuning.rounds));
+  const [ptIcmp, setPtIcmp] = useState(() => initProbeTuning.icmp);
+  const [ptTlsCheck, setPtTlsCheck] = useState(() => initProbeTuning.tlsCheck);
+  const [ptLatencyWeight, setPtLatencyWeight] = useState(() => String(initProbeTuning.latencyWeight));
+  const [ptSpeedWeight, setPtSpeedWeight] = useState(() => String(initProbeTuning.speedWeight));
+  const [ptDualStack, setPtDualStack] = useState(() => initProbeTuning.dualStackLoopback);
+  const [ptAllowAll, setPtAllowAll] = useState(() => initProbeTuning.proxyAllowAll);
+  const [ptAllowedDomainsText, setPtAllowedDomainsText] = useState(() =>
+    initProbeTuning.proxyAllowedDomains.join("\n"),
+  );
+  const [probeTuningDirty, setProbeTuningDirty] = useState(false);
+  const [savingProbeTuning, setSavingProbeTuning] = useState(false);
+  const [probeTuningError, setProbeTuningError] = useState<string | null>(null);
+
+  // Alerts & Notifications draft state
+  const initAlerts = extractAlertsSettings(snapshot);
+  const [alertsEnabled, setAlertsEnabled] = useState(() => initAlerts.enabled);
+  const [alertsProvider, setAlertsProvider] = useState<AlertsSettingsValues["provider"]>(
+    () => initAlerts.provider,
+  );
+  const [alertsUrl, setAlertsUrl] = useState(() => initAlerts.url);
+  const [alertsTokenDraft, setAlertsTokenDraft] = useState("");
+  const [alertsClearToken, setAlertsClearToken] = useState(false);
+  const [alertsChatId, setAlertsChatId] = useState(() => initAlerts.chatId);
+  const [alertsEvents, setAlertsEvents] = useState<string[]>(() => initAlerts.events);
+  const [alertsCooldownDraft, setAlertsCooldownDraft] = useState(() =>
+    String(initAlerts.cooldownSec),
+  );
+  const [alertsDirty, setAlertsDirty] = useState(false);
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [testingAlert, setTestingAlert] = useState(false);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
   const [enginePanelOpen, setEnginePanelOpen] = useState(false);
   const [restartingCore, setRestartingCore] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
@@ -361,7 +454,50 @@ export function SettingsPage({
     }
   }, [advDirty, snapshot]);
 
-  const anyDirty = schedDirty || speedDirty || ipDirty || advDirty;
+  useEffect(() => {
+    if (!resolversDirty) {
+      const next = extractResolversSettings(snapshot);
+      setResolversDraft(next.resolvers);
+      setFallbackSystemDraft(next.fallbackToSystem);
+      setResolversError(null);
+    }
+  }, [resolversDirty, snapshot]);
+
+  useEffect(() => {
+    if (!probeTuningDirty) {
+      const next = extractProbeTuningSettings(snapshot);
+      setPtTimeoutMs(String(next.timeoutMs));
+      setPtConcurrency(String(next.concurrency));
+      setPtSamples(String(next.samples));
+      setPtRounds(String(next.rounds));
+      setPtIcmp(next.icmp);
+      setPtTlsCheck(next.tlsCheck);
+      setPtLatencyWeight(String(next.latencyWeight));
+      setPtSpeedWeight(String(next.speedWeight));
+      setPtDualStack(next.dualStackLoopback);
+      setPtAllowAll(next.proxyAllowAll);
+      setPtAllowedDomainsText(next.proxyAllowedDomains.join("\n"));
+      setProbeTuningError(null);
+    }
+  }, [probeTuningDirty, snapshot]);
+
+  useEffect(() => {
+    if (!alertsDirty) {
+      const next = extractAlertsSettings(snapshot);
+      setAlertsEnabled(next.enabled);
+      setAlertsProvider(next.provider);
+      setAlertsUrl(next.url);
+      setAlertsTokenDraft("");
+      setAlertsClearToken(false);
+      setAlertsChatId(next.chatId);
+      setAlertsEvents(next.events);
+      setAlertsCooldownDraft(String(next.cooldownSec));
+      setAlertsError(null);
+    }
+  }, [alertsDirty, snapshot]);
+
+  const anyDirty =
+    schedDirty || speedDirty || ipDirty || advDirty || resolversDirty || probeTuningDirty || alertsDirty;
   useEffect(() => {
     onDirtyChange?.(anyDirty);
     return () => {
@@ -1404,6 +1540,910 @@ export function SettingsPage({
         </Card>
       </section>
 
+      {/* Collapsible Upstream DNS Resolvers */}
+      {onSaveResolvers && (
+        <section className="space-y-2">
+          <Card className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={resolversOpen}
+              onClick={() => setResolversOpen((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+            >
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text)]">
+                  {t("settings.sectionResolvers")}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                  {t("settings.sectionResolversDesc")}
+                </div>
+              </div>
+              {resolversOpen ? (
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              )}
+            </button>
+
+            {resolversOpen && (
+              <div className="border-t border-[var(--divider)]">
+                <SettingRow
+                  title={t("settings.resolversFallback")}
+                  description={t("settings.resolversFallbackDesc")}
+                >
+                  <Switch
+                    checked={fallbackSystemDraft}
+                    label={t("settings.resolversFallback")}
+                    onChange={(v) => {
+                      setFallbackSystemDraft(v);
+                      setResolversDirty(true);
+                      if (resolversError) setResolversError(null);
+                    }}
+                  />
+                </SettingRow>
+
+                <div className="px-5 py-3.5 space-y-2.5 border-b border-[var(--divider)]">
+                  {resolversDraft.length === 0 ? (
+                    <p className="text-[12px] text-[var(--muted)]">{t("settings.resolverEmpty")}</p>
+                  ) : (
+                    <div className="divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] bg-[var(--bg)]">
+                      {resolversDraft.map((res, idx) => (
+                        <div
+                          key={`${res.type}-${res.address}-${idx}`}
+                          className="px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <Badge tone="neutral" className="uppercase !text-[10px]">
+                                {res.type}
+                              </Badge>
+                              <span className="font-medium text-[var(--text)] truncate">
+                                {res.name || res.address}
+                              </span>
+                            </div>
+                            <div className="font-mono text-[11px] text-[var(--muted)] truncate mt-0.5">
+                              {res.address}
+                              {res.serverName ? ` (SNI: ${res.serverName})` : ""}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <Switch
+                              checked={res.enabled !== false}
+                              label={res.name || res.address}
+                              onChange={(checked) => {
+                                setResolversDraft((prev) =>
+                                  prev.map((item, i) =>
+                                    i === idx ? { ...item, enabled: checked } : item,
+                                  ),
+                                );
+                                setResolversDirty(true);
+                                if (resolversError) setResolversError(null);
+                              }}
+                            />
+                            <button
+                              type="button"
+                              aria-label={`${t("common.delete")} ${res.name || res.address}`}
+                              onClick={() => {
+                                setResolversDraft((prev) => prev.filter((_, i) => i !== idx));
+                                setResolversDirty(true);
+                                if (resolversError) setResolversError(null);
+                              }}
+                              className="p-1 rounded text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Add Resolver Row */}
+                  <div className="pt-1 space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <select
+                        aria-label={t("settings.resolverType")}
+                        value={newResolverType}
+                        onChange={(e) => {
+                          setNewResolverType(e.target.value as "doh" | "dot" | "udp");
+                          if (resolversError) setResolversError(null);
+                        }}
+                        className="sm:col-span-2 px-2 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] cursor-pointer"
+                      >
+                        <option value="doh">DoH</option>
+                        <option value="dot">DoT</option>
+                        <option value="udp">UDP</option>
+                      </select>
+                      <input
+                        aria-label={t("settings.resolverName")}
+                        value={newResolverName}
+                        onChange={(e) => setNewResolverName(e.target.value)}
+                        placeholder={t("settings.resolverName")}
+                        className="sm:col-span-3 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                      />
+                      <input
+                        aria-label={t("settings.resolverAddress")}
+                        value={newResolverAddress}
+                        onChange={(e) => {
+                          setNewResolverAddress(e.target.value);
+                          if (resolversError) setResolversError(null);
+                        }}
+                        placeholder={
+                          newResolverType === "doh"
+                            ? "https://1.1.1.1/dns-query"
+                            : newResolverType === "dot"
+                              ? "1.1.1.1:853"
+                              : "8.8.8.8:53"
+                        }
+                        className="sm:col-span-5 px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                      />
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="sm:col-span-2"
+                        icon={<Plus className="w-3.5 h-3.5" />}
+                        disabled={!newResolverAddress.trim()}
+                        onClick={() => {
+                          const cand: ResolverConfig = {
+                            type: newResolverType,
+                            address: newResolverAddress.trim(),
+                            name: newResolverName.trim() || undefined,
+                            serverName:
+                              newResolverType === "dot" && newResolverServerName.trim()
+                                ? newResolverServerName.trim()
+                                : undefined,
+                            enabled: true,
+                          };
+                          if (!isValidResolverEntry(cand)) {
+                            setResolversError(t("settings.validationResolverInvalid"));
+                            return;
+                          }
+                          setResolversDraft((prev) => [...prev, cand]);
+                          setNewResolverName("");
+                          setNewResolverAddress("");
+                          setNewResolverServerName("");
+                          setResolversDirty(true);
+                          setResolversError(null);
+                        }}
+                      >
+                        {t("settings.resolverAdd")}
+                      </Button>
+                    </div>
+                    {newResolverType === "dot" && (
+                      <input
+                        aria-label={t("settings.resolverServerName")}
+                        value={newResolverServerName}
+                        onChange={(e) => setNewResolverServerName(e.target.value)}
+                        placeholder={t("settings.resolverServerName")}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                      />
+                    )}
+                  </div>
+                </div>
+
+                <div className="px-5 py-3 bg-[var(--surface-subtle)] space-y-2.5">
+                  {resolversError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{resolversError}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    {resolversDirty && (
+                      <>
+                        <Badge tone="warn" className="nh-chip-in">
+                          {t("settings.unsavedChanges")}
+                        </Badge>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon={<Undo2 className="w-3.5 h-3.5" />}
+                          disabled={savingResolvers}
+                          onClick={() => setResolversDirty(false)}
+                        >
+                          {t("common.discard")}
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!resolversDirty}
+                      loading={savingResolvers}
+                      onClick={async () => {
+                        const hasActive = resolversDraft.some((r) => r.enabled !== false);
+                        if (!hasActive && !fallbackSystemDraft) {
+                          setResolversError(t("settings.validationResolversNeedOne"));
+                          return;
+                        }
+                        for (const r of resolversDraft) {
+                          if (!isValidResolverEntry(r)) {
+                            setResolversError(t("settings.validationResolverInvalid"));
+                            return;
+                          }
+                        }
+                        setResolversError(null);
+                        setSavingResolvers(true);
+                        try {
+                          await onSaveResolvers({
+                            resolvers: resolversDraft,
+                            fallbackToSystem: fallbackSystemDraft,
+                          });
+                          setResolversDirty(false);
+                        } catch {
+                          // preserve dirty draft on error
+                        } finally {
+                          setSavingResolvers(false);
+                        }
+                      }}
+                    >
+                      {t("common.save")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Card>
+        </section>
+      )}
+
+      {/* Collapsible Probe & Scoring Tuning */}
+      {onSaveProbeTuning && (
+        <section className="space-y-2">
+          <Card className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={probeTuningOpen}
+              onClick={() => setProbeTuningOpen((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+            >
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text)]">
+                  {t("settings.sectionProbeTuning")}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                  {t("settings.sectionProbeTuningDesc")}
+                </div>
+              </div>
+              {probeTuningOpen ? (
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              )}
+            </button>
+
+            {probeTuningOpen && (
+              <div className="border-t border-[var(--divider)]">
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] grid grid-cols-2 sm:grid-cols-3 gap-3 text-[12px] text-[var(--text-secondary)]">
+                  <label className="block space-y-1">
+                    <span>{t("settings.probeTimeoutMs")}</span>
+                    <input
+                      type="number"
+                      min={100}
+                      max={30000}
+                      value={ptTimeoutMs}
+                      onChange={(e) => {
+                        setPtTimeoutMs(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.probeConcurrency")}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={128}
+                      value={ptConcurrency}
+                      onChange={(e) => {
+                        setPtConcurrency(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.probeSamples")}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={16}
+                      value={ptSamples}
+                      onChange={(e) => {
+                        setPtSamples(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.probeRounds")}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={ptRounds}
+                      onChange={(e) => {
+                        setPtRounds(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.scoreLatencyWeight")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step="0.1"
+                      value={ptLatencyWeight}
+                      onChange={(e) => {
+                        setPtLatencyWeight(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span>{t("settings.scoreSpeedWeight")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step="0.1"
+                      value={ptSpeedWeight}
+                      onChange={(e) => {
+                        setPtSpeedWeight(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                    />
+                  </label>
+                </div>
+
+                <SettingRow title={t("settings.probeIcmp")}>
+                  <Switch
+                    checked={ptIcmp}
+                    label={t("settings.probeIcmp")}
+                    onChange={(v) => {
+                      setPtIcmp(v);
+                      setProbeTuningDirty(true);
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow title={t("settings.probeTlsCheck")}>
+                  <Switch
+                    checked={ptTlsCheck}
+                    label={t("settings.probeTlsCheck")}
+                    onChange={(v) => {
+                      setPtTlsCheck(v);
+                      setProbeTuningDirty(true);
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title={t("settings.hostsDualStackLoopback")}
+                  description={t("settings.hostsDualStackLoopbackDesc")}
+                >
+                  <Switch
+                    checked={ptDualStack}
+                    label={t("settings.hostsDualStackLoopback")}
+                    onChange={(v) => {
+                      setPtDualStack(v);
+                      setProbeTuningDirty(true);
+                    }}
+                  />
+                </SettingRow>
+                <SettingRow
+                  title={t("settings.proxyAllowAll")}
+                  description={t("settings.proxyAllowAllDesc")}
+                >
+                  <Switch
+                    checked={ptAllowAll}
+                    label={t("settings.proxyAllowAll")}
+                    onChange={(v) => {
+                      setPtAllowAll(v);
+                      setProbeTuningDirty(true);
+                    }}
+                  />
+                </SettingRow>
+
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] space-y-1">
+                  <label className="block space-y-1">
+                    <span className="text-[12.5px] font-medium text-[var(--text)]">
+                      {t("settings.proxyAllowedDomains")}
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={ptAllowedDomainsText}
+                      onChange={(e) => {
+                        setPtAllowedDomainsText(e.target.value);
+                        setProbeTuningDirty(true);
+                        if (probeTuningError) setProbeTuningError(null);
+                      }}
+                      placeholder={"example.com\n*.example.org"}
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] resize-y"
+                    />
+                  </label>
+                </div>
+
+                <div className="px-5 py-3 bg-[var(--surface-subtle)] space-y-2.5">
+                  {probeTuningError && (
+                    <div
+                      role="alert"
+                      className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>{probeTuningError}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-end gap-2">
+                    {probeTuningDirty && (
+                      <>
+                        <Badge tone="warn" className="nh-chip-in">
+                          {t("settings.unsavedChanges")}
+                        </Badge>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          icon={<Undo2 className="w-3.5 h-3.5" />}
+                          disabled={savingProbeTuning}
+                          onClick={() => setProbeTuningDirty(false)}
+                        >
+                          {t("common.discard")}
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!probeTuningDirty}
+                      loading={savingProbeTuning}
+                      onClick={async () => {
+                        const timeoutMs = parseStrictInteger(ptTimeoutMs);
+                        if (timeoutMs === null || timeoutMs < 100 || timeoutMs > 30000) {
+                          setProbeTuningError(t("settings.validationProbeTimeout"));
+                          return;
+                        }
+                        const concurrency = parseStrictInteger(ptConcurrency);
+                        if (concurrency === null || concurrency < 1 || concurrency > 128) {
+                          setProbeTuningError(t("settings.validationProbeConcurrency"));
+                          return;
+                        }
+                        const samples = parseStrictInteger(ptSamples);
+                        if (samples === null || samples < 1 || samples > 16) {
+                          setProbeTuningError(t("settings.validationProbeSamples"));
+                          return;
+                        }
+                        const rounds = parseStrictInteger(ptRounds);
+                        if (rounds === null || rounds < 1 || rounds > 10) {
+                          setProbeTuningError(t("settings.validationProbeRounds"));
+                          return;
+                        }
+                        const latencyWeight = Number(ptLatencyWeight.trim());
+                        const speedWeight = Number(ptSpeedWeight.trim());
+                        if (
+                          !Number.isFinite(latencyWeight) ||
+                          !Number.isFinite(speedWeight) ||
+                          latencyWeight < 0 ||
+                          latencyWeight > 1000 ||
+                          speedWeight < 0 ||
+                          speedWeight > 1000 ||
+                          (latencyWeight === 0 && speedWeight === 0)
+                        ) {
+                          setProbeTuningError(t("settings.validationScoreWeight"));
+                          return;
+                        }
+                        const proxyAllowedDomains = ptAllowedDomainsText
+                          .split(/[\n,]+/)
+                          .map((s) => s.trim().toLowerCase())
+                          .filter(Boolean);
+                        for (const dom of proxyAllowedDomains) {
+                          if (!isValidRuleDomain(dom)) {
+                            setProbeTuningError(
+                              t("settings.validationProxyAllowedDomain", { domain: dom }),
+                            );
+                            return;
+                          }
+                        }
+                        setProbeTuningError(null);
+                        setSavingProbeTuning(true);
+                        try {
+                          await onSaveProbeTuning({
+                            timeoutMs,
+                            concurrency,
+                            samples,
+                            rounds,
+                            icmp: ptIcmp,
+                            tlsCheck: ptTlsCheck,
+                            latencyWeight,
+                            speedWeight,
+                            dualStackLoopback: ptDualStack,
+                            proxyAllowAll: ptAllowAll,
+                            proxyAllowedDomains,
+                          });
+                          setProbeTuningDirty(false);
+                        } catch {
+                          // retain dirty draft
+                        } finally {
+                          setSavingProbeTuning(false);
+                        }
+                      }}
+                    >
+                      {t("common.save")}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </Card>
+        </section>
+      )}
+
+      {/* Collapsible Alerts & Notifications */}
+      {(onSaveAlerts || onChangeDesktopPrefs) && (
+        <section className="space-y-2">
+          <Card className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={alertsOpen}
+              onClick={() => setAlertsOpen((v) => !v)}
+              className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+            >
+              <div className="flex items-start gap-2.5">
+                <Bell className="w-4 h-4 text-[var(--primary)] mt-0.5 shrink-0" />
+                <div>
+                  <div className="text-[13px] font-semibold text-[var(--text)]">
+                    {t("settings.sectionAlerts")}
+                  </div>
+                  <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+                    {t("settings.sectionAlertsDesc")}
+                  </div>
+                </div>
+              </div>
+              {alertsOpen ? (
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              )}
+            </button>
+
+            {alertsOpen && (
+              <div className="border-t border-[var(--divider)]">
+                <SettingRow
+                  title={t("settings.desktopNotifyTitle")}
+                  description={t("settings.desktopNotifyDesc")}
+                >
+                  <Switch
+                    checked={desktopPrefs.desktopNotifications}
+                    disabled={savingPrefs || !onChangeDesktopPrefs}
+                    label={t("settings.desktopNotifyTitle")}
+                    onChange={async (checked) => {
+                      if (!onChangeDesktopPrefs) return;
+                      setSavingPrefs(true);
+                      try {
+                        await onChangeDesktopPrefs({
+                          ...desktopPrefs,
+                          desktopNotifications: checked,
+                        });
+                      } finally {
+                        setSavingPrefs(false);
+                      }
+                    }}
+                  />
+                </SettingRow>
+
+                {onSaveAlerts && (
+                  <>
+                    <SettingRow
+                      title={t("settings.alertsEnabledTitle")}
+                      description={t("settings.alertsEnabledDesc")}
+                    >
+                      <Switch
+                        checked={alertsEnabled}
+                        label={t("settings.alertsEnabledTitle")}
+                        onChange={(v) => {
+                          setAlertsEnabled(v);
+                          setAlertsDirty(true);
+                          if (alertsError) setAlertsError(null);
+                        }}
+                      />
+                    </SettingRow>
+
+                    <div className="px-5 py-3.5 border-b border-[var(--divider)] space-y-3 text-[12px] text-[var(--text-secondary)]">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="block space-y-1">
+                          <span>{t("settings.alertsProvider")}</span>
+                          <select
+                            aria-label={t("settings.alertsProvider")}
+                            value={alertsProvider}
+                            onChange={(e) => {
+                              setAlertsProvider(
+                                e.target.value as AlertsSettingsValues["provider"],
+                              );
+                              setAlertsDirty(true);
+                              if (alertsError) setAlertsError(null);
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] cursor-pointer"
+                          >
+                            <option value="webhook">Webhook</option>
+                            <option value="telegram">Telegram</option>
+                            <option value="gotify">Gotify</option>
+                            <option value="bark">Bark</option>
+                          </select>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span>{t("settings.alertsCooldownSec")}</span>
+                          <input
+                            type="number"
+                            min={ALERT_MIN_COOLDOWN_SEC}
+                            max={ALERT_MAX_COOLDOWN_SEC}
+                            value={alertsCooldownDraft}
+                            onChange={(e) => {
+                              setAlertsCooldownDraft(e.target.value);
+                              setAlertsDirty(true);
+                              if (alertsError) setAlertsError(null);
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] tabular-nums"
+                          />
+                        </label>
+                      </div>
+
+                      <label className="block space-y-1">
+                        <span>{t("settings.alertsUrl")}</span>
+                        <input
+                          aria-label={t("settings.alertsUrl")}
+                          value={alertsUrl}
+                          onChange={(e) => {
+                            setAlertsUrl(e.target.value);
+                            setAlertsDirty(true);
+                            if (alertsError) setAlertsError(null);
+                          }}
+                          placeholder={t("settings.alertsUrlPlaceholder")}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                        />
+                      </label>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span>{t("settings.alertsToken")}</span>
+                          <div className="flex items-center gap-2">
+                            {(snapshot.alerts?.tokenConfigured ||
+                              Boolean(
+                                (snapshot.config?.alerts as { tokenConfigured?: boolean } | undefined)
+                                  ?.tokenConfigured,
+                              )) &&
+                              !alertsClearToken && (
+                                <Badge tone="success">
+                                  {t("settings.alertsTokenConfigured")}
+                                </Badge>
+                              )}
+                            {(snapshot.alerts?.tokenConfigured ||
+                              Boolean(
+                                (snapshot.config?.alerts as { tokenConfigured?: boolean } | undefined)
+                                  ?.tokenConfigured,
+                              )) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAlertsClearToken(true);
+                                  setAlertsTokenDraft("");
+                                  setAlertsDirty(true);
+                                }}
+                                className="text-[11px] text-[var(--danger)] hover:underline cursor-pointer"
+                              >
+                                {t("settings.alertsTokenClear")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          type="password"
+                          aria-label={t("settings.alertsToken")}
+                          value={alertsTokenDraft}
+                          onChange={(e) => {
+                            setAlertsTokenDraft(e.target.value);
+                            setAlertsClearToken(false);
+                            setAlertsDirty(true);
+                          }}
+                          placeholder={
+                            snapshot.alerts?.tokenConfigured && !alertsClearToken
+                              ? t("settings.alertsTokenKeepPlaceholder")
+                              : t("settings.alertsTokenPlaceholder")
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                        />
+                      </div>
+
+                      {alertsProvider === "telegram" && (
+                        <label className="block space-y-1">
+                          <span>{t("settings.alertsChatId")}</span>
+                          <input
+                            aria-label={t("settings.alertsChatId")}
+                            value={alertsChatId}
+                            onChange={(e) => {
+                              setAlertsChatId(e.target.value);
+                              setAlertsDirty(true);
+                            }}
+                            placeholder="123456789"
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)]"
+                          />
+                        </label>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-medium text-[var(--text)]">
+                          {t("settings.alertsEvents")}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {(
+                            [
+                              ["health_fail", t("settings.alertsEventHealthFail")],
+                              ["ip_update_fail", t("settings.alertsEventIpUpdateFail")],
+                              ["subscription_fail", t("settings.alertsEventSubFail")],
+                              ["ca_expiring", t("settings.alertsEventCaExpiring")],
+                            ] as const
+                          ).map(([evId, label]) => {
+                            const checked = alertsEvents.includes(evId);
+                            return (
+                              <div key={evId} className="flex items-center gap-2">
+                                <Checkbox
+                                  checked={checked}
+                                  label={label}
+                                  onChange={(next) => {
+                                    setAlertsEvents((prev) =>
+                                      next
+                                        ? Array.from(new Set([...prev, evId]))
+                                        : prev.filter((x) => x !== evId),
+                                    );
+                                    setAlertsDirty(true);
+                                  }}
+                                />
+                                <span className="text-[12px] text-[var(--text)]">{label}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {snapshot.alerts && (
+                        <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-[var(--muted)] tabular-nums">
+                          <span>
+                            {t("settings.alertsStats", {
+                              sent: snapshot.alerts.sentCount,
+                              failed: snapshot.alerts.failedCount,
+                            })}
+                          </span>
+                          {snapshot.alerts.lastError && (
+                            <span role="alert" className="text-[var(--warn)] break-words">
+                              {snapshot.alerts.lastError}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="px-5 py-3 bg-[var(--surface-subtle)] space-y-2.5">
+                      {alertsError && (
+                        <div
+                          role="alert"
+                          className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{alertsError}</span>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        {onTestAlert ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            icon={<Send className="w-3.5 h-3.5" />}
+                            loading={testingAlert}
+                            disabled={savingAlerts}
+                            onClick={async () => {
+                              setTestingAlert(true);
+                              try {
+                                await onTestAlert();
+                              } finally {
+                                setTestingAlert(false);
+                              }
+                            }}
+                          >
+                            {t("settings.alertsSendTest")}
+                          </Button>
+                        ) : (
+                          <span />
+                        )}
+                        <div className="flex items-center gap-2">
+                          {alertsDirty && (
+                            <>
+                              <Badge tone="warn" className="nh-chip-in">
+                                {t("settings.unsavedChanges")}
+                              </Badge>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                icon={<Undo2 className="w-3.5 h-3.5" />}
+                                disabled={savingAlerts}
+                                onClick={() => setAlertsDirty(false)}
+                              >
+                                {t("common.discard")}
+                              </Button>
+                            </>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={!alertsDirty}
+                            loading={savingAlerts}
+                            onClick={async () => {
+                              const urlClean = alertsUrl.trim();
+                              if (!isValidAlertUrl(urlClean)) {
+                                setAlertsError(t("settings.validationAlertsUrl"));
+                                return;
+                              }
+                              const cooldown = parseStrictInteger(alertsCooldownDraft);
+                              if (
+                                cooldown === null ||
+                                cooldown < ALERT_MIN_COOLDOWN_SEC ||
+                                cooldown > ALERT_MAX_COOLDOWN_SEC
+                              ) {
+                                setAlertsError(t("settings.validationAlertsCooldown"));
+                                return;
+                              }
+                              setAlertsError(null);
+                              setSavingAlerts(true);
+                              try {
+                                const patch: AlertsPatch = {
+                                  enabled: alertsEnabled,
+                                  provider: alertsProvider,
+                                  url: urlClean,
+                                  chatId: alertsChatId.trim(),
+                                  events: alertsEvents,
+                                  cooldownSec: cooldown,
+                                };
+                                if (alertsClearToken) {
+                                  patch.token = "";
+                                } else if (alertsTokenDraft.trim()) {
+                                  patch.token = alertsTokenDraft.trim();
+                                }
+                                await onSaveAlerts(patch);
+                                setAlertsTokenDraft("");
+                                setAlertsClearToken(false);
+                                setAlertsDirty(false);
+                              } catch {
+                                // retain dirty draft
+                              } finally {
+                                setSavingAlerts(false);
+                              }
+                            }}
+                          >
+                            {t("common.save")}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </Card>
+        </section>
+      )}
+
       {/* Collapsible Advanced Settings */}
       {onSaveAdvanced && (
         <section className="space-y-2">
@@ -1838,6 +2878,46 @@ export function SettingsPage({
               onChange={onChangeAutoInstallUpdates}
             />
           </SettingRow>
+
+          {onCheckCoreUpdate && (
+            <SettingRow
+              title={`${t("settings.coreUpdateTitle")} v${snapshot.info?.version || "—"}`}
+              description={
+                coreUpdateInfo
+                  ? coreUpdateInfo.noReleaseYet
+                    ? t("settings.coreUpdateNoRelease")
+                    : coreUpdateInfo.updateAvailable
+                      ? t("settings.coreUpdateAvailable", {
+                          latest: coreUpdateInfo.latestVersion,
+                          current: coreUpdateInfo.currentVersion,
+                        })
+                      : t("settings.coreUpdateUpToDate", {
+                          version: coreUpdateInfo.currentVersion,
+                        })
+                  : t("settings.coreVersionLabel")
+              }
+            >
+              {coreUpdateInfo && !coreUpdateInfo.noReleaseYet && (
+                <Badge
+                  tone={coreUpdateInfo.updateAvailable ? "primary" : "success"}
+                  dot={coreUpdateInfo.updateAvailable}
+                >
+                  {coreUpdateInfo.updateAvailable
+                    ? t("update.availableBadge", { version: coreUpdateInfo.latestVersion })
+                    : t("update.upToDate")}
+                </Badge>
+              )}
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                loading={coreUpdateChecking}
+                onClick={() => void onCheckCoreUpdate()}
+              >
+                {t("settings.coreUpdateCheck")}
+              </Button>
+            </SettingRow>
+          )}
         </Card>
       </section>
 

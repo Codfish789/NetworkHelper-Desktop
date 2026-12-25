@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   CoreSnapshot,
   JobSnapshot,
@@ -20,6 +20,7 @@ type RulesSection = "rules" | "subscriptions";
 interface RulesPageProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
+  focusSearchSeq?: number;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
@@ -45,6 +46,12 @@ export function RulesPage(props: RulesPageProps) {
   const { t } = useI18n();
   const [tab, setTab] = useState<RulesSection>("rules");
 
+  useEffect(() => {
+    if (props.focusSearchSeq && props.focusSearchSeq > 0) {
+      setTab("rules");
+    }
+  }, [props.focusSearchSeq]);
+
   return (
     <PageShell
       title={t("rules.title")}
@@ -65,6 +72,7 @@ export function RulesPage(props: RulesPageProps) {
           <RulesTab
             snapshot={props.snapshot}
             activeJob={props.activeJob}
+            focusSearchSeq={props.focusSearchSeq}
             onProbe={props.onProbe}
             onCancelJob={props.onCancelJob}
             onSaveRule={props.onSaveRule}

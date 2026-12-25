@@ -1,13 +1,18 @@
 import type {
+  AlertTestResponse,
   AuditEntry,
   CoreSnapshot,
+  CoreUpdateCheckResult,
+  DiagnosticsHistoryResponse,
   DNSResolveResponse,
   DomainDiagnoseReport,
+  FirefoxPolicyResponse,
   FlushResult,
   HealthReport,
   HostsBackupDocument,
   HostsRawDocument,
   JobSnapshot,
+  ProxyDomainStatsResponse,
   ProxySNICacheResponse,
   ProxyUpstreamsResponse,
   Rule,
@@ -118,14 +123,76 @@ export function applyDemoProviderIps(
   providerId: string,
   ips: string[],
 ): CoreSnapshot {
+  const existing = s.cloudflare.providers ?? [];
+  const found = existing.some((p) => p.id === providerId);
+  const nextProviders = found
+    ? existing.map((p) => (p.id === providerId ? { ...p, customIps: ips } : p))
+    : [
+        ...existing,
+        {
+          id: providerId,
+          name: providerId,
+          origin: "custom",
+          poolSize: ips.length,
+          customIps: ips,
+          sampleIps: ips.slice(0, 3),
+        },
+      ];
   return {
     ...s,
     cloudflare: {
       ...s.cloudflare,
       customIps: providerId === "cloudflare" ? ips : s.cloudflare.customIps,
-      providers: (s.cloudflare.providers ?? []).map((p) =>
-        p.id === providerId ? { ...p, customIps: ips } : p,
-      ),
+      providers: nextProviders,
+    },
+  };
+}
+
+export function applyDemoProviderSource(
+  s: CoreSnapshot,
+  providerId: string,
+  sourceUrl: string,
+): CoreSnapshot {
+  const cleanUrl = sourceUrl.trim();
+  const cfgProbe = (s.config?.probe as Record<string, unknown> | undefined) ?? {};
+  const prevSources =
+    cfgProbe.cdnSources && typeof cfgProbe.cdnSources === "object"
+      ? { ...(cfgProbe.cdnSources as Record<string, string>) }
+      : {};
+  if (cleanUrl) prevSources[providerId] = cleanUrl;
+  else delete prevSources[providerId];
+
+  const existing = s.cloudflare.providers ?? [];
+  const found = existing.some((p) => p.id === providerId);
+  const nextProviders = found
+    ? existing.map((p) =>
+        p.id === providerId ? { ...p, source: cleanUrl || undefined } : p,
+      )
+    : [
+        ...existing,
+        {
+          id: providerId,
+          name: providerId,
+          source: cleanUrl || undefined,
+          origin: "custom",
+          poolSize: 0,
+          customIps: [],
+          sampleIps: [],
+        },
+      ];
+  return {
+    ...s,
+    configVersion: s.configVersion + 1,
+    config: {
+      ...s.config,
+      probe: {
+        ...cfgProbe,
+        cdnSources: prevSources,
+      },
+    },
+    cloudflare: {
+      ...s.cloudflare,
+      providers: nextProviders,
     },
   };
 }
@@ -442,6 +509,7 @@ export function buildDemoDomainDiagnose(
         { strategy: "passthrough", ok: true, latencyMs: 55.6 },
       ],
       httpStatus: 200,
+      echSupported: false,
       verdict: "sni_blocked",
       recommendedAction: sniActive ? "use_passthrough" : "enable_sni_guard",
       summary: `Real SNI blocked on ${clean} (23.218.210.44), but evasion succeeded with: random, empty, fragment, passthrough`,
@@ -467,6 +535,7 @@ export function buildDemoDomainDiagnose(
       { strategy: "passthrough", ok: true, latencyMs: 37.5 },
     ],
     httpStatus: 200,
+    echSupported: true,
     verdict: "healthy",
     recommendedAction: "none",
     summary: `${clean} is directly reachable via 140.82.121.4 (TCP 28.5ms, TLS OK)`,
@@ -538,6 +607,151 @@ export function buildDemoFlushResult(): FlushResult {
 
 export function buildDemoStateReset(): StateResetResponse {
   return { reset: true, backupPath: "state.json.bak" };
+}
+
+export function buildDemoProxyStats(): ProxyDomainStatsResponse {
+  return {
+    items: [
+      {
+        host: "github.com",
+        requests: 342,
+        successes: 340,
+        errors: 2,
+        caTrustErrors: 0,
+        bytesIn: 524288,
+        bytesOut: 6291456,
+        avgLatencyMs: 32.4,
+        lastLatencyMs: 29.8,
+        lastSniMode: "passthrough",
+        lastUpstreamIp: "140.82.121.4",
+        lastStatus: 200,
+        lastSeenAt: "2026-11-27T08:30:02Z",
+      },
+      {
+        host: "store.steampowered.com",
+        requests: 128,
+        successes: 127,
+        errors: 1,
+        caTrustErrors: 0,
+        bytesIn: 196608,
+        bytesOut: 4194304,
+        avgLatencyMs: 49.2,
+        lastLatencyMs: 47.6,
+        lastSniMode: "fragment",
+        lastUpstreamIp: "23.218.210.44",
+        lastStatus: 200,
+        lastSeenAt: "2026-11-27T08:29:50Z",
+      },
+      {
+        host: "dash.cloudflare.com",
+        requests: 86,
+        successes: 86,
+        errors: 0,
+        caTrustErrors: 0,
+        bytesIn: 98304,
+        bytesOut: 1572864,
+        avgLatencyMs: 24.9,
+        lastLatencyMs: 24.1,
+        lastSniMode: "auto",
+        lastUpstreamIp: "104.16.132.229",
+        lastStatus: 200,
+        lastSeenAt: "2026-11-27T08:29:12Z",
+      },
+    ],
+    totalBytesIn: 819200,
+    totalBytesOut: 12058624,
+    sniHits: { passthrough: 342, fragment: 128, auto: 86 },
+  };
+}
+
+export function buildDemoDiagnosticsHistory(): DiagnosticsHistoryResponse {
+  return {
+    points: [
+      {
+        timestamp: "2026-11-27T06:00:00Z",
+        kind: "probe",
+        totalRules: 3,
+        okRules: 3,
+        noCandidate: 0,
+        avgLatencyMs: 44.2,
+        avgSpeedKBps: 9820,
+        entryCount: 6,
+      },
+      {
+        timestamp: "2026-11-27T07:00:00Z",
+        kind: "speedtest",
+        totalRules: 3,
+        okRules: 3,
+        noCandidate: 0,
+        avgLatencyMs: 38.6,
+        avgSpeedKBps: 12350,
+        entryCount: 6,
+      },
+      {
+        timestamp: "2026-11-27T08:00:00Z",
+        kind: "apply",
+        totalRules: 3,
+        okRules: 3,
+        noCandidate: 0,
+        avgLatencyMs: 35.1,
+        avgSpeedKBps: 14820,
+        entryCount: 6,
+      },
+      {
+        timestamp: "2026-11-27T08:30:00Z",
+        kind: "probe",
+        totalRules: 3,
+        okRules: 3,
+        noCandidate: 0,
+        avgLatencyMs: 34.9,
+        avgSpeedKBps: 15100,
+        entryCount: 6,
+      },
+    ],
+  };
+}
+
+export function buildDemoFirefoxPolicy(certPath?: string): FirefoxPolicyResponse {
+  const path = certPath || "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem";
+  return {
+    policyJson: JSON.stringify(
+      {
+        policies: {
+          Certificates: {
+            ImportEnterpriseRoots: true,
+            Install: [path],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    paths: {
+      windows: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json",
+      darwin: "/Applications/Firefox.app/Contents/Resources/distribution/policies.json",
+      linux: "/etc/firefox/policies/policies.json",
+    },
+    certPath: path,
+  };
+}
+
+export function buildDemoAlertTest(provider?: string): AlertTestResponse {
+  return {
+    sent: true,
+    provider: provider || "webhook",
+    statusCode: 200,
+  };
+}
+
+export function buildDemoCoreUpdateCheck(currentVersion = "1.4.3"): CoreUpdateCheckResult {
+  return {
+    currentVersion,
+    latestVersion: currentVersion,
+    updateAvailable: false,
+    releaseUrl: "https://github.com/Codfish789/NetworkHelper-Core/releases",
+    checkedAt: new Date().toISOString(),
+    noReleaseYet: false,
+  };
 }
 
 export const DEMO_CA_PEM = [

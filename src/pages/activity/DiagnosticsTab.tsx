@@ -1,7 +1,9 @@
-import { useState, type ClipboardEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import {
   Activity,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Eraser,
   Eye,
   Globe,
@@ -12,16 +14,20 @@ import {
   Search,
   Stethoscope,
   Trash2,
+  TrendingUp,
   Wrench,
   XCircle,
 } from "lucide-react";
 import type {
   CoreSnapshot,
+  DiagnosticsHistoryResponse,
   DNSResolveResponse,
   DoctorReport,
   DomainDiagnoseReport,
   HealthReport,
   HostsBackupInfo,
+  ProbeHistoryPoint,
+  ProxyDomainStatsResponse,
   ProxySNICacheEntry,
   ResolverNodeResult,
 } from "../../types/api";
@@ -29,6 +35,7 @@ import { useI18n } from "../../i18n";
 import { Badge, Button, Card, ConfirmDialog, EmptyState, Switch } from "../../components/ui";
 import {
   extractHostname,
+  formatByteSize,
   formatShortTime,
   formatThroughput,
   isValidExactRuleDomain,
@@ -48,6 +55,7 @@ interface DiagnosticsTabProps {
   health: HealthReport | null;
   resolvers: ResolverNodeResult[];
   jobRunning: boolean;
+  focusDiagnoseSeq?: number;
   onRunProbe: (fresh: boolean, withSpeed: boolean, force?: boolean) => Promise<void>;
   onRunHealth: () => Promise<void>;
   onRunCheckup: () => Promise<void>;
@@ -60,10 +68,182 @@ interface DiagnosticsTabProps {
   onFetchProxyDiagnostics?: () => Promise<
     { upstreams: Record<string, string[]>; sniCache: ProxySNICacheEntry[] } | undefined
   >;
+  onFetchProxyStats?: (limit?: number) => Promise<ProxyDomainStatsResponse | undefined>;
+  onResetProxyStats?: () => Promise<void>;
+  onFetchDiagnosticsHistory?: (limit?: number) => Promise<DiagnosticsHistoryResponse | undefined>;
   onFlushHosts?: () => Promise<void>;
   onPreviewBackup?: (backupId: string) => Promise<void>;
   onRestoreInitialHosts?: () => Promise<void>;
   onResetState?: () => Promise<void>;
+}
+
+function LatencySpeedTrendChart({
+  points,
+  locale,
+  ariaLabel,
+  latencyLabel,
+  speedLabel,
+}: {
+  points: ProbeHistoryPoint[];
+  locale: string;
+  ariaLabel: string;
+  latencyLabel: string;
+  speedLabel: string;
+}) {
+  const width = 620;
+  const height = 176;
+  const padLeft = 46;
+  const padRight = 54;
+  const padTop = 16;
+  const padBottom = 26;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+
+  const latencies = points.map((p) => (Number.isFinite(p.avgLatencyMs) ? Math.max(0, p.avgLatencyMs) : 0));
+  const speeds = points.map((p) =>
+    typeof p.avgSpeedKBps === "number" && Number.isFinite(p.avgSpeedKBps)
+      ? Math.max(0, p.avgSpeedKBps)
+      : 0,
+  );
+  const hasSpeed = speeds.some((s) => s > 0);
+  const maxLat = Math.max(10, ...latencies) * 1.12;
+  const maxSpd = Math.max(100, ...speeds) * 1.12;
+
+  const xAt = (i: number) =>
+    points.length <= 1 ? padLeft : padLeft + (i / (points.length - 1)) * innerW;
+  const yLat = (v: number) => padTop + innerH - (v / maxLat) * innerH;
+  const ySpd = (v: number) => padTop + innerH - (v / maxSpd) * innerH;
+
+  const latPolyline = latencies.map((v, i) => `${xAt(i).toFixed(1)},${yLat(v).toFixed(1)}`).join(" ");
+  const latArea = `${padLeft},${padTop + innerH} ${latPolyline} ${xAt(points.length - 1).toFixed(1)},${padTop + innerH}`;
+  const spdPolyline = speeds.map((v, i) => `${xAt(i).toFixed(1)},${ySpd(v).toFixed(1)}`).join(" ");
+
+  const firstTime = formatShortTime(points[0]?.timestamp, locale);
+  const lastTime = formatShortTime(points[points.length - 1]?.timestamp, locale);
+  const latestLat = latencies[latencies.length - 1] ?? 0;
+  const latestSpd = speeds[speeds.length - 1] ?? 0;
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+        <div className="flex items-center gap-4">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-full bg-[var(--primary)]" />
+            <span>
+              {latencyLabel}:{" "}
+              <strong className="font-mono text-[var(--text)] tabular-nums">
+                {latestLat.toFixed(1)} ms
+              </strong>
+            </span>
+          </span>
+          {hasSpeed && (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-[var(--success)]" />
+              <span>
+                {speedLabel}:{" "}
+                <strong className="font-mono text-[var(--text)] tabular-nums">
+                  {formatThroughput(latestSpd)}
+                </strong>
+              </span>
+            </span>
+          )}
+        </div>
+        <span className="text-[11px] text-[var(--muted)] tabular-nums">
+          {firstTime} → {lastTime}
+        </span>
+      </div>
+
+      <svg
+        role="img"
+        aria-label={ariaLabel}
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-[176px] overflow-visible"
+      >
+        {[0, 0.5, 1].map((frac) => {
+          const y = padTop + innerH * frac;
+          const latVal = maxLat * (1 - frac);
+          const spdVal = maxSpd * (1 - frac);
+          return (
+            <g key={frac}>
+              <line
+                x1={padLeft}
+                y1={y}
+                x2={width - padRight}
+                y2={y}
+                stroke="var(--divider)"
+                strokeDasharray={frac === 1 ? undefined : "3 3"}
+                strokeWidth={1}
+              />
+              <text
+                x={padLeft - 6}
+                y={y + 3.5}
+                textAnchor="end"
+                fontSize={10}
+                fill="var(--muted)"
+                className="font-mono"
+              >
+                {latVal.toFixed(0)}ms
+              </text>
+              {hasSpeed && (
+                <text
+                  x={width - padRight + 6}
+                  y={y + 3.5}
+                  textAnchor="start"
+                  fontSize={10}
+                  fill="var(--muted)"
+                  className="font-mono"
+                >
+                  {spdVal >= 1024 ? `${(spdVal / 1024).toFixed(1)}M` : `${spdVal.toFixed(0)}K`}
+                </text>
+              )}
+            </g>
+          );
+        })}
+
+        <polygon points={latArea} fill="var(--primary)" fillOpacity={0.1} />
+        <polyline
+          fill="none"
+          stroke="var(--primary)"
+          strokeWidth={2}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={latPolyline}
+        />
+
+        {hasSpeed && (
+          <polyline
+            fill="none"
+            stroke="var(--success)"
+            strokeWidth={2}
+            strokeDasharray="4 2"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={spdPolyline}
+          />
+        )}
+
+        {points.map((pt, i) => {
+          const cx = xAt(i);
+          const cy = yLat(latencies[i]);
+          const tip = `${formatShortTime(pt.timestamp, locale)} (${pt.kind}) · ${latencies[i].toFixed(1)} ms${
+            speeds[i] > 0 ? ` · ${formatThroughput(speeds[i])}` : ""
+          }`;
+          return (
+            <g key={`${pt.timestamp}-${i}`}>
+              <circle cx={cx} cy={cy} r={3} fill="var(--primary)">
+                <title>{tip}</title>
+              </circle>
+              {hasSpeed && speeds[i] > 0 && (
+                <circle cx={cx} cy={ySpd(speeds[i])} r={2.5} fill="var(--success)">
+                  <title>{tip}</title>
+                </circle>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
 }
 
 export function DiagnosticsTab({
@@ -73,6 +253,7 @@ export function DiagnosticsTab({
   health,
   resolvers,
   jobRunning,
+  focusDiagnoseSeq = 0,
   onRunProbe,
   onRunHealth,
   onRunCheckup,
@@ -83,6 +264,9 @@ export function DiagnosticsTab({
   onResolveDns,
   onClearDnsCache,
   onFetchProxyDiagnostics,
+  onFetchProxyStats,
+  onResetProxyStats,
+  onFetchDiagnosticsHistory,
   onFlushHosts,
   onPreviewBackup,
   onRestoreInitialHosts,
@@ -105,8 +289,82 @@ export function DiagnosticsTab({
     upstreams: Record<string, string[]>;
     sniCache: ProxySNICacheEntry[];
   } | null>(null);
+  const [proxyStats, setProxyStats] = useState<ProxyDomainStatsResponse | null>(null);
+  const [trafficFilter, setTrafficFilter] = useState("");
+  const [historyPoints, setHistoryPoints] = useState<ProbeHistoryPoint[]>([]);
+  const [expandedRules, setExpandedRules] = useState<Set<string>>(() => new Set());
   const [confirmRestoreInitial, setConfirmRestoreInitial] = useState(false);
   const [confirmResetState, setConfirmResetState] = useState(false);
+  const diagnoseInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (focusDiagnoseSeq > 0) {
+      diagnoseInputRef.current?.focus();
+    }
+  }, [focusDiagnoseSeq]);
+
+  const onFetchProxyStatsRef = useRef(onFetchProxyStats);
+  const onFetchDiagnosticsHistoryRef = useRef(onFetchDiagnosticsHistory);
+  onFetchProxyStatsRef.current = onFetchProxyStats;
+  onFetchDiagnosticsHistoryRef.current = onFetchDiagnosticsHistory;
+
+  const loadProxyStats = useCallback(async () => {
+    const fn = onFetchProxyStatsRef.current;
+    if (!fn) return;
+    const res = await fn(100);
+    if (res) setProxyStats(res);
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    const fn = onFetchDiagnosticsHistoryRef.current;
+    if (!fn) return;
+    const res = await fn(100);
+    if (res) setHistoryPoints(Array.isArray(res.points) ? res.points : []);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchStats = onFetchProxyStatsRef.current;
+    if (fetchStats) {
+      void fetchStats(100)
+        .then((res) => {
+          if (!cancelled && res) setProxyStats(res);
+        })
+        .catch(() => {});
+    }
+    const fetchHist = onFetchDiagnosticsHistoryRef.current;
+    if (fetchHist) {
+      void fetchHist(100)
+        .then((res) => {
+          if (!cancelled && res) setHistoryPoints(Array.isArray(res.points) ? res.points : []);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const toggleRuleExpand = (ruleId: string) => {
+    setExpandedRules((prev) => {
+      const next = new Set(prev);
+      if (next.has(ruleId)) next.delete(ruleId);
+      else next.add(ruleId);
+      return next;
+    });
+  };
+
+  const filteredTraffic = useMemo(() => {
+    const items = proxyStats?.items ?? [];
+    const q = trafficFilter.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.host.toLowerCase().includes(q) ||
+        (item.lastUpstreamIp ?? "").toLowerCase().includes(q) ||
+        (item.lastSniMode ?? "").toLowerCase().includes(q),
+    );
+  }, [proxyStats, trafficFilter]);
 
   const formatStatus = (status: string): string => {
     switch (status.toLowerCase()) {
@@ -323,6 +581,7 @@ export function DiagnosticsTab({
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <input
+                ref={diagnoseInputRef}
                 aria-label={t("activity.diagnoseTitle")}
                 aria-invalid={Boolean(diagnoseError)}
                 value={diagnoseInput}
@@ -378,6 +637,11 @@ export function DiagnosticsTab({
                     <Badge tone={vb.tone} dot>
                       {vb.label}
                     </Badge>
+                    {diagnoseReport.echSupported && (
+                      <span title={t("activity.diagnoseEchTitle")}>
+                        <Badge tone="primary">{t("activity.diagnoseEchBadge")}</Badge>
+                      </span>
+                    )}
                     <Badge tone="neutral" className="tabular-nums">
                       {diagnoseReport.durationMs} ms
                     </Badge>
@@ -552,66 +816,421 @@ export function DiagnosticsTab({
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--divider)] text-[12.5px]">
-                {results.map((r) => (
-                  <tr key={r.ruleId} className="hover:bg-[var(--surface-hover)] align-top">
-                    <td className="px-5 py-2.5">
-                      <div className="font-medium text-[var(--text)]">{r.ruleName}</div>
-                      {r.reason && (
-                        <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 break-words">
-                          {r.reason}
-                        </div>
-                      )}
-                      {(r.sniBlocked ||
-                        r.cloudflareActive ||
-                        r.reused ||
-                        r.selectedIpv6 ||
-                        (r.cdnProviders && r.cdnProviders.length > 0)) && (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {r.sniBlocked && (
-                            <Badge tone="warn">{t("activity.badgeSniBlocked")}</Badge>
+                {results.map((r) => {
+                  const hasDetails =
+                    (r.selections && r.selections.length > 0) ||
+                    (r.candidates && r.candidates.length > 0);
+                  const expanded = expandedRules.has(r.ruleId);
+                  return (
+                    <Fragment key={r.ruleId}>
+                      <tr
+                        onClick={hasDetails ? () => toggleRuleExpand(r.ruleId) : undefined}
+                        className={`hover:bg-[var(--surface-hover)] align-top ${
+                          hasDetails ? "cursor-pointer" : ""
+                        }`}
+                      >
+                        <td className="px-5 py-2.5">
+                          <div className="flex items-start gap-2">
+                            {hasDetails && (
+                              <button
+                                type="button"
+                                aria-expanded={expanded}
+                                aria-label={
+                                  expanded
+                                    ? `${t("activity.probeCollapse")} ${r.ruleName}`
+                                    : `${t("activity.probeExpand")} ${r.ruleName}`
+                                }
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleRuleExpand(r.ruleId);
+                                }}
+                                className="mt-0.5 p-0.5 rounded text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--bg)] cursor-pointer shrink-0"
+                              >
+                                {expanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-medium text-[var(--text)]">{r.ruleName}</div>
+                              {r.reason && (
+                                <div className="text-[11px] text-[var(--text-secondary)] mt-0.5 break-words">
+                                  {r.reason}
+                                </div>
+                              )}
+                              {(r.sniBlocked ||
+                                r.cloudflareActive ||
+                                r.reused ||
+                                r.selectedIpv6 ||
+                                (r.cdnProviders && r.cdnProviders.length > 0)) && (
+                                <div className="flex flex-wrap gap-1 mt-1">
+                                  {r.sniBlocked && (
+                                    <Badge tone="warn">{t("activity.badgeSniBlocked")}</Badge>
+                                  )}
+                                  {r.cloudflareActive && (
+                                    <Badge tone="primary">{t("activity.badgeCloudflare")}</Badge>
+                                  )}
+                                  {r.reused && (
+                                    <Badge tone="neutral">{t("activity.statusReused")}</Badge>
+                                  )}
+                                  {r.selectedIpv6 && <Badge tone="neutral">IPv6</Badge>}
+                                  {r.cdnProviders?.map((prov) => (
+                                    <Badge key={prov} tone="neutral">
+                                      {prov}
+                                    </Badge>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-[12px] text-[var(--text-secondary)]">
+                          <div>{r.selectedIp || "—"}</div>
+                          {r.selectedIpv6 && (
+                            <div className="text-[11px] text-[var(--muted)]">{r.selectedIpv6}</div>
                           )}
-                          {r.cloudflareActive && (
-                            <Badge tone="primary">{t("activity.badgeCloudflare")}</Badge>
-                          )}
-                          {r.reused && <Badge tone="neutral">{t("activity.statusReused")}</Badge>}
-                          {r.selectedIpv6 && <Badge tone="neutral">IPv6</Badge>}
-                          {r.cdnProviders?.map((prov) => (
-                            <Badge key={prov} tone="neutral">
-                              {prov}
-                            </Badge>
-                          ))}
-                        </div>
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text)]">
+                          {typeof r.bestLatencyMs === "number"
+                            ? `${r.bestLatencyMs.toFixed(1)} ms`
+                            : "—"}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
+                          {typeof r.jitterMs === "number" ? `${r.jitterMs.toFixed(1)} ms` : "—"}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
+                          {formatThroughput(r.speedKBps)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right">
+                          <Badge tone={statusTone(r.status, r.sniRescued)}>
+                            {r.sniRescued ? t("home.modeSni") : formatStatus(r.status)}
+                          </Badge>
+                        </td>
+                      </tr>
+                      {expanded && hasDetails && (
+                        <tr className="bg-[var(--surface-subtle)]">
+                          <td colSpan={6} className="px-6 py-3 space-y-3">
+                            {r.selections && r.selections.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                                  {t("activity.probeSelectionsTitle")} ({r.selections.length})
+                                </div>
+                                <div className="overflow-x-auto rounded-lg border border-[var(--divider)] bg-[var(--bg)]">
+                                  <table className="w-full text-left border-collapse text-[11.5px]">
+                                    <thead>
+                                      <tr className="border-b border-[var(--divider)] text-[10.5px] uppercase text-[var(--muted)]">
+                                        <th className="px-3 py-1.5">{t("activity.colDomain")}</th>
+                                        <th className="px-3 py-1.5">IPv4 / IPv6</th>
+                                        <th className="px-3 py-1.5 text-right">{t("activity.colLatency")}</th>
+                                        <th className="px-3 py-1.5 text-right">{t("activity.colSpeed")}</th>
+                                        <th className="px-3 py-1.5 text-right">{t("activity.colTls")}</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[var(--divider)]">
+                                      {r.selections.map((sel) => (
+                                        <tr key={sel.domain}>
+                                          <td className="px-3 py-1.5 font-mono text-[var(--text)]">
+                                            {sel.domain}
+                                          </td>
+                                          <td className="px-3 py-1.5 font-mono text-[var(--text-secondary)]">
+                                            {[sel.ipv4, sel.ipv6].filter(Boolean).join(" · ") || "—"}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                                            {sel.latencyMs.toFixed(1)} ms
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                                            {formatThroughput(sel.speedKBps)}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right">
+                                            <Badge tone={sel.tlsVerified ? "success" : "warn"}>
+                                              {sel.tlsVerified ? t("activity.statusOk") : t("activity.statusWarn")}
+                                            </Badge>
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+
+                            {r.candidates && r.candidates.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                                  {t("activity.probeCandidatesTitle")} ({r.candidates.length})
+                                </div>
+                                <div className="overflow-x-auto rounded-lg border border-[var(--divider)] bg-[var(--bg)]">
+                                  <table className="w-full text-left border-collapse text-[11.5px]">
+                                    <thead>
+                                      <tr className="border-b border-[var(--divider)] text-[10.5px] uppercase text-[var(--muted)]">
+                                        <th className="px-3 py-1.5">IP</th>
+                                        <th className="px-3 py-1.5">{t("activity.colFamily")}</th>
+                                        <th className="px-3 py-1.5">{t("activity.colSource")}</th>
+                                        <th className="px-3 py-1.5 text-right">TCP</th>
+                                        <th className="px-3 py-1.5 text-right">{t("activity.colLoss")}</th>
+                                        <th className="px-3 py-1.5">{t("activity.colTls")}</th>
+                                        <th className="px-3 py-1.5 text-right">HTTP</th>
+                                        <th className="px-3 py-1.5 text-right">{t("activity.colScore")}</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-[var(--divider)]">
+                                      {r.candidates.map((cand) => (
+                                        <tr key={`${cand.ip}-${cand.source}`}>
+                                          <td className="px-3 py-1.5 font-mono text-[var(--text)]">
+                                            {cand.ip}
+                                          </td>
+                                          <td className="px-3 py-1.5 font-mono text-[var(--muted)] uppercase">
+                                            {cand.family}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-[var(--text-secondary)]">
+                                            {cand.source}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                                            {cand.tcpReachable ? `${cand.tcpLatencyMs.toFixed(1)} ms` : "—"}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                                            {typeof cand.packetLoss === "number"
+                                              ? `${Math.round(cand.packetLoss * 100)}%`
+                                              : "0%"}
+                                          </td>
+                                          <td className="px-3 py-1.5">
+                                            {cand.tlsValid ? (
+                                              <Badge tone="success">{t("activity.statusOk")}</Badge>
+                                            ) : (
+                                              <Badge tone="warn">
+                                                {cand.tlsErrorKind || t("activity.statusFail")}
+                                              </Badge>
+                                            )}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                                            {cand.httpStatus ? cand.httpStatus : "—"}
+                                          </td>
+                                          <td className="px-3 py-1.5 text-right font-mono tabular-nums text-[var(--text)]">
+                                            {cand.score.toFixed(1)}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                    <td className="px-4 py-2.5 font-mono text-[12px] text-[var(--text-secondary)]">
-                      <div>{r.selectedIp || "—"}</div>
-                      {r.selectedIpv6 && (
-                        <div className="text-[11px] text-[var(--muted)]">{r.selectedIpv6}</div>
-                      )}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text)]">
-                      {typeof r.bestLatencyMs === "number"
-                        ? `${r.bestLatencyMs.toFixed(1)} ms`
-                        : "—"}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
-                      {typeof r.jitterMs === "number" ? `${r.jitterMs.toFixed(1)} ms` : "—"}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap text-[var(--text-secondary)]">
-                      {formatThroughput(r.speedKBps)}
-                    </td>
-                    <td className="px-5 py-2.5 text-right">
-                      <Badge tone={statusTone(r.status, r.sniRescued)}>
-                        {r.sniRescued ? t("home.modeSni") : formatStatus(r.status)}
-                      </Badge>
-                    </td>
-                  </tr>
-                ))}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </Card>
+
+      {/* Latency & Speed Trend Chart */}
+      {onFetchDiagnosticsHistory && (
+        <Card className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[13px] font-semibold text-[var(--text)] inline-flex items-center gap-1.5">
+                <TrendingUp className="w-3.5 h-3.5 text-[var(--primary)]" />
+                {t("activity.trendTitle")}
+              </h2>
+              <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                {t("activity.trendDesc")}
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              loading={isBusy("history")}
+              onClick={() => void run("history", loadHistory)}
+            >
+              {t("common.refresh")}
+            </Button>
+          </div>
+          {historyPoints.length < 2 ? (
+            <EmptyState
+              icon={<TrendingUp className="w-5 h-5" />}
+              message={t("activity.trendEmpty")}
+            />
+          ) : (
+            <LatencySpeedTrendChart
+              points={historyPoints}
+              locale={locale}
+              ariaLabel={t("activity.trendAriaLabel")}
+              latencyLabel={t("activity.trendLatency")}
+              speedLabel={t("activity.trendSpeed")}
+            />
+          )}
+        </Card>
+      )}
+
+      {/* Live Domain Traffic */}
+      {onFetchProxyStats && (
+        <Card className="overflow-hidden">
+          <div className="px-5 py-3 border-b border-[var(--divider)] space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-[13px] font-semibold text-[var(--text)]">
+                  {t("activity.trafficTitle")}
+                </h2>
+                <p className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
+                  {t("activity.trafficDesc")}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {proxyStats && (
+                  <>
+                    <Badge tone="neutral" className="font-mono tabular-nums">
+                      {t("activity.trafficTotalIn", {
+                        bytes: formatByteSize(proxyStats.totalBytesIn),
+                      })}
+                    </Badge>
+                    <Badge tone="neutral" className="font-mono tabular-nums">
+                      {t("activity.trafficTotalOut", {
+                        bytes: formatByteSize(proxyStats.totalBytesOut),
+                      })}
+                    </Badge>
+                  </>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  loading={isBusy("traffic")}
+                  onClick={() => void run("traffic", loadProxyStats)}
+                >
+                  {t("common.refresh")}
+                </Button>
+                {onResetProxyStats && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={<RotateCcw className="w-3.5 h-3.5" />}
+                    loading={isBusy("traffic-reset")}
+                    onClick={() =>
+                      void run("traffic-reset", async () => {
+                        await onResetProxyStats();
+                        await loadProxyStats();
+                      })
+                    }
+                  >
+                    {t("activity.trafficReset")}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative flex-1 min-w-[200px] max-w-[320px]">
+                <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  aria-label={t("activity.trafficSearchPlaceholder")}
+                  value={trafficFilter}
+                  onChange={(e) => setTrafficFilter(e.target.value)}
+                  placeholder={t("activity.trafficSearchPlaceholder")}
+                  className="w-full pl-8 pr-3 py-1 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                />
+              </div>
+              {proxyStats && Object.keys(proxyStats.sniHits).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {Object.entries(proxyStats.sniHits).map(([mode, count]) => (
+                    <Badge key={mode} tone="primary" className="font-mono tabular-nums">
+                      {mode}: {count}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {filteredTraffic.length === 0 ? (
+            <EmptyState message={t("activity.trafficEmpty")} />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse select-text text-[12px]">
+                <thead>
+                  <tr className="border-b border-[var(--divider)] text-[11px] font-medium uppercase tracking-wider text-[var(--muted)]">
+                    <th className="px-4 py-2">{t("activity.colHost")}</th>
+                    <th className="px-3 py-2 text-right">{t("activity.colRequests")}</th>
+                    <th className="px-3 py-2 text-right">{t("activity.colErrors")}</th>
+                    <th className="px-3 py-2 text-right">{t("activity.colCaErrors")}</th>
+                    <th className="px-3 py-2 text-right">{t("activity.colBytes")}</th>
+                    <th className="px-3 py-2 text-right">{t("activity.colAvgLatency")}</th>
+                    <th className="px-3 py-2">{t("activity.colSniMode")}</th>
+                    <th className="px-3 py-2">{t("activity.colLastUpstream")}</th>
+                    <th className="px-4 py-2 text-right">{t("activity.colHttpStatus")}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--divider)]">
+                  {filteredTraffic.map((item) => (
+                    <tr key={item.host} className="hover:bg-[var(--surface-hover)]">
+                      <td className="px-4 py-2 font-mono text-[var(--text)]">
+                        <div>{item.host}</div>
+                        {item.lastError && (
+                          <div className="text-[10.5px] text-[var(--danger)] break-words">
+                            {item.lastError}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text)]">
+                        {item.requests}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        <span className={item.errors > 0 ? "text-[var(--danger)] font-medium" : "text-[var(--text-secondary)]"}>
+                          {item.errors}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {item.caTrustErrors > 0 ? (
+                          <Badge tone="warn">{item.caTrustErrors}</Badge>
+                        ) : (
+                          <span className="text-[var(--text-secondary)]">0</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text-secondary)] whitespace-nowrap">
+                        {formatByteSize(item.bytesIn)} / {formatByteSize(item.bytesOut)}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text)] whitespace-nowrap">
+                        {item.avgLatencyMs.toFixed(1)} ms
+                      </td>
+                      <td className="px-3 py-2">
+                        {item.lastSniMode ? (
+                          <Badge tone="primary">{item.lastSniMode}</Badge>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11.5px] text-[var(--text-secondary)]">
+                        {item.lastUpstreamIp || "—"}
+                      </td>
+                      <td className="px-4 py-2 text-right font-mono tabular-nums">
+                        {item.lastStatus ? (
+                          <Badge
+                            tone={
+                              item.lastStatus >= 200 && item.lastStatus < 400
+                                ? "success"
+                                : "warn"
+                            }
+                          >
+                            {item.lastStatus}
+                          </Badge>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* Health Check Items */}
       {health && healthItems.length > 0 && (
@@ -711,7 +1330,17 @@ export function DiagnosticsTab({
                 return (
                   <div key={item.id} className="px-5 py-3 flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-[12.5px] font-medium text-[var(--text)]">{item.name}</div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12.5px] font-medium text-[var(--text)]">
+                          {item.name}
+                        </span>
+                        {item.id === "vpn-conflict" &&
+                          (item.status === "warn" || item.status === "fail") && (
+                            <Badge tone="warn">
+                              {t("activity.doctorVpnConflictBadge")}
+                            </Badge>
+                          )}
+                      </div>
                       <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5 break-words">
                         {item.detail}
                       </div>
