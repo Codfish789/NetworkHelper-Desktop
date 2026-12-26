@@ -130,6 +130,13 @@ describe("release workflow pre-publish verification", () => {
     expect(publishJob).toContain("refusing to publish an unsigned release");
     expect(workflow).toContain("! -name 'linuxdeploy*'");
     expect(workflow).toContain("NH_UPDATE_PUBKEY");
+    const stageIdx = workflow.indexOf("node scripts/stage-sidecars.mjs");
+    const buildIdx = workflow.indexOf("Build self-contained Tauri Desktop installer");
+    expect(stageIdx).toBeGreaterThan(-1);
+    expect(buildIdx).toBeGreaterThan(stageIdx);
+    // Ensure NH_UPDATE_PUBKEY is injected when building networkhelper-service in stage-sidecars.mjs too
+    const stageWindow = workflow.slice(Math.max(0, stageIdx - 300), stageIdx + 120);
+    expect(stageWindow).toContain("NH_UPDATE_PUBKEY");
     for (const triple of [
       "x86_64-unknown-linux-gnu",
       "aarch64-unknown-linux-gnu",

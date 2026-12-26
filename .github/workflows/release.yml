@@ -153,6 +153,7 @@ jobs:
       - name: Stage bundled networkhelper-service and networkhelper-core sidecars
         env:
           CORE_FETCH_TOKEN: ${{ secrets.CORE_FETCH_TOKEN || github.token }}
+          NH_UPDATE_PUBKEY: ${{ vars.NH_UPDATE_PUBKEY || '' }}
         run: node scripts/stage-sidecars.mjs --target "${{ matrix.triple }}"
       - name: Build self-contained Tauri Desktop installer
         shell: bash

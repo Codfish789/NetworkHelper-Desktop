@@ -14,7 +14,9 @@ import {
 import type {
   CDNProviderStatus,
   CoreSnapshot,
+  FirefoxPolicyApplyResponse,
   FirefoxPolicyResponse,
+  GitCATrustStatus,
   ProxySniMode,
 } from "../types/api";
 import { useI18n } from "../i18n";
@@ -54,13 +56,15 @@ export function isWindowsCaRuntime(caPath: string, coreOs?: string): boolean {
 export function buildCaRuntimeHints(
   caCertPath: string,
   isWindows: boolean,
+  caBundlePath?: string,
 ): { label: string; cmd: string }[] {
+  const bundleOrCert = caBundlePath?.trim() || caCertPath;
   if (isWindows) {
     return [
-      { label: "Python (requests / pip)", cmd: `$env:REQUESTS_CA_BUNDLE = "${caCertPath}"` },
+      { label: "Python (requests / pip)", cmd: `$env:REQUESTS_CA_BUNDLE = "${bundleOrCert}"` },
       { label: "Node.js", cmd: `$env:NODE_EXTRA_CA_CERTS = "${caCertPath}"` },
-      { label: "OpenSSL / Cargo / Curl", cmd: `$env:SSL_CERT_FILE = "${caCertPath}"` },
-      { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+      { label: "OpenSSL / Cargo / Curl", cmd: `$env:SSL_CERT_FILE = "${bundleOrCert}"` },
+      { label: "Git", cmd: `git config --global http.sslCAInfo "${bundleOrCert}"` },
       {
         label: "Firefox (policies.json)",
         cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
@@ -68,10 +72,10 @@ export function buildCaRuntimeHints(
     ];
   }
   return [
-    { label: "Python (requests / pip)", cmd: `export REQUESTS_CA_BUNDLE="${caCertPath}"` },
+    { label: "Python (requests / pip)", cmd: `export REQUESTS_CA_BUNDLE="${bundleOrCert}"` },
     { label: "Node.js", cmd: `export NODE_EXTRA_CA_CERTS="${caCertPath}"` },
-    { label: "OpenSSL / Cargo / Curl", cmd: `export SSL_CERT_FILE="${caCertPath}"` },
-    { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+    { label: "OpenSSL / Cargo / Curl", cmd: `export SSL_CERT_FILE="${bundleOrCert}"` },
+    { label: "Git", cmd: `git config --global http.sslCAInfo "${bundleOrCert}"` },
     {
       label: "Firefox (policies.json)",
       cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
@@ -87,6 +91,11 @@ interface ProxyPageProps {
   onCaRotate: () => Promise<void>;
   onDownloadCaCert?: () => Promise<void>;
   onFetchFirefoxPolicy?: () => Promise<FirefoxPolicyResponse | undefined>;
+  onApplyFirefoxPolicy?: () => Promise<FirefoxPolicyApplyResponse | undefined>;
+  onRemoveFirefoxPolicy?: () => Promise<FirefoxPolicyApplyResponse | undefined>;
+  onFetchGitCaStatus?: () => Promise<GitCATrustStatus | undefined>;
+  onApplyGitCaTrust?: (preferBundle?: boolean) => Promise<GitCATrustStatus | undefined>;
+  onRemoveGitCaTrust?: () => Promise<GitCATrustStatus | undefined>;
   onRedirectAction: (action: "install" | "remove") => Promise<void>;
   onSaveForwardOptions?: (opts: {
     proxyForwardListen: string;
@@ -246,6 +255,7 @@ function readConfiguredSniMode(snapshot: CoreSnapshot): SniStrategy {
       : snapshot.proxy.sniMode;
   if (
     raw === "auto" ||
+    raw === "ech" ||
     raw === "passthrough" ||
     raw === "random" ||
     raw === "empty" ||
@@ -265,6 +275,11 @@ export function ProxyPage({
   onCaRotate,
   onDownloadCaCert,
   onFetchFirefoxPolicy,
+  onApplyFirefoxPolicy,
+  onRemoveFirefoxPolicy,
+  onFetchGitCaStatus,
+  onApplyGitCaTrust,
+  onRemoveGitCaTrust,
   onRedirectAction,
   onSaveForwardOptions,
   onUpdateProviderIps,
@@ -281,6 +296,9 @@ export function ProxyPage({
   const [showCaHints, setShowCaHints] = useState(false);
   const [firefoxPolicy, setFirefoxPolicy] = useState<FirefoxPolicyResponse | null>(null);
   const [loadingFirefoxPolicy, setLoadingFirefoxPolicy] = useState(false);
+  const [firefoxRestartHint, setFirefoxRestartHint] = useState(false);
+  const [gitCaStatus, setGitCaStatus] = useState<GitCATrustStatus | null>(null);
+  const [loadingGitCa, setLoadingGitCa] = useState(false);
   const [showAddCustomProvider, setShowAddCustomProvider] = useState(false);
   const [customProviderId, setCustomProviderId] = useState("");
   const [customProviderSource, setCustomProviderSource] = useState("");
@@ -342,6 +360,23 @@ export function ProxyPage({
       cancelled = true;
     };
   }, [firefoxPolicy, onFetchFirefoxPolicy, showCaHints]);
+
+  useEffect(() => {
+    if (!showCaHints || !onFetchGitCaStatus || gitCaStatus) return;
+    let cancelled = false;
+    setLoadingGitCa(true);
+    void onFetchGitCaStatus()
+      .then((res) => {
+        if (!cancelled && res) setGitCaStatus(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingGitCa(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gitCaStatus, onFetchGitCaStatus, showCaHints]);
 
   const providers = useMemo(() => buildProviderList(snapshot), [snapshot]);
   const activeProvider =
@@ -500,6 +535,7 @@ export function ProxyPage({
   };
 
   const isPassthrough = strategy === "passthrough";
+  const isEch = strategy === "ech";
   const certTone = snapshot.ca.systemTrusted
     ? "success"
     : isPassthrough
@@ -539,14 +575,14 @@ export function ProxyPage({
     ? cfgProxy.allowedDomains.map((d) => String(d ?? "").trim()).filter(Boolean)
     : [];
   const caCertPath = snapshot.ca.certPath || "root-ca.pem";
+  const caBundlePath = snapshot.ca.bundlePath?.trim() || "";
   const isWinRuntime = isWindowsCaRuntime(caCertPath, snapshot.info?.os);
   const caRuntimeHints = useMemo(
-    () => buildCaRuntimeHints(caCertPath, isWinRuntime),
-    [caCertPath, isWinRuntime],
+    () => buildCaRuntimeHints(caCertPath, isWinRuntime, caBundlePath || undefined),
+    [caBundlePath, caCertPath, isWinRuntime],
   );
-  const dockerCaHint = isWinRuntime
-    ? `docker run -v "${caCertPath}:/etc/ssl/certs/networkhelper-ca.crt:ro" -e SSL_CERT_FILE=/etc/ssl/certs/networkhelper-ca.crt <image>`
-    : `docker run -v "${caCertPath}:/etc/ssl/certs/networkhelper-ca.crt:ro" -e SSL_CERT_FILE=/etc/ssl/certs/networkhelper-ca.crt <image>`;
+  const dockerMountPath = caBundlePath || caCertPath;
+  const dockerCaHint = `docker run -v "${dockerMountPath}:/etc/ssl/certs/networkhelper-ca.crt:ro" -e SSL_CERT_FILE=/etc/ssl/certs/networkhelper-ca.crt <image>`;
   const activeForwardAddr = snapshot.proxy.forwardListen?.trim() || savedForwardListen;
   const forwardEnvSnippet = activeForwardAddr
     ? isWinRuntime
@@ -706,6 +742,11 @@ export function ProxyPage({
             options={[
               { value: "auto", label: t("proxy.strategyAuto") },
               {
+                value: "ech",
+                label: t("proxy.strategyEch"),
+                title: t("proxy.strategyEchTitle"),
+              },
+              {
                 value: "passthrough",
                 label: t("proxy.strategyPassthrough"),
                 title: t("proxy.strategyPassthroughTitle"),
@@ -727,6 +768,13 @@ export function ProxyPage({
           <div className="px-5 py-2.5 border-b border-[var(--divider)] bg-[var(--primary-soft)] text-[var(--primary-text)] text-[12px] flex items-start gap-2 select-text">
             <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
             <span className="leading-snug">{t("proxy.passthroughBanner")}</span>
+          </div>
+        )}
+
+        {isEch && (
+          <div className="px-5 py-2.5 border-b border-[var(--divider)] bg-[var(--primary-soft)] text-[var(--primary-text)] text-[12px] flex items-start gap-2 select-text">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="leading-snug">{t("proxy.echBanner")}</span>
           </div>
         )}
 
@@ -877,23 +925,79 @@ export function ProxyPage({
                       copiedLabel={t("common.copied")}
                     />
                   </div>
-                  {onFetchFirefoxPolicy && (
+                  {(onFetchFirefoxPolicy || onApplyFirefoxPolicy || onRemoveFirefoxPolicy) && (
                     <div className="p-2.5 rounded-md bg-[var(--bg)] border border-[var(--divider)] space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-[var(--text)]">
-                          {t("proxy.firefoxPolicyTitle")}
-                        </span>
-                        {firefoxPolicy?.policyJson && (
-                          <CopyButton
-                            text={firefoxPolicy.policyJson}
-                            label={t("common.copy")}
-                            copiedLabel={t("common.copied")}
-                          />
-                        )}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-semibold text-[var(--text)]">
+                            {t("proxy.firefoxPolicyTitle")}
+                          </span>
+                          <Badge
+                            tone={snapshot.ca.firefoxPolicyInstalled ? "success" : "neutral"}
+                            dot={Boolean(snapshot.ca.firefoxPolicyInstalled)}
+                          >
+                            {snapshot.ca.firefoxPolicyInstalled
+                              ? t("proxy.firefoxPolicyInstalled")
+                              : t("proxy.firefoxPolicyNotInstalled")}
+                          </Badge>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {onApplyFirefoxPolicy && !snapshot.ca.firefoxPolicyInstalled && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={isBusy("firefox-policy")}
+                              onClick={() =>
+                                void run("firefox-policy", async () => {
+                                  const res = await onApplyFirefoxPolicy();
+                                  if (res?.restartRequired || res?.applied) {
+                                    setFirefoxRestartHint(true);
+                                  }
+                                })
+                              }
+                            >
+                              {t("proxy.firefoxPolicyInstallBtn")}
+                            </Button>
+                          )}
+                          {onRemoveFirefoxPolicy && snapshot.ca.firefoxPolicyInstalled && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={isBusy("firefox-policy")}
+                              onClick={() =>
+                                void run("firefox-policy", async () => {
+                                  const res = await onRemoveFirefoxPolicy();
+                                  if (res?.restartRequired || res?.removed) {
+                                    setFirefoxRestartHint(true);
+                                  }
+                                })
+                              }
+                            >
+                              {t("proxy.firefoxPolicyRemoveBtn")}
+                            </Button>
+                          )}
+                          {firefoxPolicy?.policyJson && (
+                            <CopyButton
+                              text={firefoxPolicy.policyJson}
+                              label={t("common.copy")}
+                              copiedLabel={t("common.copied")}
+                            />
+                          )}
+                        </div>
                       </div>
                       <p className="text-[11px] text-[var(--text-secondary)]">
                         {t("proxy.firefoxPolicyDesc")}
                       </p>
+                      {snapshot.ca.firefoxPolicyPath && (
+                        <div className="font-mono text-[10.5px] text-[var(--muted)] truncate">
+                          {snapshot.ca.firefoxPolicyPath}
+                        </div>
+                      )}
+                      {firefoxRestartHint && (
+                        <p className="text-[11px] text-[var(--primary-text)] font-medium">
+                          {t("proxy.firefoxPolicyRestartHint")}
+                        </p>
+                      )}
                       {loadingFirefoxPolicy ? (
                         <p className="text-[11px] text-[var(--muted)]">
                           {t("proxy.firefoxPolicyLoading")}
@@ -925,6 +1029,80 @@ export function ProxyPage({
                           )}
                         </>
                       ) : null}
+                    </div>
+                  )}
+
+                  {(onFetchGitCaStatus || onApplyGitCaTrust || onRemoveGitCaTrust) && (
+                    <div className="p-2.5 rounded-md bg-[var(--bg)] border border-[var(--divider)] space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-semibold text-[var(--text)]">
+                            {t("proxy.gitCaTitle")}
+                          </span>
+                          {loadingGitCa ? null : gitCaStatus && !gitCaStatus.gitAvailable ? (
+                            <Badge tone="neutral">{t("proxy.gitCaUnavailable")}</Badge>
+                          ) : gitCaStatus?.configured ? (
+                            <Badge tone="success" dot>
+                              {gitCaStatus.mode === "schannel"
+                                ? t("proxy.gitCaConfiguredSchannel")
+                                : t("proxy.gitCaConfiguredBundle")}
+                            </Badge>
+                          ) : (
+                            <Badge tone="neutral">{t("proxy.gitCaNotConfigured")}</Badge>
+                          )}
+                          {gitCaStatus?.gitVersion && (
+                            <span className="font-mono text-[10.5px] text-[var(--muted)]">
+                              {gitCaStatus.gitVersion}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {onApplyGitCaTrust && (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              loading={isBusy("git-ca")}
+                              disabled={Boolean(gitCaStatus && !gitCaStatus.gitAvailable)}
+                              onClick={() =>
+                                void run("git-ca", async () => {
+                                  const next = await onApplyGitCaTrust();
+                                  if (next) setGitCaStatus(next);
+                                })
+                              }
+                            >
+                              {t("proxy.gitCaApplyBtn")}
+                            </Button>
+                          )}
+                          {onRemoveGitCaTrust && gitCaStatus?.managedByNetworkHelper && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={isBusy("git-ca")}
+                              onClick={() =>
+                                void run("git-ca", async () => {
+                                  const next = await onRemoveGitCaTrust();
+                                  if (next) setGitCaStatus(next);
+                                })
+                              }
+                            >
+                              {t("proxy.gitCaRemoveBtn")}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-[var(--text-secondary)]">
+                        {t("proxy.gitCaDesc")}
+                      </p>
+                      {gitCaStatus?.sslCAInfo && !gitCaStatus.managedByNetworkHelper && (
+                        <p className="text-[11px] text-[var(--warn)] break-all">
+                          {t("proxy.gitCaCustomPreserved", { path: gitCaStatus.sslCAInfo })}
+                        </p>
+                      )}
+                      {gitCaStatus?.bundlePath && gitCaStatus.mode === "bundle" && (
+                        <div className="font-mono text-[10.5px] text-[var(--muted)] truncate">
+                          {gitCaStatus.bundlePath}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

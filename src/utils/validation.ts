@@ -763,6 +763,80 @@ export function validateIpAutoUpdateDraft(input: {
   };
 }
 
+export const DEFAULT_PRIVATE_DOMAINS: readonly string[] = [
+  "local",
+  "lan",
+  "internal",
+  "home.arpa",
+  "localdomain",
+  "corp",
+  "intranet",
+];
+export const DNS_MAX_PRIVATE_DOMAINS = 64;
+
+export const VALID_SNI_MODES = [
+  "auto",
+  "real",
+  "random",
+  "empty",
+  "fragment",
+  "passthrough",
+  "ech",
+] as const;
+
+export function isValidSniMode(raw: string): boolean {
+  return (VALID_SNI_MODES as readonly string[]).includes(raw.trim().toLowerCase());
+}
+
+/**
+ * Returns true strictly for a valid lowercase DNS label/suffix entry in `dnsServer.privateDomains`
+ * aligned with Core's `config.ValidatePrivateDomainSuffix` (1..253 chars, labels 1..63, no wildcards).
+ */
+export function isValidPrivateDomainSuffix(raw: string): boolean {
+  const s = raw.trim().toLowerCase().replace(/\.$/, "");
+  if (!s || s.length > 253) return false;
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(s)) {
+    return false;
+  }
+  for (const lbl of s.split(".")) {
+    if (lbl.length === 0 || lbl.length > 63) return false;
+  }
+  return true;
+}
+
+/**
+ * Returns true when `raw` is strictly loopback (`127.0.0.1`, `::1`, or `localhost`) on port 53,
+ * required for OS System DNS auto-configuration.
+ */
+export function isValidSystemDnsListen(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!isValidLoopbackListen(trimmed)) return false;
+  const port = extractListenPort(trimmed);
+  if (port !== 53) return false;
+  let host = "";
+  if (trimmed.startsWith("[")) {
+    host = trimmed.slice(1, trimmed.indexOf("]:")).trim().toLowerCase();
+  } else {
+    host = trimmed.slice(0, trimmed.lastIndexOf(":")).trim().toLowerCase();
+  }
+  if (host === "127.0.0.1" || host === "localhost") return true;
+  if (host.includes(":")) {
+    const groups = parseStrictIPv6(host);
+    return Boolean(
+      groups &&
+        groups[0] === 0 &&
+        groups[1] === 0 &&
+        groups[2] === 0 &&
+        groups[3] === 0 &&
+        groups[4] === 0 &&
+        groups[5] === 0 &&
+        groups[6] === 0 &&
+        groups[7] === 1,
+    );
+  }
+  return false;
+}
+
 export type AdvancedValidationErrorKey =
   | "settings.validationLogMaxFileMBRange"
   | "settings.validationLogMaxBackupsRange"
@@ -772,6 +846,9 @@ export type AdvancedValidationErrorKey =
   | "settings.validationProxyListenCollision"
   | "settings.validationLoopbackIP"
   | "settings.validationDnsServerListen"
+  | "settings.validationDnsSystemPort53"
+  | "settings.validationDnsPrivateDomainsLimit"
+  | "settings.validationDnsPrivateDomainInvalid"
   | "settings.validationCustomFeedUrls";
 
 export function validateAdvancedSettingsDraft(input: {
@@ -783,6 +860,9 @@ export function validateAdvancedSettingsDraft(input: {
   loopbackIP?: string;
   dnsServerEnabled: boolean;
   dnsServerListen: string;
+  dnsAutoConfigureSystemDns?: boolean;
+  dnsAllowPrivateForward?: boolean;
+  dnsPrivateDomainsText?: string;
   customFeedUrlsText: string;
 }): ValidationOutcome<
   {
@@ -793,6 +873,9 @@ export function validateAdvancedSettingsDraft(input: {
     proxyHttpListen: string;
     loopbackIP: string;
     dnsServerListen: string;
+    dnsAutoConfigureSystemDns: boolean;
+    dnsAllowPrivateForward: boolean;
+    dnsPrivateDomains: string[];
     customFeedUrls: string[];
   },
   AdvancedValidationErrorKey
@@ -844,6 +927,32 @@ export function validateAdvancedSettingsDraft(input: {
   } else if (dnsServerListen && !isValidLoopbackListen(dnsServerListen)) {
     return { ok: false, errorKey: "settings.validationDnsServerListen" };
   }
+  const normalizedDnsListen = dnsServerListen || "127.0.0.1:53";
+  const dnsAutoConfigureSystemDns = Boolean(input.dnsAutoConfigureSystemDns);
+  if (dnsAutoConfigureSystemDns && !isValidSystemDnsListen(normalizedDnsListen)) {
+    return { ok: false, errorKey: "settings.validationDnsSystemPort53" };
+  }
+  const dnsAllowPrivateForward =
+    input.dnsAllowPrivateForward === undefined ? true : Boolean(input.dnsAllowPrivateForward);
+  const rawPrivateTokens =
+    input.dnsPrivateDomainsText === undefined
+      ? [...DEFAULT_PRIVATE_DOMAINS]
+      : input.dnsPrivateDomainsText
+          .split(/[\n,]+/)
+          .map((s) => s.trim().toLowerCase().replace(/\.$/, ""))
+          .filter(Boolean);
+  const dnsPrivateDomains: string[] = [];
+  for (const tok of rawPrivateTokens) {
+    if (!isValidPrivateDomainSuffix(tok)) {
+      return { ok: false, errorKey: "settings.validationDnsPrivateDomainInvalid" };
+    }
+    if (!dnsPrivateDomains.includes(tok)) {
+      dnsPrivateDomains.push(tok);
+    }
+  }
+  if (dnsPrivateDomains.length > DNS_MAX_PRIVATE_DOMAINS) {
+    return { ok: false, errorKey: "settings.validationDnsPrivateDomainsLimit" };
+  }
   const customFeedUrls = input.customFeedUrlsText
     .split(/[\n,]+/)
     .map((s) => s.trim())
@@ -862,7 +971,10 @@ export function validateAdvancedSettingsDraft(input: {
       proxyListen,
       proxyHttpListen,
       loopbackIP,
-      dnsServerListen: dnsServerListen || "127.0.0.1:53",
+      dnsServerListen: normalizedDnsListen,
+      dnsAutoConfigureSystemDns,
+      dnsAllowPrivateForward,
+      dnsPrivateDomains,
       customFeedUrls,
     },
   };

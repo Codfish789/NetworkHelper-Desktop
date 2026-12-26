@@ -1756,8 +1756,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.9.0",
-            latestVersion: "1.9.0",
+            currentVersion: "1.10.0",
+            latestVersion: "1.10.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1779,7 +1779,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.9.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.10.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -3525,8 +3525,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return {};
         case "check_desktop_update":
           return {
-            currentVersion: "1.9.0",
-            latestVersion: "1.9.0",
+            currentVersion: "1.10.0",
+            latestVersion: "1.10.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -3793,5 +3793,269 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("check_core_update", undefined);
     });
     expect(await screen.findByText("v1.9.1 available")).toBeInTheDocument();
+  }, 15_000);
+
+  it("wires Phase-4 contracts: ECH strategy & use_ech remediation, Firefox Policy & Git CA Trust, Local DNS System Auto-Switch, and Core Engine Hot-Update", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.ca.systemTrusted = true;
+    snap.ca.firefoxPolicyInstalled = false;
+    snap.ca.bundlePath = "C:\\ProgramData\\NetworkHelper\\core\\ca\\ca-bundle.pem";
+    snap.dnsServer = {
+      running: true,
+      enabled: true,
+      listen: "127.0.0.1:53",
+      autoConfigureSystemDns: true,
+      allowPrivateForward: true,
+      privateDomains: ["local", "lan"],
+      systemDnsActive: true,
+      systemDnsInterfaces: ["Ethernet"],
+      queries: 42,
+      ruleHits: 12,
+      privateForwarded: 5,
+    };
+    snap.config = {
+      ...snap.config,
+      dnsServer: {
+        enabled: true,
+        listen: "127.0.0.1:53",
+        autoConfigureSystemDns: true,
+        allowPrivateForward: true,
+        privateDomains: ["local", "lan"],
+      },
+    };
+
+    let upgradeCallCount = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "desktop_get_preferences":
+          return {
+            autostart: false,
+            startMinimized: false,
+            closeToTray: true,
+            persistCore: false,
+            autoCheckUpdates: false,
+            desktopNotifications: true,
+            logLevel: "info",
+            onboardingCompleted: true,
+          };
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+          return [];
+        case "core_logs":
+          return [];
+        case "core_diagnose_domain":
+          return {
+            domain: "cloudflare.com",
+            resolvedIps: ["104.16.132.229"],
+            strategies: [
+              { strategy: "real", ok: false, errorKind: "sni_reset" },
+              { strategy: "ech", ok: true, latencyMs: 21 },
+            ],
+            verdict: "sni_blocked",
+            recommendedAction: "use_ech",
+            echSupported: true,
+            summary: "ECH succeeded cleanly.",
+            durationMs: 90,
+          };
+        case "core_ca_firefox_policy":
+          return {
+            policyJson: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+            paths: { windows: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json" },
+            certPath: snap.ca.certPath,
+          };
+        case "core_apply_firefox_policy":
+          snap.ca.firefoxPolicyInstalled = true;
+          snap.ca.firefoxPolicyPath =
+            "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json";
+          return {
+            applied: true,
+            removed: false,
+            installed: true,
+            path: snap.ca.firefoxPolicyPath,
+            restartRequired: true,
+          };
+        case "core_remove_firefox_policy":
+          snap.ca.firefoxPolicyInstalled = false;
+          return {
+            applied: false,
+            removed: true,
+            installed: false,
+            restartRequired: true,
+          };
+        case "desktop_git_ca_status":
+          return {
+            gitAvailable: true,
+            gitVersion: "git version 2.47.1",
+            configured: false,
+            managedByNetworkHelper: false,
+          };
+        case "desktop_apply_git_ca_trust":
+          return {
+            gitAvailable: true,
+            gitVersion: "git version 2.47.1",
+            configured: true,
+            mode: "schannel",
+            sslBackend: "schannel",
+            managedByNetworkHelper: true,
+          };
+        case "desktop_remove_git_ca_trust":
+          return {
+            gitAvailable: true,
+            gitVersion: "git version 2.47.1",
+            configured: false,
+            managedByNetworkHelper: false,
+          };
+        case "core_restore_system_dns":
+          if (snap.dnsServer) {
+            snap.dnsServer.systemDnsActive = false;
+            snap.dnsServer.systemDnsInterfaces = [];
+          }
+          return {
+            applied: false,
+            restored: true,
+            active: false,
+            interfaces: ["Ethernet"],
+          };
+        case "check_core_update":
+          return {
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.1",
+            updateAvailable: true,
+            canHotUpdate: true,
+            checkedAt: "2026-12-26T00:00:00Z",
+            noReleaseYet: false,
+          };
+        case "install_core_update":
+          upgradeCallCount += 1;
+          if (upgradeCallCount === 1) {
+            return {
+              upgraded: false,
+              previousVersion: "1.9.0",
+              installedVersion: "1.9.0",
+              coreSha256: "b".repeat(64),
+              checksumVerified: true,
+              signatureVerified: true,
+              rolledBack: true,
+              message: "Health check failed; rolled back to v1.9.0.",
+            };
+          }
+          if (snap.info) snap.info.version = "1.9.1";
+          return {
+            upgraded: true,
+            previousVersion: "1.9.0",
+            installedVersion: "1.9.1",
+            coreSha256: "a".repeat(64),
+            checksumVerified: true,
+            signatureVerified: true,
+            rolledBack: false,
+            message: "Core engine upgraded to v1.9.1.",
+          };
+        case "core_patch_config":
+          snap.configVersion += 1;
+          return { version: snap.configVersion };
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Proxy" })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /Preview Changes/i })).not.toBeInTheDocument();
+
+    // 1. Proxy -> ECH strategy + Firefox Policy & Git CA Trust IPC
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("tab", { name: "ECH" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({ proxySniMode: "ech" }),
+      });
+    });
+
+    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_git_ca_status", undefined);
+    });
+    await user.click(screen.getByRole("button", { name: "Install Firefox Policy" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_apply_firefox_policy", undefined);
+    });
+    await user.click(await screen.findByRole("button", { name: "Remove Firefox Policy" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_remove_firefox_policy", undefined);
+    });
+
+    await user.click(screen.getByRole("button", { name: "Configure Git CA Trust" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_apply_git_ca_trust", undefined);
+    });
+    await user.click(await screen.findByRole("button", { name: "Remove Git CA Trust" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_remove_git_ca_trust", undefined);
+    });
+
+    // 2. Activity -> Diagnostics `use_ech` one-click remediation
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    const diagInput = screen.getByLabelText("Test a Domain");
+    await user.type(diagInput, "cloudflare.com");
+    await user.click(screen.getByRole("button", { name: "Diagnose" }));
+    const echFixBtn = await screen.findByRole("button", { name: "Switch to ECH" });
+    await user.click(echFixBtn);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({ proxySniMode: "ech" }),
+      });
+    });
+
+    // 3. Settings -> Local DNS System Active + Restore System DNS + Private Domains save
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    expect(screen.getByText("System DNS Active")).toBeInTheDocument();
+    expect(screen.getByText(/Interfaces: Ethernet/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Restore System DNS" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_restore_system_dns", undefined);
+    });
+
+    const privInput = screen.getByLabelText(/Private\/LAN domain suffixes/i);
+    await user.clear(privInput);
+    await user.type(privInput, "local, corp.internal");
+    const saveBtns = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveBtns[saveBtns.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: expect.objectContaining({
+          dnsServer: expect.objectContaining({
+            privateDomains: ["local", "corp.internal"],
+          }),
+        }),
+      });
+    });
+
+    // 4. Settings -> Core Engine hot-update (rollback first, then verified upgrade)
+    await user.click(screen.getByRole("button", { name: "Check Core" }));
+    const updateCoreBtn = await screen.findByRole("button", { name: "Update Core Engine" });
+    await user.click(updateCoreBtn);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("install_core_update", {
+        expectedVersion: "1.9.1",
+      });
+    });
+    expect(await screen.findByText("Rolled back")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Update Core Engine" }));
+    expect(await screen.findByText("Verified (v1.9.1)")).toBeInTheDocument();
+
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
   }, 15_000);
 });

@@ -411,6 +411,7 @@ export function RuleEditorModal({
                   >
                     <option value="">{t("rules.optionInherit")}</option>
                     <option value="auto">{t("proxy.strategyAuto")}</option>
+                    <option value="ech">{t("proxy.strategyEch")}</option>
                     <option value="passthrough">{t("proxy.strategyPassthrough")}</option>
                     <option value="fragment">{t("proxy.strategyFragment")}</option>
                     <option value="random">{t("proxy.strategyRandom")}</option>

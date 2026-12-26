@@ -16,9 +16,10 @@
   - **仅 Hosts 优化**：对候选 IP 进行延迟测速，并直接更新系统 Hosts 文件，将域名路由至已验证的最快 IP。
   - **仅 SNI 防护**：通过本地回环 TLS 代理缓解 SNI 阻断，不执行延迟测速与 IP 加速。
   - **Hosts 优化 + SNI 防护（`combined`）**：将最快边缘 IP 优选与本地回环 TLS 代理的抗 SNI 阻断能力结合使用。
-  - **零 MITM 透传（`passthrough`）**：在 TCP 层拆分 TLS ClientHello 记录以绕过 SNI 检测，无需安装本地 HTTPS 根证书（同时支持 `auto`、`random`、`empty`、`fragment`、`real` 策略）。
-- **经校验的软件更新**：
-  - 内置检查更新与自动更新功能仅面向官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）通过 HTTPS 获取更新，执行严格的 GitHub 域名白名单校验，在启动任何安装程序前依据官方发布的 `SHA256SUMS-*.txt` 文件进行失败即中止（fail-closed）的 SHA-256 校验，并支持 SHA-256 一致时的本地缓存复用、过期安装包自动清理、下载取消，以及可选的失败即中止 Ed25519 签名验证（在 CI 中通过 `secrets.RELEASE_SIGNING_KEY` 生成 `.sig` 清单签名，并依据构建期固定的 `NH_UPDATE_PUBKEY` 仓库变量/环境变量校验）。设置页同时支持将当前运行的 `NetworkHelper-Core` 版本与官方最新上游版本进行比对。
+  - **原生 TLS 1.3 `ech` 与零 MITM 透传（`passthrough`）**：支持基于 DNS `HTTPS`(65) ECHConfigList 的原生 RFC 9460 加密 ClientHello（`ech`），以及无需本地 HTTPS 根证书的零 MITM ClientHello SNI 分片（`passthrough`），同时提供 `auto`、`random`、`empty`、`fragment`、`real` 策略。
+- **经校验的软件更新与 Core 引擎热更新**：
+  - 内置检查更新与自动更新功能仅面向官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）通过 HTTPS 获取更新，执行严格的 GitHub 域名白名单、失败即中止的 SHA-256 与 Ed25519 签名验证（`NH_UPDATE_PUBKEY`）。
+  - 设置页同时支持检查 `NetworkHelper-Core` 新版本并通过 `POST /service/v1/core/upgrade` 执行**应用内核心引擎一键热更新**（由高权限服务直接从硬编码官方 GitHub 域名拉取，零客户端路径/URL 参数，强制 Ed25519 验签 + SHA-256 + 可执行头校验、原子替换并在 `/api/v1/healthz` 异常时自动回滚）。
 
 ## 使用说明
 
@@ -43,9 +44,9 @@
 
 - **首页**：切换运行模式，直接触发**开始 / 更新 / 停止**，查看**当前映射**，在**手动 Hosts 编辑器**中编辑系统 Hosts 文件，并可从**历史备份**中一键还原。
 - **规则**：管理可折叠的内置与自定义规则分组（支持状态筛选标签、延迟/名称排序、分组自动补全、受控 `*.domain` 通配符、单条规则测速及模式/SNI/CDN/TLS 独立覆盖、规则重置），支持多格式批量导入（**YAML/JSON 云规则包、Hosts 文件、纯域名列表、Clash/geosite 规则集**），以及远程云端规则订阅（支持演练差异预览与 SHA-256 / Ed25519 签名校验）。
-- **代理**：控制本地 SNI 防护代理（含**零 MITM `passthrough`**），配置仅限本机回环的**正向 HTTP/SOCKS5 代理**（提供可一键复制的 `HTTP_PROXY` / `SOCKS5` 命令片段）、**额外回环端口**与**拦截本地 UDP/443 QUIC**，管理或导出 HTTPS 根证书及各运行时信任片段（PowerShell/POSIX、Git/Node/Python/Cargo/Docker 与 **Firefox 企业策略 `policies.json`**），查看当前上游与 SNI 缓存，执行 DNS 解析诊断，以及管理 **8 家内置 CDN 服务商**（`Cloudflare`、`Fastly`、`AWS CloudFront`、`Akamai`、`Gcore`、`Bunny CDN`、`Google GFE`、`Azure Front Door`）和**自定义 CDN 提供商与 HTTPS 订阅源**。
-- **活动**：查看**诊断**信息（**域名诊断**支持 URL 自动提取主机名、5 种 SNI 策略矩阵、**ECH** 检测与一键修复；**实时域名流量**表展示单域名流量/延迟/错误；内置**延迟与速率趋势图**；**可展开的测速结果**查看单域名优选与候选 IP 明细；健康检查；环境体检含一键修复与 VPN/TUN 冲突识别；DNS 解析节点）、**审计记录**、**任务列表**，并筛选或导出核心与桌面端的**实时日志**。
-- **设置**：配置定时自动化任务、定时下载测速、边缘 IP 自动更新、可折叠的**上游 DNS 解析器**（`doh`/`dot`/`udp`）、可折叠的**测速与评分调优**（含双栈回环 Hosts）、可折叠的**告警与通知**（原生桌面通知以及 Webhook / Telegram / Gotify / Bark 推送告警与测试发送）、配置备份与恢复、浅色/深色外观、界面语言（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`）、桌面偏好设置（**开机自启动**、通过 `--minimized` **启动时最小化**、**关闭时最小化到托盘**、**自动检查更新**、**桌面原生通知**、**桌面日志级别**）以及**软件与核心引擎更新**。
+- **代理**：控制本地 SNI 防护代理（含原生 **TLS 1.3 `ech`** 与**零 MITM `passthrough`**），配置仅限本机回环的**正向 HTTP/SOCKS5 代理**、**额外回环端口**与**拦截本地 UDP/443 QUIC**，管理 HTTPS 根证书与合并证书包，支持一键写入/移除 **Firefox 企业策略（`policies.json`）** 与一键配置/移除 **Git CA 信任**（Windows `schannel` 或合并 `ca-bundle.pem`），以及管理 **8 家内置 CDN + 自定义 CDN**。
+- **活动**：查看**诊断**信息（**域名诊断**支持 URL 提取、含原生 **`ech`** 的 6 种 SNI 策略矩阵、**ECH** 检测与一键修复；**实时域名流量**；**延迟与速率趋势图**；**可展开测速明细**；健康检查；环境体检含一键修复与 VPN/TUN 冲突识别）、**审计记录**、**任务列表**与**实时日志**。
+- **设置**：配置定时优化、定时测速、边缘 IP 自动更新、**本地 DNS 转发器**（支持回环 `:53` **自动接管系统 DNS**、活跃网卡状态与一键**恢复系统 DNS**、以及无环路**内网私有域名直通**）、可折叠的**上游 DNS 解析器**、**测速与评分调优**、**告警与通知**、配置备份与恢复、外观/语言/桌面偏好以及**软件与核心引擎一键热更新**。
 
 默认情况下，关闭主窗口会将应用隐藏至带有动态状态角标（运行中 / 警告 / 已停止）的系统托盘，而不会停止由系统服务托管的 `NetworkHelper-Core` 实例。支持应用内快捷键（`Ctrl/Cmd+Shift+S` 开始/停止、`Ctrl/Cmd+K` 跳转规则搜索、`Ctrl/Cmd+Shift+D` 跳转域名诊断）。使用 `--minimized` 参数启动时会直接隐藏在系统托盘中，最小化期间可选接收更新或健康异常的原生桌面通知。应用会在启动时自动检查更新（可在设置中关闭），检测到新版本时会在左下角侧边栏显示更新下载按钮；手动检查更新位于**设置 → 软件更新**中。
 

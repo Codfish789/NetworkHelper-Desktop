@@ -3,11 +3,14 @@ import type {
   AuditEntry,
   CoreSnapshot,
   CoreUpdateCheckResult,
+  CoreUpgradeResult,
   DiagnosticsHistoryResponse,
   DNSResolveResponse,
   DomainDiagnoseReport,
+  FirefoxPolicyApplyResponse,
   FirefoxPolicyResponse,
   FlushResult,
+  GitCATrustStatus,
   HealthReport,
   HostsBackupDocument,
   HostsRawDocument,
@@ -21,6 +24,7 @@ import type {
   Subscription,
   SubscriptionPatch,
   SubscriptionPreviewResult,
+  SystemDNSResult,
 } from "../types/api";
 import type {
   AdvancedSettingsValues,
@@ -352,6 +356,9 @@ export function applyDemoAdvanced(s: CoreSnapshot, next: AdvancedSettingsValues)
       dnsServer: {
         enabled: next.dnsServerEnabled,
         listen: next.dnsServerListen,
+        autoConfigureSystemDns: next.dnsAutoConfigureSystemDns,
+        allowPrivateForward: next.dnsAllowPrivateForward,
+        privateDomains: next.dnsPrivateDomains,
       },
     },
     hosts: {
@@ -382,8 +389,16 @@ export function applyDemoAdvanced(s: CoreSnapshot, next: AdvancedSettingsValues)
       running: next.dnsServerEnabled,
       enabled: next.dnsServerEnabled,
       listen: next.dnsServerListen,
+      autoConfigureSystemDns: next.dnsAutoConfigureSystemDns,
+      allowPrivateForward: next.dnsAllowPrivateForward,
+      privateDomains: next.dnsPrivateDomains,
+      systemDnsActive: next.dnsServerEnabled && next.dnsAutoConfigureSystemDns,
+      systemDnsInterfaces:
+        next.dnsServerEnabled && next.dnsAutoConfigureSystemDns ? ["Ethernet"] : [],
       queries: s.dnsServer?.queries ?? 0,
       ruleHits: s.dnsServer?.ruleHits ?? 0,
+      httpsSuppressed: s.dnsServer?.httpsSuppressed ?? 0,
+      privateForwarded: s.dnsServer?.privateForwarded ?? 0,
     },
   };
 }
@@ -529,6 +544,7 @@ export function buildDemoDomainDiagnose(
     tcpLatencyMs: 28.5,
     strategies: [
       { strategy: "real", ok: true, latencyMs: 36.2 },
+      { strategy: "ech", ok: true, latencyMs: 35.1 },
       { strategy: "random", ok: true, latencyMs: 41.8 },
       { strategy: "empty", ok: true, latencyMs: 40.4 },
       { strategy: "fragment", ok: true, latencyMs: 38.9 },
@@ -748,9 +764,62 @@ export function buildDemoCoreUpdateCheck(currentVersion = "1.4.3"): CoreUpdateCh
     currentVersion,
     latestVersion: currentVersion,
     updateAvailable: false,
+    canHotUpdate: false,
     releaseUrl: "https://github.com/Codfish789/NetworkHelper-Core/releases",
     checkedAt: new Date().toISOString(),
     noReleaseYet: false,
+  };
+}
+
+export function buildDemoSystemDnsResult(active: boolean): SystemDNSResult {
+  return {
+    applied: active,
+    restored: !active,
+    active,
+    interfaces: ["Ethernet"],
+    originalServers: ["192.168.1.1"],
+    message: active
+      ? "System DNS switched to 127.0.0.1 (1 interface)"
+      : "System DNS restored (1 interface)",
+  };
+}
+
+export function buildDemoFirefoxPolicyApply(installed: boolean): FirefoxPolicyApplyResponse {
+  return {
+    applied: installed,
+    removed: !installed,
+    installed,
+    path: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json",
+    certPath: "C:\\ProgramData\\NetworkHelper\\core\\ca\\root-ca.pem",
+    restartRequired: true,
+    message: installed ? "Firefox enterprise policy installed" : "Firefox enterprise policy removed",
+  };
+}
+
+export function buildDemoGitCaStatus(configured = false): GitCATrustStatus {
+  return {
+    gitAvailable: true,
+    gitVersion: "git version 2.47.1",
+    configured,
+    mode: configured ? "schannel" : undefined,
+    sslBackend: configured ? "schannel" : undefined,
+    managedByNetworkHelper: configured,
+  };
+}
+
+export function buildDemoCoreUpgradeResult(
+  previousVersion: string,
+  targetVersion: string,
+): CoreUpgradeResult {
+  return {
+    upgraded: true,
+    previousVersion,
+    installedVersion: targetVersion,
+    coreSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    checksumVerified: true,
+    signatureVerified: true,
+    rolledBack: false,
+    message: `Core engine upgraded to v${targetVersion}.`,
   };
 }
 

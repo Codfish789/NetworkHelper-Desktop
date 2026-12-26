@@ -26,11 +26,13 @@ import {
   type AlertTestResponse,
   type CoreSnapshot,
   type CoreUpdateCheckResult,
+  type CoreUpgradeResult,
   type DesktopLogLevel,
   type DesktopPreferences,
   type EngineServiceStatus,
   type PreferFamily,
   type ResolverConfig,
+  type SystemDNSResult,
   type ThemePreference,
   type UpdateCheckResult,
 } from "../types/api";
@@ -60,6 +62,7 @@ import {
   isValidAlertUrl,
   isValidResolverEntry,
   isValidRuleDomain,
+  isValidSystemDnsListen,
   LOG_MAX_BACKUPS,
   LOG_MAX_FILE_MB,
   LOG_MIN_BACKUPS,
@@ -135,7 +138,12 @@ interface SettingsPageProps {
   updateInfo: UpdateCheckResult | null;
   coreUpdateChecking?: boolean;
   coreUpdateInfo?: CoreUpdateCheckResult | null;
+  coreUpdateInstalling?: boolean;
+  coreUpgradeResult?: CoreUpgradeResult | null;
   onCheckCoreUpdate?: () => Promise<void>;
+  onInstallCoreUpdate?: (expectedVersion?: string) => Promise<void>;
+  onApplySystemDns?: () => Promise<SystemDNSResult | undefined>;
+  onRestoreSystemDns?: () => Promise<SystemDNSResult | undefined>;
   autoInstallUpdates: boolean;
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
   onCheckUpdates: () => void;
@@ -189,6 +197,9 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   loopbackIP: "settings.advLoopbackIP",
   dnsServerEnabled: "settings.advDnsServerTitle",
   dnsServerListen: "settings.advDnsServerListen",
+  dnsAutoConfigureSystemDns: "settings.advDnsAutoSystemTitle",
+  dnsAllowPrivateForward: "settings.advDnsAllowPrivateTitle",
+  dnsPrivateDomains: "settings.advDnsPrivateDomains",
 };
 
 export function SettingsPage({
@@ -222,7 +233,12 @@ export function SettingsPage({
   updateInfo,
   coreUpdateChecking = false,
   coreUpdateInfo = null,
+  coreUpdateInstalling = false,
+  coreUpgradeResult = null,
   onCheckCoreUpdate,
+  onInstallCoreUpdate,
+  onApplySystemDns,
+  onRestoreSystemDns,
   autoInstallUpdates,
   onChangeAutoInstallUpdates,
   onCheckUpdates,
@@ -385,6 +401,17 @@ export function SettingsPage({
   const [advLoopbackIP, setAdvLoopbackIP] = useState(() => advBaseValues.loopbackIP);
   const [advDnsEnabled, setAdvDnsEnabled] = useState(() => advBaseValues.dnsServerEnabled);
   const [advDnsListen, setAdvDnsListen] = useState(() => advBaseValues.dnsServerListen);
+  const [advDnsAutoSystem, setAdvDnsAutoSystem] = useState(
+    () => advBaseValues.dnsAutoConfigureSystemDns,
+  );
+  const [advDnsAllowPrivate, setAdvDnsAllowPrivate] = useState(
+    () => advBaseValues.dnsAllowPrivateForward,
+  );
+  const [advDnsPrivateDomainsText, setAdvDnsPrivateDomainsText] = useState(() =>
+    advBaseValues.dnsPrivateDomains.join("\n"),
+  );
+  const [applyingSystemDns, setApplyingSystemDns] = useState(false);
+  const [restoringSystemDns, setRestoringSystemDns] = useState(false);
   const [advDirty, setAdvDirty] = useState(false);
   const [savingAdv, setSavingAdv] = useState(false);
   const [advError, setAdvError] = useState<string | null>(null);
@@ -449,6 +476,9 @@ export function SettingsPage({
       setAdvLoopbackIP(next.loopbackIP);
       setAdvDnsEnabled(next.dnsServerEnabled);
       setAdvDnsListen(next.dnsServerListen);
+      setAdvDnsAutoSystem(next.dnsAutoConfigureSystemDns);
+      setAdvDnsAllowPrivate(next.dnsAllowPrivateForward);
+      setAdvDnsPrivateDomainsText(next.dnsPrivateDomains.join("\n"));
       setAdvError(null);
       setAdvConflictFields([]);
     }
@@ -2643,7 +2673,7 @@ export function SettingsPage({
                     }}
                   />
                 </SettingRow>
-                <div className="px-5 py-3 bg-[var(--surface-subtle)] border-b border-[var(--divider)] space-y-2">
+                <div className="px-5 py-3 bg-[var(--surface-subtle)] border-b border-[var(--divider)] space-y-2.5">
                   <label className="flex flex-wrap items-center gap-2 text-[12px] text-[var(--text-secondary)]">
                     <span>{t("settings.advDnsServerListen")}</span>
                     <input
@@ -2658,24 +2688,148 @@ export function SettingsPage({
                     />
                   </label>
                   {snapshot.dnsServer && (
-                    <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)] tabular-nums select-text">
-                      <Badge tone={snapshot.dnsServer.running ? "success" : "neutral"} dot>
-                        {snapshot.dnsServer.running ? t("common.active") : t("common.off")}
-                      </Badge>
-                      <span className="font-mono">{snapshot.dnsServer.listen}</span>
-                      <span>
-                        {t("settings.advDnsServerStats", {
-                          queries: snapshot.dnsServer.queries,
-                          hits: snapshot.dnsServer.ruleHits,
-                        })}
-                      </span>
-                      {snapshot.dnsServer.lastError && (
-                        <span role="alert" className="text-[var(--danger)] break-words">
-                          {snapshot.dnsServer.lastError}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--text-secondary)] tabular-nums select-text">
+                        <Badge tone={snapshot.dnsServer.running ? "success" : "neutral"} dot>
+                          {snapshot.dnsServer.running ? t("common.active") : t("common.off")}
+                        </Badge>
+                        {snapshot.dnsServer.systemDnsActive && (
+                          <Badge tone="primary" dot>
+                            {t("settings.advDnsSystemActiveBadge")}
+                          </Badge>
+                        )}
+                        <span className="font-mono">{snapshot.dnsServer.listen}</span>
+                        <span>
+                          {t("settings.advDnsServerStats", {
+                            queries: snapshot.dnsServer.queries,
+                            hits: snapshot.dnsServer.ruleHits,
+                          })}
                         </span>
-                      )}
+                        {(snapshot.dnsServer.privateForwarded ?? 0) > 0 && (
+                          <span>
+                            ·{" "}
+                            {t("settings.advDnsPrivateForwarded", {
+                              count: snapshot.dnsServer.privateForwarded ?? 0,
+                            })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {onApplySystemDns &&
+                          snapshot.dnsServer.running &&
+                          !snapshot.dnsServer.systemDnsActive &&
+                          isValidSystemDnsListen(snapshot.dnsServer.listen) && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              loading={applyingSystemDns}
+                              disabled={restoringSystemDns}
+                              onClick={async () => {
+                                setApplyingSystemDns(true);
+                                try {
+                                  await onApplySystemDns();
+                                } finally {
+                                  setApplyingSystemDns(false);
+                                }
+                              }}
+                            >
+                              {t("settings.advDnsApplySystemBtn")}
+                            </Button>
+                          )}
+                        {onRestoreSystemDns && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={restoringSystemDns}
+                            disabled={applyingSystemDns}
+                            onClick={async () => {
+                              setRestoringSystemDns(true);
+                              try {
+                                await onRestoreSystemDns();
+                              } finally {
+                                setRestoringSystemDns(false);
+                              }
+                            }}
+                          >
+                            {t("settings.advDnsRestoreSystemBtn")}
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   )}
+                  {snapshot.dnsServer?.systemDnsInterfaces &&
+                    snapshot.dnsServer.systemDnsInterfaces.length > 0 && (
+                      <div className="text-[11.5px] text-[var(--muted)] select-text">
+                        {t("settings.advDnsSystemInterfaces", {
+                          interfaces: snapshot.dnsServer.systemDnsInterfaces.join(", "),
+                        })}
+                      </div>
+                    )}
+                  {snapshot.dnsServer?.lastError && (
+                    <div role="alert" className="text-[11.5px] text-[var(--danger)] break-words">
+                      {snapshot.dnsServer.lastError}
+                    </div>
+                  )}
+                  {snapshot.dnsServer?.systemDnsError && (
+                    <div role="alert" className="text-[11.5px] text-[var(--warn)] break-words">
+                      {snapshot.dnsServer.systemDnsError}
+                    </div>
+                  )}
+                </div>
+
+                <SettingRow
+                  title={t("settings.advDnsAutoSystemTitle")}
+                  description={t("settings.advDnsAutoSystemDesc")}
+                >
+                  <Switch
+                    checked={advDnsAutoSystem}
+                    label={t("settings.advDnsAutoSystemTitle")}
+                    onChange={(v) => {
+                      setAdvDnsAutoSystem(v);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                  />
+                </SettingRow>
+                {advDnsAutoSystem &&
+                  !isValidSystemDnsListen(advDnsListen.trim() || "127.0.0.1:53") && (
+                    <div className="px-5 py-2 border-b border-[var(--divider)] bg-[var(--warn-soft)] text-[var(--warn)] text-[11.5px]">
+                      {t("settings.validationDnsSystemPort53")}
+                    </div>
+                  )}
+
+                <SettingRow
+                  title={t("settings.advDnsAllowPrivateTitle")}
+                  description={t("settings.advDnsAllowPrivateDesc")}
+                >
+                  <Switch
+                    checked={advDnsAllowPrivate}
+                    label={t("settings.advDnsAllowPrivateTitle")}
+                    onChange={(v) => {
+                      setAdvDnsAllowPrivate(v);
+                      setAdvDirty(true);
+                      if (advError) setAdvError(null);
+                    }}
+                  />
+                </SettingRow>
+
+                <div className="px-5 py-3.5 border-b border-[var(--divider)] space-y-1">
+                  <label className="block space-y-1">
+                    <span className="text-[12.5px] font-medium text-[var(--text)]">
+                      {t("settings.advDnsPrivateDomains")}
+                    </span>
+                    <textarea
+                      rows={2}
+                      value={advDnsPrivateDomainsText}
+                      onChange={(e) => {
+                        setAdvDnsPrivateDomainsText(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      placeholder={t("settings.advDnsPrivateDomainsPlaceholder")}
+                      className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)] resize-y"
+                    />
+                  </label>
                 </div>
 
                 <div className="px-5 py-3 bg-[var(--surface-subtle)] space-y-2.5">
@@ -2733,6 +2887,9 @@ export function SettingsPage({
                           loopbackIP: advLoopbackIP,
                           dnsServerEnabled: advDnsEnabled,
                           dnsServerListen: advDnsListen,
+                          dnsAutoConfigureSystemDns: advDnsAutoSystem,
+                          dnsAllowPrivateForward: advDnsAllowPrivate,
+                          dnsPrivateDomainsText: advDnsPrivateDomainsText,
                           customFeedUrlsText: advFeedUrlsText,
                         });
                         if (!validated.ok) {
@@ -2759,6 +2916,10 @@ export function SettingsPage({
                               loopbackIP: validated.values.loopbackIP,
                               dnsServerEnabled: advDnsEnabled,
                               dnsServerListen: validated.values.dnsServerListen,
+                              dnsAutoConfigureSystemDns:
+                                validated.values.dnsAutoConfigureSystemDns,
+                              dnsAllowPrivateForward: validated.values.dnsAllowPrivateForward,
+                              dnsPrivateDomains: validated.values.dnsPrivateDomains,
                             },
                           });
                           if (result?.status === "conflict") {
@@ -2778,6 +2939,11 @@ export function SettingsPage({
                             setAdvLoopbackIP(result.mergedDraft.loopbackIP);
                             setAdvDnsEnabled(result.mergedDraft.dnsServerEnabled);
                             setAdvDnsListen(result.mergedDraft.dnsServerListen);
+                            setAdvDnsAutoSystem(result.mergedDraft.dnsAutoConfigureSystemDns);
+                            setAdvDnsAllowPrivate(result.mergedDraft.dnsAllowPrivateForward);
+                            setAdvDnsPrivateDomainsText(
+                              result.mergedDraft.dnsPrivateDomains.join("\n"),
+                            );
                             setAdvConflictFields(result.conflictingFields);
                             setAdvDirty(true);
                           } else if (result?.status === "saved") {
@@ -2786,6 +2952,10 @@ export function SettingsPage({
                             setAdvProxyListen(result.values.proxyListen);
                             setAdvProxyHttpListen(result.values.proxyHttpListen);
                             setAdvLoopbackIP(result.values.loopbackIP);
+                            setAdvDnsListen(result.values.dnsServerListen);
+                            setAdvDnsAutoSystem(result.values.dnsAutoConfigureSystemDns);
+                            setAdvDnsAllowPrivate(result.values.dnsAllowPrivateForward);
+                            setAdvDnsPrivateDomainsText(result.values.dnsPrivateDomains.join("\n"));
                             setAdvConflictFields([]);
                             setAdvDirty(false);
                           } else {
@@ -2880,43 +3050,85 @@ export function SettingsPage({
           </SettingRow>
 
           {onCheckCoreUpdate && (
-            <SettingRow
-              title={`${t("settings.coreUpdateTitle")} v${snapshot.info?.version || "—"}`}
-              description={
-                coreUpdateInfo
-                  ? coreUpdateInfo.noReleaseYet
-                    ? t("settings.coreUpdateNoRelease")
-                    : coreUpdateInfo.updateAvailable
-                      ? t("settings.coreUpdateAvailable", {
-                          latest: coreUpdateInfo.latestVersion,
-                          current: coreUpdateInfo.currentVersion,
-                        })
-                      : t("settings.coreUpdateUpToDate", {
-                          version: coreUpdateInfo.currentVersion,
-                        })
-                  : t("settings.coreVersionLabel")
-              }
-            >
-              {coreUpdateInfo && !coreUpdateInfo.noReleaseYet && (
-                <Badge
-                  tone={coreUpdateInfo.updateAvailable ? "primary" : "success"}
-                  dot={coreUpdateInfo.updateAvailable}
-                >
-                  {coreUpdateInfo.updateAvailable
-                    ? t("update.availableBadge", { version: coreUpdateInfo.latestVersion })
-                    : t("update.upToDate")}
-                </Badge>
-              )}
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<RefreshCw className="w-3.5 h-3.5" />}
-                loading={coreUpdateChecking}
-                onClick={() => void onCheckCoreUpdate()}
+            <>
+              <SettingRow
+                title={`${t("settings.coreUpdateTitle")} v${snapshot.info?.version || "—"}`}
+                description={
+                  coreUpdateInfo
+                    ? coreUpdateInfo.noReleaseYet
+                      ? t("settings.coreUpdateNoRelease")
+                      : coreUpdateInfo.updateAvailable
+                        ? t("settings.coreUpdateAvailable", {
+                            latest: coreUpdateInfo.latestVersion,
+                            current: coreUpdateInfo.currentVersion,
+                          })
+                        : t("settings.coreUpdateUpToDate", {
+                            version: coreUpdateInfo.currentVersion,
+                          })
+                    : t("settings.coreVersionLabel")
+                }
               >
-                {t("settings.coreUpdateCheck")}
-              </Button>
-            </SettingRow>
+                {coreUpdateInfo && !coreUpdateInfo.noReleaseYet && (
+                  <Badge
+                    tone={coreUpdateInfo.updateAvailable ? "primary" : "success"}
+                    dot={coreUpdateInfo.updateAvailable}
+                  >
+                    {coreUpdateInfo.updateAvailable
+                      ? t("update.availableBadge", { version: coreUpdateInfo.latestVersion })
+                      : t("update.upToDate")}
+                  </Badge>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  loading={coreUpdateChecking}
+                  disabled={coreUpdateInstalling}
+                  onClick={() => void onCheckCoreUpdate()}
+                >
+                  {t("settings.coreUpdateCheck")}
+                </Button>
+                {coreUpdateInfo?.updateAvailable && onInstallCoreUpdate && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={
+                      coreUpdateInstalling ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                      )
+                    }
+                    loading={coreUpdateInstalling}
+                    disabled={coreUpdateChecking}
+                    onClick={() => void onInstallCoreUpdate(coreUpdateInfo.latestVersion)}
+                  >
+                    {coreUpdateInstalling
+                      ? t("settings.coreUpdateInstalling")
+                      : t("settings.coreUpdateInstallBtn")}
+                  </Button>
+                )}
+              </SettingRow>
+              {coreUpgradeResult && (
+                <div
+                  role={coreUpgradeResult.rolledBack ? "alert" : "status"}
+                  className={`px-5 py-2.5 border-t border-[var(--divider)] text-[12px] flex flex-wrap items-center gap-2 select-text ${
+                    coreUpgradeResult.rolledBack
+                      ? "bg-[var(--warn-soft)] text-[var(--warn)]"
+                      : "bg-[var(--success-soft)] text-[var(--success)]"
+                  }`}
+                >
+                  <Badge tone={coreUpgradeResult.rolledBack ? "warn" : "success"} dot>
+                    {coreUpgradeResult.rolledBack
+                      ? t("settings.coreUpdateRolledBackBadge")
+                      : t("settings.coreUpdateVerifiedBadge", {
+                          version: coreUpgradeResult.installedVersion,
+                        })}
+                  </Badge>
+                  <span className="leading-snug break-words">{coreUpgradeResult.message}</span>
+                </div>
+              )}
+            </>
           )}
         </Card>
       </section>

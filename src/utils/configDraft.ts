@@ -1,4 +1,5 @@
 import type { CoreSnapshot, PreferFamily, ResolverConfig } from "../types/api";
+import { DEFAULT_PRIVATE_DOMAINS } from "./validation";
 
 export interface SchedulerSettingsValues {
   autoStart: boolean;
@@ -69,6 +70,9 @@ export interface AdvancedSettingsValues {
   loopbackIP: string;
   dnsServerEnabled: boolean;
   dnsServerListen: string;
+  dnsAutoConfigureSystemDns: boolean;
+  dnsAllowPrivateForward: boolean;
+  dnsPrivateDomains: string[];
 }
 
 export interface ConfigGroupSubmission<T extends object> {
@@ -355,6 +359,23 @@ export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSetting
       typeof cfgDns?.listen === "string" && cfgDns.listen.trim()
         ? cfgDns.listen.trim()
         : (snapshot.dnsServer?.listen?.trim() || "127.0.0.1:53"),
+    dnsAutoConfigureSystemDns:
+      typeof cfgDns?.autoConfigureSystemDns === "boolean"
+        ? cfgDns.autoConfigureSystemDns
+        : Boolean(snapshot.dnsServer?.autoConfigureSystemDns ?? false),
+    dnsAllowPrivateForward:
+      typeof cfgDns?.allowPrivateForward === "boolean"
+        ? cfgDns.allowPrivateForward
+        : typeof snapshot.dnsServer?.allowPrivateForward === "boolean"
+          ? snapshot.dnsServer.allowPrivateForward
+          : true,
+    dnsPrivateDomains: Array.isArray(cfgDns?.privateDomains)
+      ? cfgDns.privateDomains.map((d) => String(d ?? "").trim().toLowerCase()).filter(Boolean)
+      : Array.isArray(snapshot.dnsServer?.privateDomains)
+        ? snapshot.dnsServer.privateDomains
+            .map((d) => String(d ?? "").trim().toLowerCase())
+            .filter(Boolean)
+        : [...DEFAULT_PRIVATE_DOMAINS],
   };
 }
 
@@ -552,6 +573,15 @@ export function buildAdvancedPatch(
   const dnsInner: Record<string, unknown> = {};
   if (diff.dnsServerEnabled !== undefined) dnsInner.enabled = diff.dnsServerEnabled;
   if (diff.dnsServerListen !== undefined) dnsInner.listen = diff.dnsServerListen;
+  if (diff.dnsAutoConfigureSystemDns !== undefined) {
+    dnsInner.autoConfigureSystemDns = diff.dnsAutoConfigureSystemDns;
+  }
+  if (diff.dnsAllowPrivateForward !== undefined) {
+    dnsInner.allowPrivateForward = diff.dnsAllowPrivateForward;
+  }
+  if (diff.dnsPrivateDomains !== undefined) {
+    dnsInner.privateDomains = diff.dnsPrivateDomains;
+  }
   if (Object.keys(dnsInner).length > 0) {
     patch.dnsServer = dnsInner;
   }

@@ -1,12 +1,12 @@
 use crate::core_client::{CoreClient, SLOW_REQUEST_TIMEOUT_SECS};
 use crate::i18n::Locale;
 use crate::logging::{
-    desktop_logs_snapshot, export_and_open_core_logs_snapshot, is_path_under_system_core_dir,
-    is_unprivileged_desktop_process, normalize_log_level, open_known_logs_dir,
-    set_desktop_log_level, DesktopLogsSnapshot,
+    desktop_logs_snapshot, ensure_private_dir, export_and_open_core_logs_snapshot,
+    is_path_under_system_core_dir, is_unprivileged_desktop_process, normalize_log_level,
+    open_known_logs_dir, set_desktop_log_level, DesktopLogsSnapshot,
 };
 use crate::prefs::{
-    is_native_autostart_enabled, save_preferences, save_text_file_to_downloads,
+    desktop_prefs_dir, is_native_autostart_enabled, save_preferences, save_text_file_to_downloads,
     set_native_autostart, DesktopPreferences,
 };
 use crate::service_bridge::{EnsureEngineReadyResult, ServiceBridge};
@@ -17,10 +17,18 @@ use crate::updater::{
     download_and_install_update as run_download_and_install_update, CoreUpdateCheckResult,
     UpdateCheckResult, UpdateInstallResult,
 };
+use networkhelper_service_protocol::fs_util::{
+    is_reparse_point_if_exists, strip_verbatim_prefix, verify_existing_safe_regular_file,
+    verify_no_reparse_ancestors,
+};
+use networkhelper_service_protocol::CoreUpgradeResult;
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, State};
 
 pub struct AppState {
@@ -832,6 +840,54 @@ pub async fn core_ca_firefox_policy(state: State<'_, AppState>) -> Result<Value,
 }
 
 #[tauri::command]
+pub async fn core_apply_firefox_policy(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/ca/firefox-policy/apply",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_remove_firefox_policy(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/ca/firefox-policy/remove",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_apply_system_dns(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/dns/system/apply",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_restore_system_dns(state: State<'_, AppState>) -> Result<Value, String> {
+    state
+        .core
+        .request(
+            Method::POST,
+            "/api/v1/dns/system/restore",
+            Some(serde_json::json!({})),
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn core_alerts_test(state: State<'_, AppState>) -> Result<Value, String> {
     state
         .core
@@ -1502,7 +1558,516 @@ pub async fn check_core_update(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "running Core /api/v1/info response missing version".to_string())?;
-    run_check_core_update(running_version).await
+    let ep = state.core.get_endpoint().await;
+    let service_mode =
+        !state.core.is_manual_override().await && ep.mode.eq_ignore_ascii_case("service");
+    run_check_core_update(running_version, service_mode).await
+}
+
+#[tauri::command]
+pub async fn install_core_update(
+    state: State<'_, AppState>,
+    expected_version: Option<String>,
+) -> Result<CoreUpgradeResult, String> {
+    state
+        .service
+        .upgrade_core_via_service(&state.core, expected_version)
+        .await
+}
+
+// --- Interactive User-Scope Git CA Trust (argv-only `git`, zero shell) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCATrustStatus {
+    pub git_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_version: Option<String>,
+    pub configured: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>, // "schannel" | "bundle"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssl_ca_info: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    pub managed_by_network_helper: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+const MAX_CA_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
+fn managed_git_ca_bundle_path() -> PathBuf {
+    strip_verbatim_prefix(&desktop_prefs_dir().join("ca-bundle.pem"))
+}
+
+fn normalize_path_for_compare(raw: &str, is_windows: bool) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    if is_windows {
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn paths_match_managed_bundle(raw_ca_info: &str, managed_bundle: &Path, is_windows: bool) -> bool {
+    let a = normalize_path_for_compare(raw_ca_info, is_windows);
+    let b = normalize_path_for_compare(&managed_bundle.to_string_lossy(), is_windows);
+    !a.is_empty() && a == b
+}
+
+fn parse_git_version_output(raw: &str) -> Option<String> {
+    let line = raw.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let cleaned: String = line.chars().filter(|c| !c.is_control()).take(96).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn evaluate_git_ca_status(
+    os: &str,
+    git_version: Option<String>,
+    ssl_backend: Option<String>,
+    ssl_ca_info: Option<String>,
+    managed_bundle: &Path,
+    ca_system_trusted: bool,
+    message: Option<String>,
+) -> GitCATrustStatus {
+    let is_windows = os == "windows";
+    let bundle_str = managed_bundle.to_string_lossy().to_string();
+    let Some(version) = git_version else {
+        return GitCATrustStatus {
+            git_available: false,
+            git_version: None,
+            configured: false,
+            mode: None,
+            ssl_backend: None,
+            ssl_ca_info: None,
+            bundle_path: None,
+            managed_by_network_helper: false,
+            message: message.or_else(|| Some("Git executable not found in PATH.".into())),
+        };
+    };
+
+    let clean_backend = ssl_backend
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_ca_info = ssl_ca_info
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let points_to_managed_bundle = clean_ca_info
+        .as_deref()
+        .map(|p| paths_match_managed_bundle(p, managed_bundle, is_windows))
+        .unwrap_or(false);
+    let is_win_schannel = is_windows
+        && clean_backend
+            .as_deref()
+            .map(|b| b.eq_ignore_ascii_case("schannel"))
+            .unwrap_or(false);
+
+    if points_to_managed_bundle {
+        return GitCATrustStatus {
+            git_available: true,
+            git_version: Some(version),
+            configured: true,
+            mode: Some("bundle".into()),
+            ssl_backend: clean_backend,
+            ssl_ca_info: clean_ca_info,
+            bundle_path: Some(bundle_str),
+            managed_by_network_helper: true,
+            message,
+        };
+    }
+
+    if is_win_schannel && clean_ca_info.is_none() {
+        return GitCATrustStatus {
+            git_available: true,
+            git_version: Some(version),
+            configured: ca_system_trusted,
+            mode: Some("schannel".into()),
+            ssl_backend: clean_backend,
+            ssl_ca_info: None,
+            bundle_path: None,
+            managed_by_network_helper: true,
+            message: message.or_else(|| {
+                if !ca_system_trusted {
+                    Some(
+                        "Git uses Windows schannel, but NetworkHelper Local Root CA is not yet trusted in the OS store."
+                            .into(),
+                    )
+                } else {
+                    None
+                }
+            }),
+        };
+    }
+
+    GitCATrustStatus {
+        git_available: true,
+        git_version: Some(version),
+        configured: false,
+        mode: None,
+        ssl_backend: clean_backend,
+        ssl_ca_info: clean_ca_info,
+        bundle_path: None,
+        managed_by_network_helper: false,
+        message,
+    }
+}
+
+enum GitExecError {
+    NotFound,
+    Failed(String),
+}
+
+fn run_git_command(args: &[&str]) -> Result<std::process::Output, GitExecError> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) => Ok(out),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(GitExecError::NotFound),
+        Err(err) => Err(GitExecError::Failed(format!("failed running git: {}", err))),
+    }
+}
+
+fn query_git_global_config(key: &str) -> Result<Option<String>, GitExecError> {
+    let out = run_git_command(&["config", "--global", "--get", key])?;
+    if out.status.success() {
+        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if val.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(val))
+        }
+    } else if out.status.code() == Some(1) {
+        // Exit code 1 from `git config --get` indicates key is unset.
+        Ok(None)
+    } else {
+        let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(GitExecError::Failed(format!(
+            "git config --get {} failed: {}",
+            key, err_msg
+        )))
+    }
+}
+
+fn set_git_global_config(key: &str, value: &str) -> Result<(), String> {
+    let out = run_git_command(&["config", "--global", key, value]).map_err(|e| match e {
+        GitExecError::NotFound => "Git executable not found in PATH.".to_string(),
+        GitExecError::Failed(msg) => msg,
+    })?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("git config --global {} failed: {}", key, stderr))
+    }
+}
+
+fn unset_git_global_config(key: &str) -> Result<(), String> {
+    let out =
+        run_git_command(&["config", "--global", "--unset-all", key]).map_err(|e| match e {
+            GitExecError::NotFound => "Git executable not found in PATH.".to_string(),
+            GitExecError::Failed(msg) => msg,
+        })?;
+    if out.status.success() || out.status.code() == Some(5) {
+        // Exit code 5 means key was already unset.
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!(
+            "git config --global --unset-all {} failed: {}",
+            key, stderr
+        ))
+    }
+}
+
+fn query_local_git_status_blocking(
+    ca_system_trusted: bool,
+    message: Option<String>,
+) -> Result<GitCATrustStatus, String> {
+    let managed_bundle = managed_git_ca_bundle_path();
+    let ver_out = match run_git_command(&["--version"]) {
+        Ok(out) if out.status.success() => {
+            parse_git_version_output(&String::from_utf8_lossy(&out.stdout))
+        }
+        Ok(_) | Err(GitExecError::NotFound) => {
+            return Ok(evaluate_git_ca_status(
+                std::env::consts::OS,
+                None,
+                None,
+                None,
+                &managed_bundle,
+                ca_system_trusted,
+                message,
+            ));
+        }
+        Err(GitExecError::Failed(msg)) => return Err(msg),
+    };
+
+    let ssl_backend = match query_git_global_config("http.sslBackend") {
+        Ok(v) => v,
+        Err(GitExecError::NotFound) => None,
+        Err(GitExecError::Failed(msg)) => return Err(msg),
+    };
+    let ssl_ca_info = match query_git_global_config("http.sslCAInfo") {
+        Ok(v) => v,
+        Err(GitExecError::NotFound) => None,
+        Err(GitExecError::Failed(msg)) => return Err(msg),
+    };
+
+    Ok(evaluate_git_ca_status(
+        std::env::consts::OS,
+        ver_out,
+        ssl_backend,
+        ssl_ca_info,
+        &managed_bundle,
+        ca_system_trusted,
+        message,
+    ))
+}
+
+fn validate_ca_bundle_pem(pem: &str) -> Result<(), String> {
+    if pem.is_empty() || pem.len() > MAX_CA_BUNDLE_BYTES {
+        return Err("CA bundle PEM is empty or exceeds 8 MiB limit".into());
+    }
+    if !pem.contains("-----BEGIN CERTIFICATE-----") {
+        return Err("CA bundle does not contain any PEM certificates".into());
+    }
+    if pem.contains("PRIVATE KEY") {
+        return Err("refusing CA bundle containing private key material".into());
+    }
+    Ok(())
+}
+
+fn write_ca_bundle_atomic(path: &Path, pem: &str) -> Result<(), String> {
+    validate_ca_bundle_pem(pem)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", path.display()))?;
+    ensure_private_dir(parent)?;
+    verify_no_reparse_ancestors(path)?;
+    if is_reparse_point_if_exists(path)? {
+        return Err(format!(
+            "refusing symlink/reparse point at {}",
+            path.display()
+        ));
+    }
+    let _ = verify_existing_safe_regular_file(path)?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".ca-bundle.pem.tmp.{}.{}",
+        std::process::id(),
+        nanos
+    ));
+
+    #[cfg(target_os = "windows")]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp CA bundle {}: {}", tmp_path.display(), e))?
+    };
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp CA bundle {}: {}", tmp_path.display(), e))?;
+        unsafe {
+            let _ = libc::fchmod(f.as_raw_fd(), 0o644);
+        }
+        f
+    };
+    #[cfg(not(any(target_os = "windows", unix)))]
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("create temp CA bundle {}: {}", tmp_path.display(), e))?;
+
+    let write_res = file
+        .write_all(pem.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|e| format!("write temp CA bundle {}: {}", tmp_path.display(), e));
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("replace CA bundle {}: {}", path.display(), err));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("replace CA bundle {}: {}", path.display(), err));
+        }
+    }
+    Ok(())
+}
+
+async fn query_core_ca_system_trusted(core: &CoreClient) -> bool {
+    core.request(Method::GET, "/api/v1/ca/status", None)
+        .await
+        .ok()
+        .and_then(|val| val.get("systemTrusted").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+pub async fn desktop_git_ca_status(state: State<'_, AppState>) -> Result<GitCATrustStatus, String> {
+    let ca_trusted = query_core_ca_system_trusted(&state.core).await;
+    tokio::task::spawn_blocking(move || query_local_git_status_blocking(ca_trusted, None))
+        .await
+        .map_err(|e| format!("git CA status task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn desktop_apply_git_ca_trust(
+    state: State<'_, AppState>,
+    prefer_bundle: Option<bool>,
+) -> Result<GitCATrustStatus, String> {
+    let ca_trusted = query_core_ca_system_trusted(&state.core).await;
+    let use_windows_schannel =
+        cfg!(target_os = "windows") && prefer_bundle != Some(true) && ca_trusted;
+
+    if use_windows_schannel {
+        return tokio::task::spawn_blocking(move || {
+            let managed_bundle = managed_git_ca_bundle_path();
+            set_git_global_config("http.sslBackend", "schannel")?;
+            if let Ok(Some(cur_ca_info)) = query_git_global_config("http.sslCAInfo") {
+                if paths_match_managed_bundle(&cur_ca_info, &managed_bundle, true) {
+                    let _ = unset_git_global_config("http.sslCAInfo");
+                }
+            }
+            query_local_git_status_blocking(
+                ca_trusted,
+                Some("Configured Git to use Windows native schannel certificate store.".into()),
+            )
+        })
+        .await
+        .map_err(|e| format!("apply git CA trust task failed: {}", e))?;
+    }
+
+    let pem = state.core.get_text("/api/v1/ca/bundle").await?;
+    tokio::task::spawn_blocking(move || {
+        let managed_bundle = managed_git_ca_bundle_path();
+        write_ca_bundle_atomic(&managed_bundle, &pem)?;
+        let bundle_str = managed_bundle.to_string_lossy().to_string();
+        set_git_global_config("http.sslCAInfo", &bundle_str)?;
+        query_local_git_status_blocking(
+            ca_trusted,
+            Some(format!(
+                "Configured Git http.sslCAInfo to combined CA bundle ({}).",
+                bundle_str
+            )),
+        )
+    })
+    .await
+    .map_err(|e| format!("apply git CA trust task failed: {}", e))?
+}
+
+#[tauri::command]
+pub async fn desktop_remove_git_ca_trust(
+    state: State<'_, AppState>,
+) -> Result<GitCATrustStatus, String> {
+    let ca_trusted = query_core_ca_system_trusted(&state.core).await;
+    tokio::task::spawn_blocking(move || {
+        let is_windows = cfg!(target_os = "windows");
+        let managed_bundle = managed_git_ca_bundle_path();
+        let mut removed_parts: Vec<&str> = Vec::new();
+
+        if let Ok(Some(cur_ca_info)) = query_git_global_config("http.sslCAInfo") {
+            if paths_match_managed_bundle(&cur_ca_info, &managed_bundle, is_windows) {
+                unset_git_global_config("http.sslCAInfo")?;
+                removed_parts.push("http.sslCAInfo");
+            }
+        }
+        if matches!(verify_existing_safe_regular_file(&managed_bundle), Ok(true)) {
+            let _ = std::fs::remove_file(&managed_bundle);
+        }
+        if is_windows {
+            if let Ok(Some(cur_backend)) = query_git_global_config("http.sslBackend") {
+                if cur_backend.trim().eq_ignore_ascii_case("schannel") {
+                    unset_git_global_config("http.sslBackend")?;
+                    removed_parts.push("http.sslBackend");
+                }
+            }
+        }
+        let msg = if removed_parts.is_empty() {
+            "No NetworkHelper-managed Git CA settings were present (custom Git settings preserved)."
+                .to_string()
+        } else {
+            format!(
+                "Removed NetworkHelper-managed Git CA configuration ({}).",
+                removed_parts.join(", ")
+            )
+        };
+        query_local_git_status_blocking(ca_trusted, Some(msg))
+    })
+    .await
+    .map_err(|e| format!("remove git CA trust task failed: {}", e))?
 }
 
 // --- Official GitHub Releases Updater commands ---
@@ -1741,5 +2306,103 @@ mod tests {
             linux_args,
             vec!["--app-name=NetworkHelper Desktop", "--", "-title", "body"]
         );
+    }
+
+    #[test]
+    fn git_ca_status_detects_managed_schannel_and_bundle_and_preserves_custom_configs() {
+        assert_eq!(
+            parse_git_version_output("git version 2.47.1.windows.1\n"),
+            Some("git version 2.47.1.windows.1".to_string())
+        );
+        assert_eq!(parse_git_version_output("   \n"), None);
+
+        let win_bundle =
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\NetworkHelper Desktop\ca-bundle.pem");
+        assert!(paths_match_managed_bundle(
+            r"c:/users/alice/appdata/local/networkhelper desktop/ca-bundle.pem",
+            &win_bundle,
+            true
+        ));
+        assert!(!paths_match_managed_bundle(
+            r"C:\Users\Alice\custom-corp-ca.pem",
+            &win_bundle,
+            true
+        ));
+
+        // 1. Git unavailable
+        let missing = evaluate_git_ca_status("windows", None, None, None, &win_bundle, true, None);
+        assert!(!missing.git_available);
+        assert!(!missing.configured);
+        assert!(!missing.managed_by_network_helper);
+
+        // 2. Windows schannel + trusted OS CA => configured & managed
+        let win_sc = evaluate_git_ca_status(
+            "windows",
+            Some("git version 2.47.1".into()),
+            Some("schannel".into()),
+            None,
+            &win_bundle,
+            true,
+            None,
+        );
+        assert!(win_sc.git_available);
+        assert!(win_sc.configured);
+        assert_eq!(win_sc.mode.as_deref(), Some("schannel"));
+        assert!(win_sc.managed_by_network_helper);
+
+        // 3. Windows schannel when OS CA is NOT trusted yet => managed=true, configured=false
+        let win_sc_untrusted = evaluate_git_ca_status(
+            "windows",
+            Some("git version 2.47.1".into()),
+            Some("schannel".into()),
+            None,
+            &win_bundle,
+            false,
+            None,
+        );
+        assert!(!win_sc_untrusted.configured);
+        assert_eq!(win_sc_untrusted.mode.as_deref(), Some("schannel"));
+        assert!(win_sc_untrusted.managed_by_network_helper);
+
+        // 4. Managed bundle configured on Linux/macOS/Windows => mode="bundle", managed=true
+        let unix_bundle =
+            PathBuf::from("/home/alice/.local/share/NetworkHelper Desktop/ca-bundle.pem");
+        let managed = evaluate_git_ca_status(
+            "linux",
+            Some("git version 2.43.0".into()),
+            None,
+            Some("/home/alice/.local/share/NetworkHelper Desktop/ca-bundle.pem".into()),
+            &unix_bundle,
+            true,
+            None,
+        );
+        assert!(managed.configured);
+        assert_eq!(managed.mode.as_deref(), Some("bundle"));
+        assert!(managed.managed_by_network_helper);
+
+        // 5. Unrelated custom http.sslCAInfo => managed=false (must never be clobbered)
+        let custom = evaluate_git_ca_status(
+            "linux",
+            Some("git version 2.43.0".into()),
+            None,
+            Some("/etc/ssl/corp-ca.pem".into()),
+            &unix_bundle,
+            true,
+            None,
+        );
+        assert!(!custom.configured);
+        assert!(!custom.managed_by_network_helper);
+        assert_eq!(custom.ssl_ca_info.as_deref(), Some("/etc/ssl/corp-ca.pem"));
+
+        // 6. PEM bundle validator rejects private keys and non-cert inputs
+        assert!(validate_ca_bundle_pem(
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+        )
+        .is_ok());
+        assert!(validate_ca_bundle_pem("not a cert").is_err());
+        assert!(validate_ca_bundle_pem(
+            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n"
+        )
+        .is_err());
     }
 }

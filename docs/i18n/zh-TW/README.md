@@ -16,9 +16,9 @@
   - **僅 Hosts 最佳化**：對候選 IP 進行延遲測速，並直接更新系統 Hosts 檔案，將網域導向經驗證的最快 IP。
   - **僅 SNI 防護**：透過本機迴環 TLS 代理緩解 SNI 阻斷，不執行延遲測速或 IP 加速。
   - **Hosts 最佳化 + SNI 防護（`combined`）**：結合最快邊緣 IP 最佳化與本機迴環 TLS 代理的抗 SNI 阻斷能力。
-  - **零 MITM 透傳（`passthrough`）**：於 TCP 層分段傳輸 TLS ClientHello 以繞過 SNI 偵測，無須安裝本機 HTTPS 根憑證（另支援 `auto`、`random`、`empty`、`fragment`、`real` 策略）。
-- **經驗證的軟體更新**：
-  - 內建檢查更新與自動更新功能僅指向官方 GitHub Releases（`Codfish789/NetworkHelper-Desktop`）並透過 HTTPS 下載，實施嚴格的 GitHub 主機白名單控管，在啟動任何安裝程式前依據官方發布的 `SHA256SUMS-*.txt` 檔案進行失敗即中止（fail-closed）的 SHA-256 驗證，並支援 SHA-256 相符時的本機快取重複使用、過期安裝檔自動清理、取消下載，以及選用的失敗即中止 Ed25519 簽章驗證（於 CI 中透過 `secrets.RELEASE_SIGNING_KEY` 簽署 `.sig` 清單，並依據建置期鎖定的 `NH_UPDATE_PUBKEY` 儲存庫變數／環境變數驗證）。設定頁亦支援將執行中的 `NetworkHelper-Core` 版本與官方最新上游版本比對。
+  - **原生 TLS 1.3 `ech` 與零 MITM 透傳（`passthrough`）**：支援基於 DNS `HTTPS`(65) ECHConfigList 的原生 RFC 9460 加密 ClientHello（`ech`）與免本地根憑證的零 MITM 分片（`passthrough`），另支援 `auto`、`random`、`empty`、`fragment`、`real`。
+- **經驗證的軟體更新與 Core 引擎熱更新**：
+  - 內建軟體更新嚴格透過 HTTPS 與 GitHub 白名單進行 SHA-256 及 Ed25519 簽章驗證（`NH_UPDATE_PUBKEY`）；設定頁亦支援透過 `POST /service/v1/core/upgrade` 執行**應用內核心引擎一鍵熱更新**（強制 Ed25519 驗簽、SHA-256 校驗、原子替換及 `/api/v1/healthz` 異常自動回滾）。
 
 ## 使用說明
 
@@ -43,9 +43,9 @@
 
 - **首頁**：切換運作模式、直接執行**開始 / 更新 / 停止**、檢視**目前對映**、透過**手動 Hosts 編輯器**編輯系統 Hosts 檔案，並可自**歷史備份**還原。
 - **規則**：管理可摺疊的內建與自訂規則群組（狀態篩選標籤、延遲／名稱排序、群組自動補全、受控 `*.domain` 萬用字元、單筆規則測速與模式／SNI／CDN／TLS 覆寫、規則重設），支援多格式匯入（**YAML/JSON 雲端規則包、Hosts 檔案、純網域清單、Clash/geosite 規則集**），以及遠端雲端規則訂閱（支援乾跑差異預覽與 SHA-256 / Ed25519 簽章驗證）。
-- **代理**：控制本機 SNI 防護代理（含**零 MITM `passthrough`**），設定僅限本機迴環的**正向 HTTP/SOCKS5 代理**（附可複製的 `HTTP_PROXY` / `SOCKS5` 片段）、**額外迴環連接埠**與**封鎖本機 UDP/443 QUIC**，管理或匯出 HTTPS 根憑證與各執行階段信任指令（PowerShell/POSIX、Git/Node/Python/Cargo/Docker 與 **Firefox 企業原則 `policies.json`**），檢視作用中上游與 SNI 快取、執行 DNS 解析診斷，以及管理 **8 家內建 CDN 服務商**（`Cloudflare`、`Fastly`、`AWS CloudFront`、`Akamai`、`Gcore`、`Bunny CDN`、`Google GFE`、`Azure Front Door`）與**自訂 CDN 服務商與 HTTPS 來源 URL**。
-- **活動**：檢視**診斷**資訊（**網域診斷**支援 URL 主機提取、5 種 SNI 策略矩陣、**ECH** 偵測與一鍵修復；**即時網域流量**表；內嵌**延遲與速度趨勢圖**；**可展開的測速結果**檢視各網域選取與候選 IP 明細；健康檢查；環境健檢含一鍵修復與 VPN/TUN 衝突偵測；DNS 解析節點）、**稽核紀錄**、**工作清單**，並篩選或匯出核心與桌面端的**即時日誌**。
-- **設定**：設定排程自動化、排程速度測試、邊緣 IP 自動更新、可摺疊的**上游 DNS 解析器**（`doh`/`dot`/`udp`）、可摺疊的**探測與評分調校**（含雙堆疊迴環 Hosts）、可摺疊的**警報與通知**（原生桌面通知及 Webhook / Telegram / Gotify / Bark 推播警報與測試傳送）、設定備份與還原、淺色／深色外觀、顯示語言（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`）、桌面偏好設定（**登入時自動啟動**、透過 `--minimized` **啟動時最小化**、**關閉時最小化至系統匣**、**自動檢查更新**、**桌面通知**、**桌面日誌層級**）與**軟體與核心引擎更新**。
+- **代理**：控制本機 SNI 防護代理（含原生 **`ech`** 與**零 MITM `passthrough`**）、本機迴環**正向 HTTP/SOCKS5 代理**、**額外迴環連接埠**與**封鎖本機 UDP/443 QUIC**；支援一鍵套用／移除 **Firefox 企業原則（`policies.json`）** 與 **Git CA 信任**，以及管理 **8 家內建 CDN + 自訂 CDN**。
+- **活動**：檢視**診斷**（含原生 **`ech`** 的 6 策略矩陣、**即時網域流量**、**延遲與速度趨勢圖**、**可展開測速明細**、環境健檢一鍵修復與 VPN/TUN 衝突偵測）、**稽核紀錄**、**工作清單**與**即時日誌**。
+- **設定**：設定排程任務、**本機 DNS 轉發器**（迴環 `:53` **自動接管系統 DNS**、一鍵還原與**私網域名直通**）、上游 DNS 解析器、探測與評分調校、警報與通知、備份還原以及**軟體與核心引擎一鍵熱更新**。
 
 預設情況下，關閉主視窗會將應用程式隱藏至帶有即時狀態徽章（啟用中／警告／已停止）的系統匣，不會中止由系統服務監管的 `NetworkHelper-Core` 執行個體。支援應用內快捷鍵（`Ctrl/Cmd+Shift+S` 開始／停止、`Ctrl/Cmd+K` 跳至規則搜尋、`Ctrl/Cmd+Shift+D` 跳至網域診斷）。以 `--minimized` 參數啟動時會直接最小化至系統匣，最小化期間亦可接收更新或健康警告的原生桌面通知。應用程式會在啟動時自動檢查更新（可於設定中調整），偵測到新版本時會在左下角側邊欄顯示下載更新按鈕；手動檢查更新位於**設定 → 軟體更新**中。
 

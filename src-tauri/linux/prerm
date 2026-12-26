@@ -82,6 +82,46 @@ if [ -f /etc/hosts ] && [ ! -L /etc/hosts ]; then
   fi
 fi
 
+# Fail-safe system DNS rollback: remove systemd-resolved drop-in or /etc/resolv.conf managed block
+# left by NetworkHelper (refusing symlinks) so uninstall never leaves loopback DNS orphaned.
+RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-networkhelper-dns.conf"
+if [ -f "$RESOLVED_DROPIN" ] && [ ! -L "$RESOLVED_DROPIN" ]; then
+  rm -f "$RESOLVED_DROPIN" || true
+  if [ -d /run/systemd/system ]; then
+    if [ -x /usr/bin/systemctl ]; then
+      /usr/bin/systemctl reload-or-restart systemd-resolved >/dev/null 2>&1 || true
+    elif [ -x /bin/systemctl ]; then
+      /bin/systemctl reload-or-restart systemd-resolved >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+if [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+  if grep -Fqx "# BEGIN networkhelper-sysdns" /etc/resolv.conf 2>/dev/null && grep -Fqx "# END networkhelper-sysdns" /etc/resolv.conf 2>/dev/null; then
+    TMP_RESOLV=$(mktemp /etc/.resolv.conf.networkhelper-uninstall.XXXXXX 2>/dev/null || true)
+    if [ -n "$TMP_RESOLV" ] && [ -f "$TMP_RESOLV" ] && [ ! -L "$TMP_RESOLV" ]; then
+      if awk '
+        {
+          t = $0
+          sub(/^[[:space:]]+/, "", t)
+          sub(/[[:space:]]+$/, "", t)
+          if (t == "# BEGIN networkhelper-sysdns") { skip = 1; next }
+          if (t == "# END networkhelper-sysdns" && skip) { skip = 0; next }
+          if (!skip) print $0
+        }
+      ' /etc/resolv.conf > "$TMP_RESOLV" 2>/dev/null; then
+        chmod 0644 "$TMP_RESOLV" 2>/dev/null || true
+        mv -f "$TMP_RESOLV" /etc/resolv.conf 2>/dev/null || rm -f "$TMP_RESOLV" 2>/dev/null || true
+      else
+        rm -f "$TMP_RESOLV" 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+SYSDNS_BACKUP="/var/lib/networkhelper-core/sysdns_backup.json"
+if [ -f "$SYSDNS_BACKUP" ] && [ ! -L "$SYSDNS_BACKUP" ]; then
+  rm -f "$SYSDNS_BACKUP" || true
+fi
+
 # Fail-safe cleanup of NetworkHelper Local Root CA anchors from system trust stores (refusing symlinks).
 CA_REMOVED=0
 for ca_anchor in \

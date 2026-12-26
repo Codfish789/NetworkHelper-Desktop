@@ -659,7 +659,7 @@ export function useAppController() {
       setLastInstallResult(null);
       try {
         if (!isDesktop) {
-          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.9.0");
+          const cur = opts?.currentVersion || (typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.10.0");
           setUpdateInfo({
             currentVersion: cur,
             latestVersion: cur,

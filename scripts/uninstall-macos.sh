@@ -126,6 +126,37 @@ if [ -f /etc/hosts ] && [ ! -L /etc/hosts ]; then
   /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
 fi
 
+# Fail-safe system DNS rollback from sysdns_backup.json (refusing symlinks) so uninstall
+# never leaves 127.0.0.1 / ::1 orphaned on macOS network services.
+SYSDNS_BACKUP="/Library/Application Support/NetworkHelper/core/sysdns_backup.json"
+if [ -f "$SYSDNS_BACKUP" ] && [ ! -L "$SYSDNS_BACKUP" ]; then
+  echo "Restoring original macOS System DNS configuration (fail-safe)..."
+  if [ -x /usr/bin/python3 ]; then
+    /usr/bin/python3 - "$SYSDNS_BACKUP" <<'PY' || true
+import json, subprocess, sys
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    for ifc in data.get("interfaces") or []:
+        name = str(ifc.get("name") or "").strip()
+        if not name:
+            continue
+        servers = [str(s).strip() for s in (ifc.get("servers") or []) if str(s).strip()]
+        if ifc.get("dhcp") or not servers:
+            args = ["/usr/sbin/networksetup", "-setdnsservers", name, "Empty"]
+        else:
+            args = ["/usr/sbin/networksetup", "-setdnsservers", name, *servers]
+        subprocess.run(args, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except Exception:
+    pass
+PY
+  fi
+  safe_rm_file "$SYSDNS_BACKUP"
+  /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+  /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+fi
+
 # Fail-safe removal of NetworkHelper Local Root CA from System.keychain
 echo "Removing NetworkHelper Local Root CA trust (fail-safe)..."
 CA_CERT="/Library/Application Support/NetworkHelper/core/ca/root-ca.pem"

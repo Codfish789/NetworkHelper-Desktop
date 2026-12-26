@@ -1,3 +1,4 @@
+mod core_updater;
 mod ipc;
 mod logging;
 mod manifest;

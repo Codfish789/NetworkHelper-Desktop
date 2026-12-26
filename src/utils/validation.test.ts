@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_PRIVATE_DOMAINS,
   doLoopbackListenAddrsCollide,
   extractHostname,
   extractListenPort,
@@ -15,9 +16,12 @@ import {
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidPrivateDomainSuffix,
   isValidResolverEntry,
   isValidRuleDomain,
+  isValidSniMode,
   isValidSubscriptionInterval,
+  isValidSystemDnsListen,
   parseClampedInt,
   parseProxyExtraPorts,
   parseStrictInteger,
@@ -314,6 +318,9 @@ describe("validation helpers", () => {
         proxyHttpListen: "127.0.0.1:80",
         loopbackIP: "127.0.0.1",
         dnsServerListen: "127.0.0.1:5353",
+        dnsAutoConfigureSystemDns: false,
+        dnsAllowPrivateForward: true,
+        dnsPrivateDomains: [...DEFAULT_PRIVATE_DOMAINS],
         customFeedUrls: ["https://example.com/ips.txt", "https://cdn.example.org/v4.txt"],
       },
     });
@@ -335,6 +342,9 @@ describe("validation helpers", () => {
         proxyHttpListen: "off",
         loopbackIP: "::1",
         dnsServerListen: "127.0.0.1:5353",
+        dnsAutoConfigureSystemDns: false,
+        dnsAllowPrivateForward: true,
+        dnsPrivateDomains: [...DEFAULT_PRIVATE_DOMAINS],
         customFeedUrls: ["https://example.com/ips.txt", "https://cdn.example.org/v4.txt"],
       },
     });
@@ -521,5 +531,75 @@ describe("validation helpers", () => {
     expect(isValidResolverEntry({ type: "udp", address: "8.8.8.8:53" })).toBe(true);
     expect(isValidResolverEntry({ type: "udp", address: "8.8.8.8:99999" })).toBe(false);
     expect(isValidResolverEntry({ type: "udp", address: "192.168.1.1:53" })).toBe(false);
+  });
+
+  it("validates Phase-4 ECH SNI mode, loopback port 53 System DNS listen, and private/LAN domain suffixes", () => {
+    expect(isValidSniMode("ech")).toBe(true);
+    expect(isValidSniMode("ECH")).toBe(true);
+    expect(isValidSniMode("passthrough")).toBe(true);
+    expect(isValidSniMode("unknown-mode")).toBe(false);
+
+    expect(isValidSystemDnsListen("127.0.0.1:53")).toBe(true);
+    expect(isValidSystemDnsListen("[::1]:53")).toBe(true);
+    expect(isValidSystemDnsListen("localhost:53")).toBe(true);
+    expect(isValidSystemDnsListen("127.0.0.1:5353")).toBe(false);
+    expect(isValidSystemDnsListen("0.0.0.0:53")).toBe(false);
+    expect(isValidSystemDnsListen("192.168.1.10:53")).toBe(false);
+    expect(isValidSystemDnsListen("127.0.0.53:53")).toBe(false);
+
+    expect(isValidPrivateDomainSuffix("local")).toBe(true);
+    expect(isValidPrivateDomainSuffix("home.arpa")).toBe(true);
+    expect(isValidPrivateDomainSuffix("corp.internal.")).toBe(true);
+    expect(isValidPrivateDomainSuffix("*.local")).toBe(false);
+    expect(isValidPrivateDomainSuffix("-bad")).toBe(false);
+    expect(isValidPrivateDomainSuffix("bad host")).toBe(false);
+
+    const baseDraft = {
+      logMaxFileMBDraft: "10",
+      logMaxBackupsDraft: "5",
+      responseHeaderTimeoutSecDraft: "120",
+      proxyListen: "127.0.0.1:443",
+      proxyHttpListen: "127.0.0.1:80",
+      loopbackIP: "127.0.0.1",
+      dnsServerEnabled: true,
+      dnsServerListen: "127.0.0.1:53",
+      dnsAutoConfigureSystemDns: true,
+      dnsAllowPrivateForward: true,
+      dnsPrivateDomainsText: "local, corp.internal\nhome.arpa\nlocal",
+      customFeedUrlsText: "",
+    };
+
+    const ok = validateAdvancedSettingsDraft(baseDraft);
+    expect(ok).toEqual({
+      ok: true,
+      values: expect.objectContaining({
+        dnsServerListen: "127.0.0.1:53",
+        dnsAutoConfigureSystemDns: true,
+        dnsAllowPrivateForward: true,
+        dnsPrivateDomains: ["local", "corp.internal", "home.arpa"],
+      }),
+    });
+
+    expect(
+      validateAdvancedSettingsDraft({ ...baseDraft, dnsServerListen: "127.0.0.1:5353" }),
+    ).toEqual({
+      ok: false,
+      errorKey: "settings.validationDnsSystemPort53",
+    });
+
+    expect(
+      validateAdvancedSettingsDraft({ ...baseDraft, dnsPrivateDomainsText: "*.lan" }),
+    ).toEqual({
+      ok: false,
+      errorKey: "settings.validationDnsPrivateDomainInvalid",
+    });
+
+    const tooMany = Array.from({ length: 65 }, (_, i) => `lan${i}.internal`).join("\n");
+    expect(
+      validateAdvancedSettingsDraft({ ...baseDraft, dnsPrivateDomainsText: tooMany }),
+    ).toEqual({
+      ok: false,
+      errorKey: "settings.validationDnsPrivateDomainsLimit",
+    });
   });
 });

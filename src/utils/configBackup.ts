@@ -11,6 +11,7 @@ import type {
 } from "../types/api";
 import { normalizeDesktopPreferences } from "../services/client";
 import {
+  DNS_MAX_PRIVATE_DOMAINS,
   doLoopbackListenAddrsCollide,
   IP_UPDATE_MAX_ATTEMPTS,
   IP_UPDATE_MAX_BACKOFF_SEC,
@@ -25,9 +26,11 @@ import {
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidPrivateDomainSuffix,
   isValidRuleDomain,
   isValidSchedulerInterval,
   isValidSubscriptionInterval,
+  isValidSystemDnsListen,
   LOG_MAX_BACKUPS,
   LOG_MAX_FILE_MB,
   LOG_MIN_BACKUPS,
@@ -65,6 +68,7 @@ const VALID_SNI_MODES = new Set<string>([
   "empty",
   "fragment",
   "passthrough",
+  "ech",
 ]);
 const VALID_RULE_MODES = new Set<string>(["hosts_optimize", "sni_guard", "combined"]);
 const VALID_PREFER_FAMILIES = new Set<string>([
@@ -410,8 +414,30 @@ export function extractSafeCoreConfigPatch(
   if (dnsServer) {
     const inner: Record<string, unknown> = {};
     if (typeof dnsServer.enabled === "boolean") inner.enabled = dnsServer.enabled;
-    if (typeof dnsServer.listen === "string" && isValidLoopbackListen(dnsServer.listen)) {
-      inner.listen = dnsServer.listen.trim();
+    const dnsListen =
+      typeof dnsServer.listen === "string" && isValidLoopbackListen(dnsServer.listen)
+        ? dnsServer.listen.trim()
+        : undefined;
+    if (dnsListen) {
+      inner.listen = dnsListen;
+    }
+    if (typeof dnsServer.autoConfigureSystemDns === "boolean") {
+      if (
+        !dnsServer.autoConfigureSystemDns ||
+        isValidSystemDnsListen(dnsListen ?? "127.0.0.1:53")
+      ) {
+        inner.autoConfigureSystemDns = dnsServer.autoConfigureSystemDns;
+      }
+    }
+    if (typeof dnsServer.allowPrivateForward === "boolean") {
+      inner.allowPrivateForward = dnsServer.allowPrivateForward;
+    }
+    const privDomains = sanitizeStringArray(
+      dnsServer.privateDomains,
+      isValidPrivateDomainSuffix,
+    );
+    if (privDomains && privDomains.length <= DNS_MAX_PRIVATE_DOMAINS) {
+      inner.privateDomains = privDomains.map((d) => d.toLowerCase().replace(/\.$/, ""));
     }
     if (Object.keys(inner).length > 0) patch.dnsServer = inner;
   }

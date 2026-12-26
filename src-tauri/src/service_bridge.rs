@@ -1,5 +1,7 @@
 use crate::core_client::{CoreClient, EndpointConfig};
-use networkhelper_service_protocol::{default_service_data_dir, default_service_ipc_endpoint};
+use networkhelper_service_protocol::{
+    default_service_data_dir, default_service_ipc_endpoint, CoreUpgradeRequest, CoreUpgradeResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1032,6 +1034,49 @@ impl ServiceBridge {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         Ok(info)
+    }
+
+    /// Calls `POST /service/v1/core/upgrade` over OS-authenticated local IPC in Service Mode
+    /// (passing ONLY optional `expectedVersion` — zero client-supplied URLs or binary paths!),
+    /// then re-binds `CoreClient` and waits briefly for authenticated Core readiness.
+    pub async fn upgrade_core_via_service(
+        &self,
+        core_client: &CoreClient,
+        expected_version: Option<String>,
+    ) -> Result<CoreUpgradeResult, String> {
+        if core_client.is_manual_override().await {
+            return Err(
+                "One-click Core engine update is unavailable with a manual endpoint override. Update the remote Core instance directly."
+                    .into(),
+            );
+        }
+        let ep = core_client.get_endpoint().await;
+        if !ep.mode.eq_ignore_ascii_case("service") {
+            return Err(
+                "In-place Core engine update requires the installed background engine. Please update NetworkHelper Desktop to install the latest engine."
+                    .into(),
+            );
+        }
+        let _guard = self.engine_ready_mu.lock().await;
+        let payload = serde_json::to_value(CoreUpgradeRequest { expected_version })
+            .map_err(|e| format!("encode core upgrade request: {}", e))?;
+        let raw = self
+            .service_request("POST", "/service/v1/core/upgrade", Some(payload), 180)
+            .await?;
+        let result: CoreUpgradeResult =
+            serde_json::from_value(raw).map_err(|e| format!("parse core upgrade result: {}", e))?;
+
+        self.poll_and_bind_service_core_endpoint(core_client).await;
+        for _ in 0..24 {
+            if is_core_healthy(core_client, Duration::from_millis(1000)).await {
+                break;
+            }
+            if let Some(next_ep) = Self::query_service_core_endpoint().await {
+                let _ = core_client.set_endpoint(next_ep, false).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok(result)
     }
 
     /// Launches `networkhelper-core` in non-elevated User Sidecar Mode when SYSTEM service is not installed.

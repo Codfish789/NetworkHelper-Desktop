@@ -6,7 +6,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use networkhelper_service_protocol::{
-    default_service_ipc_endpoint, CoreStartRequest, ServiceErrorBody,
+    default_service_ipc_endpoint, CoreStartRequest, CoreUpgradeRequest, ServiceErrorBody,
 };
 use std::collections::VecDeque;
 use std::future::Future;
@@ -335,6 +335,28 @@ async fn handle_core_restart(State(st): State<ApiState>) -> impl IntoResponse {
     }
 }
 
+async fn handle_core_upgrade(
+    State(st): State<ApiState>,
+    req: Option<Json<CoreUpgradeRequest>>,
+) -> impl IntoResponse {
+    let _guard = match st.lifecycle_limiter.try_acquire() {
+        Ok(g) => g,
+        Err(rej) => return lifecycle_reject_response(rej),
+    };
+    let expected_version = req.and_then(|Json(body)| body.expected_version);
+    match crate::core_updater::upgrade_core(&st.supervisor, expected_version).await {
+        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(ServiceErrorBody {
+                code: "CORE_UPGRADE_FAILED".into(),
+                message: msg,
+            }),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_core_endpoint(State(st): State<ApiState>) -> impl IntoResponse {
     match st.supervisor.read_core_endpoint().await {
         Some(ep) => (StatusCode::OK, Json(ep)).into_response(),
@@ -363,6 +385,7 @@ pub fn build_router(supervisor: CoreSupervisor) -> Router {
         .route("/service/v1/core/start", post(handle_core_start))
         .route("/service/v1/core/stop", post(handle_core_stop))
         .route("/service/v1/core/restart", post(handle_core_restart))
+        .route("/service/v1/core/upgrade", post(handle_core_upgrade))
         .route("/service/v1/core/endpoint", get(handle_core_endpoint))
         .layer(middleware::from_fn(ipc_security_middleware))
         .layer(DefaultBodyLimit::max(64 * 1024))

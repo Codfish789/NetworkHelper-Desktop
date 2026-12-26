@@ -3,7 +3,14 @@ export type ThemePreference = "auto" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
 export type AccentPreset = "blue" | "indigo" | "emerald" | "slate";
 export type PreferFamily = "dual" | "ipv4" | "ipv6" | "ipv4_only" | "ipv6_only";
-export type ProxySniMode = "auto" | "random" | "empty" | "real" | "fragment" | "passthrough";
+export type ProxySniMode =
+  | "auto"
+  | "random"
+  | "empty"
+  | "real"
+  | "fragment"
+  | "passthrough"
+  | "ech";
 export type RuleModeOverride = "hosts_optimize" | "sni_guard" | "combined" | "";
 export type RulePreferFamily = "auto" | PreferFamily | "";
 export type BuiltinCdnProviderId =
@@ -391,6 +398,28 @@ export interface FirefoxPolicyResponse {
   certPath: string;
 }
 
+export interface FirefoxPolicyApplyResponse {
+  applied: boolean;
+  removed: boolean;
+  installed: boolean;
+  path?: string;
+  certPath?: string;
+  message?: string;
+  restartRequired: boolean;
+}
+
+export interface GitCATrustStatus {
+  gitAvailable: boolean;
+  gitVersion?: string;
+  configured: boolean;
+  mode?: "schannel" | "bundle" | string;
+  sslBackend?: string;
+  sslCAInfo?: string;
+  bundlePath?: string;
+  managedByNetworkHelper: boolean;
+  message?: string;
+}
+
 export interface ProbeHistoryPoint {
   timestamp: string;
   kind: "probe" | "apply" | "speedtest" | "health" | string;
@@ -423,27 +452,52 @@ export interface ProxySNICacheResponse {
 export interface DNSServerConfig {
   enabled: boolean;
   listen: string;
+  autoConfigureSystemDns: boolean;
+  allowPrivateForward: boolean;
+  privateDomains?: string[];
 }
 
 export interface DNSServerPatch {
   enabled?: boolean;
   listen?: string;
+  autoConfigureSystemDns?: boolean;
+  allowPrivateForward?: boolean;
+  privateDomains?: string[];
 }
 
 export interface DNSServerStatus {
   running: boolean;
   enabled: boolean;
   listen: string;
+  autoConfigureSystemDns: boolean;
+  allowPrivateForward: boolean;
+  privateDomains?: string[];
+  systemDnsActive: boolean;
+  systemDnsInterfaces?: string[];
+  systemDnsError?: string;
   queries: number;
   ruleHits: number;
   httpsSuppressed?: number;
+  privateForwarded: number;
   lastError?: string;
+}
+
+export interface SystemDNSResult {
+  applied: boolean;
+  restored: boolean;
+  active: boolean;
+  interfaces?: string[];
+  originalServers?: string[];
+  backupPath?: string;
+  message?: string;
+  error?: string;
 }
 
 export interface CAStatus {
   caDir: string;
   certPath: string;
   keyPath: string;
+  bundlePath?: string;
   exists: boolean;
   valid: boolean;
   permissionsSafe: boolean;
@@ -456,6 +510,8 @@ export interface CAStatus {
   systemTrustDetail?: string;
   nssTrusted: boolean;
   nssDetail?: string;
+  firefoxPolicyInstalled: boolean;
+  firefoxPolicyPath?: string;
   error?: string;
 }
 
@@ -712,6 +768,7 @@ export interface DomainDiagnoseReport {
     | "enable_sni_guard"
     | "use_passthrough"
     | "use_fragment"
+    | "use_ech"
     | "refresh_cdn_pool"
     | "check_network"
     | string;
@@ -1009,11 +1066,23 @@ export interface CoreUpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
   updateAvailable: boolean;
+  canHotUpdate?: boolean;
   releaseName?: string;
   publishedAt?: string;
   releaseUrl?: string;
   checkedAt: string;
   noReleaseYet: boolean;
+}
+
+export interface CoreUpgradeResult {
+  upgraded: boolean;
+  previousVersion?: string;
+  installedVersion: string;
+  coreSha256: string;
+  checksumVerified: boolean;
+  signatureVerified: boolean;
+  rolledBack: boolean;
+  message: string;
 }
 
 export interface UpdateInstallResult {

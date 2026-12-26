@@ -442,4 +442,139 @@ describe("desktopClient", () => {
       warning: true,
     });
   });
+
+  it("wires Phase-4 IPC commands (System DNS, Firefox Policy, Git CA Trust, Core Hot-Update) and normalizes Phase-4 snapshot fields", async () => {
+    setTauriRuntime(true);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "core_apply_system_dns":
+          return {
+            applied: true,
+            restored: false,
+            active: true,
+            interfaces: ["Ethernet"],
+            originalServers: ["192.168.1.1"],
+          };
+        case "core_restore_system_dns":
+          return {
+            applied: false,
+            restored: true,
+            active: false,
+            interfaces: ["Ethernet"],
+          };
+        case "core_apply_firefox_policy":
+          return {
+            applied: true,
+            removed: false,
+            installed: true,
+            path: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json",
+            restartRequired: true,
+          };
+        case "core_remove_firefox_policy":
+          return {
+            applied: false,
+            removed: true,
+            installed: false,
+            restartRequired: true,
+          };
+        case "desktop_git_ca_status":
+          return {
+            gitAvailable: true,
+            gitVersion: "git version 2.47.1",
+            configured: false,
+            managedByNetworkHelper: false,
+          };
+        case "desktop_apply_git_ca_trust":
+          return {
+            gitAvailable: true,
+            configured: true,
+            mode: "schannel",
+            sslBackend: "schannel",
+            managedByNetworkHelper: true,
+          };
+        case "desktop_remove_git_ca_trust":
+          return {
+            gitAvailable: true,
+            configured: false,
+            managedByNetworkHelper: false,
+          };
+        case "install_core_update":
+          return {
+            upgraded: true,
+            previousVersion: "1.9.0",
+            installedVersion: "1.9.1",
+            coreSha256: "a".repeat(64),
+            checksumVerified: true,
+            signatureVerified: true,
+            rolledBack: false,
+            message: "Core engine upgraded to v1.9.1.",
+          };
+        case "check_core_update":
+          return {
+            currentVersion: "1.9.0",
+            latestVersion: "1.9.1",
+            updateAvailable: true,
+            canHotUpdate: true,
+            checkedAt: "2026-12-26T00:00:00Z",
+            noReleaseYet: false,
+          };
+        default:
+          return undefined;
+      }
+    });
+
+    const sysApply = await desktopClient.applySystemDns();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_apply_system_dns", undefined);
+    expect(sysApply.active).toBe(true);
+    expect(sysApply.interfaces).toEqual(["Ethernet"]);
+
+    const sysRestore = await desktopClient.restoreSystemDns();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_restore_system_dns", undefined);
+    expect(sysRestore.restored).toBe(true);
+
+    const ffApply = await desktopClient.applyFirefoxPolicy();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_apply_firefox_policy", undefined);
+    expect(ffApply.installed).toBe(true);
+    expect(ffApply.restartRequired).toBe(true);
+
+    const ffRemove = await desktopClient.removeFirefoxPolicy();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_remove_firefox_policy", undefined);
+    expect(ffRemove.removed).toBe(true);
+
+    const gitSt = await desktopClient.gitCaStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_git_ca_status", undefined);
+    expect(gitSt.gitAvailable).toBe(true);
+
+    const gitApply = await desktopClient.applyGitCaTrust(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_apply_git_ca_trust", {
+      preferBundle: true,
+    });
+    expect(gitApply.configured).toBe(true);
+
+    await desktopClient.removeGitCaTrust();
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_remove_git_ca_trust", undefined);
+
+    const coreCheck = await desktopClient.checkCoreUpdate();
+    expect(coreCheck.canHotUpdate).toBe(true);
+
+    const coreUpgrade = await desktopClient.installCoreUpdate("1.9.1");
+    expect(invokeMock).toHaveBeenLastCalledWith("install_core_update", {
+      expectedVersion: "1.9.1",
+    });
+    expect(coreUpgrade.upgraded).toBe(true);
+    expect(coreUpgrade.signatureVerified).toBe(true);
+
+    const rawSnap = structuredClone(DEMO_SNAPSHOT) as unknown as Record<string, unknown>;
+    (rawSnap.ca as Record<string, unknown>).firefoxPolicyInstalled = true;
+    (rawSnap.ca as Record<string, unknown>).bundlePath = "/etc/nh/ca-bundle.pem";
+    (rawSnap.dnsServer as Record<string, unknown>).systemDnsActive = true;
+    (rawSnap.dnsServer as Record<string, unknown>).systemDnsInterfaces = null;
+    (rawSnap.dnsServer as Record<string, unknown>).privateForwarded = 7;
+    const norm = normalizeSnapshot(rawSnap as unknown as typeof DEMO_SNAPSHOT);
+    expect(norm.ca.firefoxPolicyInstalled).toBe(true);
+    expect(norm.ca.bundlePath).toBe("/etc/nh/ca-bundle.pem");
+    expect(norm.dnsServer?.systemDnsActive).toBe(true);
+    expect(norm.dnsServer?.systemDnsInterfaces).toEqual([]);
+    expect(norm.dnsServer?.privateForwarded).toBe(7);
+  });
 });

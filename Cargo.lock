@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "networkhelper-desktop"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "futures-util",
  "hex",
@@ -2275,13 +2275,14 @@ dependencies = [
 
 [[package]]
 name = "networkhelper-service"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "axum",
  "hex",
  "libc",
  "networkhelper-service-protocol",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -2296,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "networkhelper-service-protocol"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "libc",
  "serde",

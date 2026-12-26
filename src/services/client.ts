@@ -8,6 +8,7 @@ import {
   type CloudflarePoolStatus,
   type CoreSnapshot,
   type CoreUpdateCheckResult,
+  type CoreUpgradeResult,
   type DesktopLogsSnapshot,
   type DesktopPreferences,
   type DiagnosticsHistoryResponse,
@@ -15,8 +16,10 @@ import {
   type DoctorReport,
   type DomainDiagnoseReport,
   type EngineServiceStatus,
+  type FirefoxPolicyApplyResponse,
   type FirefoxPolicyResponse,
   type FlushResult,
+  type GitCATrustStatus,
   type HealthReport,
   type HostsBackupDocument,
   type HostsBackupInfo,
@@ -39,6 +42,7 @@ import {
   type SubscriptionPatch,
   type SubscriptionPreviewResult,
   type SubscriptionSyncResult,
+  type SystemDNSResult,
   type TrayErrorEvent,
   type UpdateCheckResult,
   type UpdateInstallResult,
@@ -187,12 +191,28 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
           running: Boolean(src.dnsServer.running),
           enabled: Boolean(src.dnsServer.enabled),
           listen: typeof src.dnsServer.listen === "string" ? src.dnsServer.listen : "127.0.0.1:53",
+          autoConfigureSystemDns: Boolean(src.dnsServer.autoConfigureSystemDns),
+          allowPrivateForward:
+            typeof src.dnsServer.allowPrivateForward === "boolean"
+              ? src.dnsServer.allowPrivateForward
+              : true,
+          privateDomains: arr(src.dnsServer.privateDomains),
+          systemDnsActive: Boolean(src.dnsServer.systemDnsActive),
+          systemDnsInterfaces: arr(src.dnsServer.systemDnsInterfaces),
+          systemDnsError:
+            typeof src.dnsServer.systemDnsError === "string" && src.dnsServer.systemDnsError.trim()
+              ? src.dnsServer.systemDnsError
+              : undefined,
           queries: typeof src.dnsServer.queries === "number" ? src.dnsServer.queries : 0,
           ruleHits: typeof src.dnsServer.ruleHits === "number" ? src.dnsServer.ruleHits : 0,
           httpsSuppressed:
             typeof src.dnsServer.httpsSuppressed === "number"
               ? src.dnsServer.httpsSuppressed
               : undefined,
+          privateForwarded:
+            typeof src.dnsServer.privateForwarded === "number"
+              ? src.dnsServer.privateForwarded
+              : 0,
           lastError:
             typeof src.dnsServer.lastError === "string" ? src.dnsServer.lastError : undefined,
         }
@@ -214,12 +234,15 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
       caDir: "",
       certPath: "",
       keyPath: "",
+      bundlePath: undefined,
       exists: false,
       valid: false,
       permissionsSafe: false,
       systemTrusted: false,
       nssTrusted: false,
+      firefoxPolicyPath: undefined,
       ...(src.ca as Partial<CoreSnapshot["ca"]> | undefined),
+      firefoxPolicyInstalled: Boolean(src.ca?.firefoxPolicyInstalled),
     },
     redirect: {
       supported: false,
@@ -433,7 +456,16 @@ export const desktopClient = {
   },
   desktopNotify: (title: string, body: string) =>
     call<boolean>("desktop_notify", { title, body }),
-  checkCoreUpdate: () => call<CoreUpdateCheckResult>("check_core_update"),
+  checkCoreUpdate: () =>
+    call<CoreUpdateCheckResult>("check_core_update").then((res) => ({
+      ...res,
+      canHotUpdate: Boolean(res?.canHotUpdate),
+    })),
+  installCoreUpdate: (expectedVersion?: string) =>
+    call<CoreUpgradeResult>(
+      "install_core_update",
+      expectedVersion ? { expectedVersion } : undefined,
+    ),
 
   getPreferences: () =>
     call<Partial<DesktopPreferences> | null>("desktop_get_preferences").then(
@@ -538,6 +570,28 @@ export const desktopClient = {
     }));
   },
   clearDnsCache: () => call<{ cleared: boolean }>("core_clear_dns_cache"),
+  applySystemDns: () =>
+    call<SystemDNSResult>("core_apply_system_dns").then((res) => ({
+      applied: Boolean(res?.applied),
+      restored: Boolean(res?.restored),
+      active: Boolean(res?.active),
+      interfaces: arr(res?.interfaces),
+      originalServers: arr(res?.originalServers),
+      backupPath: typeof res?.backupPath === "string" ? res.backupPath : undefined,
+      message: typeof res?.message === "string" ? res.message : undefined,
+      error: typeof res?.error === "string" ? res.error : undefined,
+    })),
+  restoreSystemDns: () =>
+    call<SystemDNSResult>("core_restore_system_dns").then((res) => ({
+      applied: Boolean(res?.applied),
+      restored: Boolean(res?.restored),
+      active: Boolean(res?.active),
+      interfaces: arr(res?.interfaces),
+      originalServers: arr(res?.originalServers),
+      backupPath: typeof res?.backupPath === "string" ? res.backupPath : undefined,
+      message: typeof res?.message === "string" ? res.message : undefined,
+      error: typeof res?.error === "string" ? res.error : undefined,
+    })),
   cancelJob: (jobId: string) => call<JobSnapshot>("core_cancel_job", { jobId }),
 
   upsertRule: (rule: Rule) => call<RulesResponse>("core_upsert_rule", { rule }),
@@ -600,6 +654,44 @@ export const desktopClient = {
       paths: res?.paths && typeof res.paths === "object" ? { ...res.paths } : {},
       certPath: typeof res?.certPath === "string" ? res.certPath : "",
     })),
+  applyFirefoxPolicy: () =>
+    call<FirefoxPolicyApplyResponse>("core_apply_firefox_policy").then((res) => ({
+      applied: Boolean(res?.applied),
+      removed: Boolean(res?.removed),
+      installed: Boolean(res?.installed),
+      path: typeof res?.path === "string" ? res.path : undefined,
+      certPath: typeof res?.certPath === "string" ? res.certPath : undefined,
+      message: typeof res?.message === "string" ? res.message : undefined,
+      restartRequired: Boolean(res?.restartRequired),
+    })),
+  removeFirefoxPolicy: () =>
+    call<FirefoxPolicyApplyResponse>("core_remove_firefox_policy").then((res) => ({
+      applied: Boolean(res?.applied),
+      removed: Boolean(res?.removed),
+      installed: Boolean(res?.installed),
+      path: typeof res?.path === "string" ? res.path : undefined,
+      certPath: typeof res?.certPath === "string" ? res.certPath : undefined,
+      message: typeof res?.message === "string" ? res.message : undefined,
+      restartRequired: Boolean(res?.restartRequired),
+    })),
+  gitCaStatus: () =>
+    call<GitCATrustStatus>("desktop_git_ca_status").then((res) => ({
+      gitAvailable: Boolean(res?.gitAvailable),
+      gitVersion: typeof res?.gitVersion === "string" ? res.gitVersion : undefined,
+      configured: Boolean(res?.configured),
+      mode: typeof res?.mode === "string" ? res.mode : undefined,
+      sslBackend: typeof res?.sslBackend === "string" ? res.sslBackend : undefined,
+      sslCAInfo: typeof res?.sslCAInfo === "string" ? res.sslCAInfo : undefined,
+      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
+      managedByNetworkHelper: Boolean(res?.managedByNetworkHelper),
+      message: typeof res?.message === "string" ? res.message : undefined,
+    })),
+  applyGitCaTrust: (preferBundle?: boolean) =>
+    call<GitCATrustStatus>(
+      "desktop_apply_git_ca_trust",
+      typeof preferBundle === "boolean" ? { preferBundle } : undefined,
+    ),
+  removeGitCaTrust: () => call<GitCATrustStatus>("desktop_remove_git_ca_trust"),
   alertsTest: () =>
     call<AlertTestResponse>("core_alerts_test").then((res) => ({
       sent: Boolean(res?.sent),

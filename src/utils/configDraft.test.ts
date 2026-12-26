@@ -330,5 +330,28 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
       { ...base, customFeedUrls: ["https://example.com/ips.txt"] },
     );
     expect(convergent.kind).toBe("noop");
+
+    // Phase-4 DNS fields extraction, patching, and array-aware conflict rebase
+    expect(base.dnsAutoConfigureSystemDns).toBe(false);
+    expect(base.dnsAllowPrivateForward).toBe(true);
+    expect(base.dnsPrivateDomains).toContain("local");
+
+    const phase4Draft = {
+      ...base,
+      dnsServerEnabled: true,
+      dnsServerListen: "[::1]:53",
+      dnsAutoConfigureSystemDns: true,
+      dnsAllowPrivateForward: false,
+      dnsPrivateDomains: ["local", "office.internal"],
+    };
+    expect(buildAdvancedPatch(diffFields(base, phase4Draft))).toEqual({
+      dnsServer: {
+        enabled: true,
+        listen: "[::1]:53",
+        autoConfigureSystemDns: true,
+        allowPrivateForward: false,
+        privateDomains: ["local", "office.internal"],
+      },
+    });
   });
 });

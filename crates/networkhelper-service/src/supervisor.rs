@@ -340,7 +340,19 @@ impl CoreSupervisor {
         self.start_core_serialized(is_watchdog_retry).await
     }
 
-    async fn start_core_serialized(
+    pub(crate) fn manifest_file(&self) -> &Path {
+        &self.manifest_file
+    }
+
+    pub(crate) fn trusted_bin_dir(&self) -> &Path {
+        &self.trusted_bin_dir
+    }
+
+    pub(crate) fn action_lock(&self) -> &Arc<Mutex<()>> {
+        &self.action_mu
+    }
+
+    pub(crate) async fn start_core_serialized(
         &self,
         is_watchdog_retry: bool,
     ) -> Result<ServiceInfo, SupervisorError> {
@@ -521,7 +533,7 @@ impl CoreSupervisor {
         self.stop_core_serialized().await
     }
 
-    async fn stop_core_serialized(&self) -> Result<ServiceInfo, SupervisorError> {
+    pub(crate) async fn stop_core_serialized(&self) -> Result<ServiceInfo, SupervisorError> {
         let (ep, child_opt, expected_pid) = {
             let mut st = self.inner.lock().await;
             st.desired_running = false;
@@ -622,6 +634,59 @@ impl CoreSupervisor {
             st.restart_count += 1;
         }
         self.start_core_serialized(false).await
+    }
+
+    /// Checks whether the currently supervised child process has already exited unexpectedly.
+    pub(crate) async fn check_child_exited(&self) -> Option<String> {
+        let mut st = self.inner.lock().await;
+        match st.running_child.as_mut() {
+            Some(mc) => match mc.child.try_wait() {
+                Ok(Some(status)) => {
+                    st.running_child = None;
+                    Some(format!("new Core exited early with {}", status))
+                }
+                Ok(None) => None,
+                Err(e) => Some(format!("failed inspecting Core child process: {}", e)),
+            },
+            None => Some("Core process is not running".into()),
+        }
+    }
+
+    /// Best-effort query of the currently running supervised Core's `/api/v1/info` version.
+    pub(crate) async fn query_running_core_version(&self) -> Option<String> {
+        let ep = self.read_core_endpoint().await?;
+        let pid = {
+            let st = self.inner.lock().await;
+            st.running_child.as_ref().and_then(|c| c.pid)
+        };
+        query_core_info_version(&ep, pid).await
+    }
+
+    /// Polls Core `/api/v1/healthz` until HTTP 2xx is observed from the newly supervised child,
+    /// returning an error immediately if the child exits early or once `timeout` elapses.
+    pub(crate) async fn wait_core_healthz(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(exit_err) = self.check_child_exited().await {
+                return Err(exit_err);
+            }
+            if let Some(ep) = self.read_core_endpoint().await {
+                let expected_pid = {
+                    let st = self.inner.lock().await;
+                    st.running_child.as_ref().and_then(|c| c.pid)
+                };
+                if probe_core_healthz(&ep, expected_pid).await {
+                    return Ok(());
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "Core did not pass /api/v1/healthz within {}s",
+                    timeout.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Returns a read-only telemetry snapshot WITHOUT reaping the child exit status
@@ -923,6 +988,178 @@ fn open_verified_windows_shutdown_pipe(
 
     unsafe { NamedPipeClient::from_raw_handle(raw as *mut std::ffi::c_void) }
         .map_err(|e| format!("attach verified shutdown pipe handle ({}): {}", ipc_path, e))
+}
+
+/// Sends a verified local IPC GET request to Core (returning status code and body if 2xx).
+async fn send_ipc_get(
+    ipc_path: &str,
+    path: &str,
+    secret: Option<&str>,
+    expected_pid: Option<u32>,
+) -> Option<(u16, String)> {
+    if !is_valid_local_ipc_path(ipc_path) {
+        return None;
+    }
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",
+        path
+    );
+    if let Some(sec) = secret {
+        if !sec.is_empty() && !sec.chars().any(|c| c.is_control()) {
+            req.push_str(&format!("Authorization: Bearer {}\r\n", sec));
+        }
+    }
+    req.push_str("\r\n");
+
+    let fut = async move {
+        #[cfg(target_os = "windows")]
+        {
+            let mut stream = open_verified_windows_shutdown_pipe(ipc_path, expected_pid).ok()?;
+            stream.write_all(req.as_bytes()).await.ok()?;
+            stream.flush().await.ok()?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while buf.len() < 32 * 1024 {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            parse_simple_ipc_http_response(&buf)
+        }
+        #[cfg(unix)]
+        {
+            let parent = Path::new(ipc_path).parent()?;
+            if crate::security::unix_sec::verify_root_write_protected(parent).is_err() {
+                return None;
+            }
+            let mut stream = tokio::net::UnixStream::connect(ipc_path).await.ok()?;
+            let cred = stream.peer_cred().ok()?;
+            let peer_pid = cred.pid().and_then(|p| u32::try_from(p).ok());
+            if verify_unix_shutdown_peer(cred.uid(), peer_pid, expected_pid).is_err() {
+                return None;
+            }
+            stream.write_all(req.as_bytes()).await.ok()?;
+            stream.flush().await.ok()?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while buf.len() < 32 * 1024 {
+                match stream.read(&mut chunk).await {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            parse_simple_ipc_http_response(&buf)
+        }
+        #[cfg(not(any(target_os = "windows", unix)))]
+        {
+            let _ = (req, expected_pid);
+            None
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(2), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn parse_simple_ipc_http_response(raw: &[u8]) -> Option<(u16, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let code = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    Some((code, body.to_string()))
+}
+
+async fn probe_core_healthz(ep: &CoreEndpoint, expected_pid: Option<u32>) -> bool {
+    if let Some(ref raw_url) = ep.http_url {
+        if is_strict_loopback_http_url(raw_url) {
+            if let Ok(cli) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+            {
+                let url = format!("{}/api/v1/healthz", raw_url.trim_end_matches('/'));
+                if let Ok(resp) = cli.get(url).send().await {
+                    if resp.status().is_success() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref ipc_path) = ep.ipc_path {
+        if let Some((status, _)) = send_ipc_get(
+            ipc_path,
+            "/api/v1/healthz",
+            ep.secret.as_deref(),
+            expected_pid,
+        )
+        .await
+        {
+            if (200..300).contains(&status) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn query_core_info_version(ep: &CoreEndpoint, expected_pid: Option<u32>) -> Option<String> {
+    if let Some(ref raw_url) = ep.http_url {
+        if is_strict_loopback_http_url(raw_url) {
+            if let Ok(cli) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+            {
+                let mut req = cli.get(format!("{}/api/v1/info", raw_url.trim_end_matches('/')));
+                if let Some(ref sec) = ep.secret {
+                    if !sec.is_empty() {
+                        req = req.bearer_auth(sec);
+                    }
+                }
+                if let Ok(resp) = req.send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<serde_json::Value>().await {
+                            if let Some(ver) = val
+                                .get("version")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Some(ver.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref ipc_path) = ep.ipc_path {
+        if let Some((status, body)) =
+            send_ipc_get(ipc_path, "/api/v1/info", ep.secret.as_deref(), expected_pid).await
+        {
+            if (200..300).contains(&status) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(ver) = val
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Sends a best-effort graceful `POST /api/v1/shutdown` over local Named Pipe (Windows)

@@ -428,6 +428,8 @@ export function DiagnosticsTab({
         return t("proxy.strategyEmpty");
       case "fragment":
         return t("proxy.strategyFragment");
+      case "ech":
+        return t("proxy.strategyEch");
       case "passthrough":
         return t("proxy.strategyPassthrough");
       default:
@@ -439,6 +441,8 @@ export function DiagnosticsTab({
     switch (action) {
       case "enable_sni_guard":
         return t("activity.remediateEnableSniGuard");
+      case "use_ech":
+        return t("activity.remediateUseEch");
       case "use_passthrough":
         return t("activity.remediateUsePassthrough");
       case "use_fragment":

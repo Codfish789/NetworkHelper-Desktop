@@ -40,7 +40,11 @@ import {
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "./utils/configDraft";
-import { doLoopbackListenAddrsCollide, formatShortTime } from "./utils/validation";
+import {
+  doLoopbackListenAddrsCollide,
+  formatShortTime,
+  isValidSystemDnsListen,
+} from "./utils/validation";
 import type {
   AlertsPatch,
   AlertTestResponse,
@@ -49,7 +53,9 @@ import type {
   CloudflarePoolStatus,
   CoreSnapshot,
   CoreUpdateCheckResult,
+  CoreUpgradeResult,
   DomainDiagnoseReport,
+  GitCATrustStatus,
   HostsBackupDocument,
   HostsRawDocument,
   IPAutoUpdateStatus,
@@ -104,9 +110,12 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   loopbackIP: "settings.advLoopbackIP",
   dnsServerEnabled: "settings.advDnsServerTitle",
   dnsServerListen: "settings.advDnsServerListen",
+  dnsAutoConfigureSystemDns: "settings.advDnsAutoSystemTitle",
+  dnsAllowPrivateForward: "settings.advDnsAllowPrivateTitle",
+  dnsPrivateDomains: "settings.advDnsPrivateDomains",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.9.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.10.0";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -150,6 +159,9 @@ export function App() {
   const [focusDiagnoseSeq, setFocusDiagnoseSeq] = useState(0);
   const [coreUpdateChecking, setCoreUpdateChecking] = useState(false);
   const [coreUpdateInfo, setCoreUpdateInfo] = useState<CoreUpdateCheckResult | null>(null);
+  const [coreUpdateInstalling, setCoreUpdateInstalling] = useState(false);
+  const [coreUpgradeResult, setCoreUpgradeResult] = useState<CoreUpgradeResult | null>(null);
+  const [demoGitCaStatus, setDemoGitCaStatus] = useState<GitCATrustStatus | null>(null);
   const [demoHostsRaw, setDemoHostsRaw] = useState<HostsRawDocument>(() => ({
     ...DEMO_HOSTS_RAW,
   }));
@@ -773,13 +785,18 @@ export function App() {
       await applyModeChange(cur.modes.hostsOptimize, true);
       return;
     }
-    if (action === "use_passthrough" || action === "use_fragment") {
-      const targetSni: ProxySniMode = action === "use_passthrough" ? "passthrough" : "fragment";
+    if (action === "use_ech" || action === "use_passthrough" || action === "use_fragment") {
+      const targetSni: ProxySniMode =
+        action === "use_ech"
+          ? "ech"
+          : action === "use_passthrough"
+            ? "passthrough"
+            : "fragment";
       if (!isDesktop) {
         const demo = await getDemo();
         ctrl.updateDemoSnapshot((s) => {
           let next = demo.applyDemoStrategy(s, targetSni);
-          if (action === "use_passthrough") {
+          if (action === "use_passthrough" || (action === "use_ech" && next.ca.systemTrusted)) {
             next = demo.applyDemoMode(next, next.modes.hostsOptimize, true);
           }
           return next;
@@ -788,7 +805,10 @@ export function App() {
         return;
       }
       const patch: Record<string, unknown> = { proxySniMode: targetSni };
-      if (action === "use_passthrough" && !cur.modes.sniGuard) {
+      if (
+        (action === "use_passthrough" || (action === "use_ech" && cur.ca.systemTrusted)) &&
+        !cur.modes.sniGuard
+      ) {
         patch.sniGuard = true;
       }
       await ctrl.runAction(() => patchConfigWithVersion(patch), "toast.remediationApplied");
@@ -1510,6 +1530,95 @@ export function App() {
                       .runAction(() => desktopClient.caFirefoxPolicy(), undefined, false)
                       .catch(() => undefined);
                   }}
+                  onApplyFirefoxPolicy={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const res = demo.buildDemoFirefoxPolicyApply(true);
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        ca: {
+                          ...s.ca,
+                          firefoxPolicyInstalled: true,
+                          firefoxPolicyPath: res.path,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.firefoxPolicyApplied"));
+                      return res;
+                    }
+                    return ctrl
+                      .runAction(
+                        () => desktopClient.applyFirefoxPolicy(),
+                        "toast.firefoxPolicyApplied",
+                        true,
+                      )
+                      .catch(() => undefined);
+                  }}
+                  onRemoveFirefoxPolicy={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const res = demo.buildDemoFirefoxPolicyApply(false);
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        ca: {
+                          ...s.ca,
+                          firefoxPolicyInstalled: false,
+                        },
+                      }));
+                      ctrl.pushToast("success", t("toast.firefoxPolicyRemoved"));
+                      return res;
+                    }
+                    return ctrl
+                      .runAction(
+                        () => desktopClient.removeFirefoxPolicy(),
+                        "toast.firefoxPolicyRemoved",
+                        true,
+                      )
+                      .catch(() => undefined);
+                  }}
+                  onFetchGitCaStatus={async () => {
+                    if (!isDesktop) {
+                      if (demoGitCaStatus) return demoGitCaStatus;
+                      const demo = await getDemo();
+                      const st = demo.buildDemoGitCaStatus(false);
+                      setDemoGitCaStatus(st);
+                      return st;
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.gitCaStatus(), undefined, false)
+                      .catch(() => undefined);
+                  }}
+                  onApplyGitCaTrust={async (preferBundle) => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const st = demo.buildDemoGitCaStatus(true);
+                      setDemoGitCaStatus(st);
+                      ctrl.pushToast("success", t("toast.gitCaApplied"));
+                      return st;
+                    }
+                    return ctrl
+                      .runAction(
+                        () => desktopClient.applyGitCaTrust(preferBundle),
+                        "toast.gitCaApplied",
+                        false,
+                      )
+                      .catch(() => undefined);
+                  }}
+                  onRemoveGitCaTrust={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const st = demo.buildDemoGitCaStatus(false);
+                      setDemoGitCaStatus(st);
+                      ctrl.pushToast("success", t("toast.gitCaRemoved"));
+                      return st;
+                    }
+                    return ctrl
+                      .runAction(
+                        () => desktopClient.removeGitCaTrust(),
+                        "toast.gitCaRemoved",
+                        false,
+                      )
+                      .catch(() => undefined);
+                  }}
                   onSaveForwardOptions={async ({
                     proxyForwardListen,
                     proxyExtraPorts,
@@ -2033,6 +2142,8 @@ export function App() {
                   updateInfo={ctrl.updateInfo}
                   coreUpdateChecking={coreUpdateChecking}
                   coreUpdateInfo={coreUpdateInfo}
+                  coreUpdateInstalling={coreUpdateInstalling}
+                  coreUpgradeResult={coreUpgradeResult}
                   onCheckCoreUpdate={async () => {
                     setCoreUpdateChecking(true);
                     try {
@@ -2054,6 +2165,128 @@ export function App() {
                     } finally {
                       setCoreUpdateChecking(false);
                     }
+                  }}
+                  onInstallCoreUpdate={async (expectedVersion) => {
+                    setCoreUpdateInstalling(true);
+                    try {
+                      if (!isDesktop) {
+                        const demo = await getDemo();
+                        const res = demo.buildDemoCoreUpgradeResult(
+                          snapshot.info?.version || "1.4.3",
+                          expectedVersion || coreUpdateInfo?.latestVersion || "1.5.0",
+                        );
+                        setCoreUpgradeResult(res);
+                        ctrl.updateDemoSnapshot((s) => ({
+                          ...s,
+                          info: s.info ? { ...s.info, version: res.installedVersion } : s.info,
+                        }));
+                        setCoreUpdateInfo((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                currentVersion: res.installedVersion,
+                                updateAvailable: false,
+                                canHotUpdate: false,
+                              }
+                            : prev,
+                        );
+                        ctrl.pushToast(
+                          "success",
+                          t("toast.coreUpgraded", { version: res.installedVersion }),
+                        );
+                        return;
+                      }
+                      const res = await ctrl.runAction(
+                        () => desktopClient.installCoreUpdate(expectedVersion),
+                        undefined,
+                        true,
+                      );
+                      if (res) {
+                        setCoreUpgradeResult(res);
+                        void ctrl.refreshServiceStatus();
+                        if (res.rolledBack) {
+                          ctrl.pushToast(
+                            "warn",
+                            t("toast.coreUpgradeRolledBack", { detail: res.message }),
+                          );
+                        } else if (res.upgraded) {
+                          setCoreUpdateInfo((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  currentVersion: res.installedVersion,
+                                  updateAvailable: false,
+                                  canHotUpdate: false,
+                                }
+                              : prev,
+                          );
+                          ctrl.pushToast(
+                            "success",
+                            t("toast.coreUpgraded", { version: res.installedVersion }),
+                          );
+                        }
+                      }
+                    } catch {
+                      // error toast already surfaced
+                    } finally {
+                      setCoreUpdateInstalling(false);
+                    }
+                  }}
+                  onApplySystemDns={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const res = demo.buildDemoSystemDnsResult(true);
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        dnsServer: s.dnsServer
+                          ? {
+                              ...s.dnsServer,
+                              systemDnsActive: true,
+                              systemDnsInterfaces: res.interfaces ?? ["Ethernet"],
+                              systemDnsError: undefined,
+                            }
+                          : s.dnsServer,
+                      }));
+                      ctrl.pushToast("success", t("toast.systemDnsApplied"));
+                      return res;
+                    }
+                    const res = await ctrl
+                      .runAction(() => desktopClient.applySystemDns(), undefined, true)
+                      .catch(() => undefined);
+                    if (res?.error) {
+                      ctrl.pushToast("error", t("toast.actionFailed", { error: res.error }));
+                    } else if (res) {
+                      ctrl.pushToast("success", t("toast.systemDnsApplied"));
+                    }
+                    return res;
+                  }}
+                  onRestoreSystemDns={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const res = demo.buildDemoSystemDnsResult(false);
+                      ctrl.updateDemoSnapshot((s) => ({
+                        ...s,
+                        dnsServer: s.dnsServer
+                          ? {
+                              ...s.dnsServer,
+                              systemDnsActive: false,
+                              systemDnsInterfaces: [],
+                              systemDnsError: undefined,
+                            }
+                          : s.dnsServer,
+                      }));
+                      ctrl.pushToast("success", t("toast.systemDnsRestored"));
+                      return res;
+                    }
+                    const res = await ctrl
+                      .runAction(() => desktopClient.restoreSystemDns(), undefined, true)
+                      .catch(() => undefined);
+                    if (res?.error) {
+                      ctrl.pushToast("error", t("toast.actionFailed", { error: res.error }));
+                    } else if (res) {
+                      ctrl.pushToast("success", t("toast.systemDnsRestored"));
+                    }
+                    return res;
                   }}
                   autoInstallUpdates={ctrl.autoInstallUpdates}
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}
@@ -2438,10 +2671,20 @@ export function App() {
                       buildPatch: buildAdvancedPatch,
                       fieldLabels: ADV_FIELD_LABELS,
                       successToastKey: "toast.automationSaved",
-                      validateRebased: (merged) =>
-                        doLoopbackListenAddrsCollide(merged.proxyListen, merged.proxyHttpListen)
-                          ? "settings.validationProxyListenCollision"
-                          : null,
+                      validateRebased: (merged) => {
+                        if (
+                          doLoopbackListenAddrsCollide(merged.proxyListen, merged.proxyHttpListen)
+                        ) {
+                          return "settings.validationProxyListenCollision";
+                        }
+                        if (
+                          merged.dnsAutoConfigureSystemDns &&
+                          !isValidSystemDnsListen(merged.dnsServerListen)
+                        ) {
+                          return "settings.validationDnsSystemPort53";
+                        }
+                        return null;
+                      },
                     });
                   }}
                 />

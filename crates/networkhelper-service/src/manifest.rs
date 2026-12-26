@@ -593,7 +593,7 @@ fn apply_installed_binary_acl(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn atomic_copy_binary(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn atomic_copy_binary(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(src)
         .map_err(|e| format!("stat binary {}: {}", src.display(), e))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -798,7 +798,7 @@ fn resolve_allowed_client_uid(
     }
 }
 
-fn is_safe_uninstall_file(path: &Path) -> bool {
+pub(crate) fn is_safe_uninstall_file(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         if networkhelper_service_protocol::win_hardening::validate_local_disk_path(path).is_err() {

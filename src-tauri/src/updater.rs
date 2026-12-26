@@ -150,6 +150,7 @@ pub struct CoreUpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub update_available: bool,
+    pub can_hot_update: bool,
     pub release_name: Option<String>,
     pub published_at: Option<String>,
     pub release_url: Option<String>,
@@ -859,7 +860,10 @@ async fn fetch_latest_release(client: &reqwest::Client) -> Result<Option<GitHubR
 
 /// Checks the official `Codfish789/NetworkHelper-Core` GitHub Releases endpoint (read-only)
 /// against the running Core instance's version.
-pub async fn check_core_update(running_version: &str) -> Result<CoreUpdateCheckResult, String> {
+pub async fn check_core_update(
+    running_version: &str,
+    service_mode: bool,
+) -> Result<CoreUpdateCheckResult, String> {
     let current = normalize_semver_str(running_version).unwrap_or_else(|| {
         running_version
             .trim()
@@ -875,6 +879,7 @@ pub async fn check_core_update(running_version: &str) -> Result<CoreUpdateCheckR
             current_version: current.clone(),
             latest_version: current,
             update_available: false,
+            can_hot_update: false,
             release_name: None,
             published_at: None,
             release_url: Some(CORE_RELEASES_PAGE_URL.to_string()),
@@ -888,6 +893,7 @@ pub async fn check_core_update(running_version: &str) -> Result<CoreUpdateCheckR
             current_version: current.clone(),
             latest_version: current,
             update_available: false,
+            can_hot_update: false,
             release_name: None,
             published_at: None,
             release_url: validate_release_page_url_with_prefix(
@@ -906,12 +912,14 @@ pub async fn check_core_update(running_version: &str) -> Result<CoreUpdateCheckR
         current = %current,
         latest = %latest,
         update_available,
+        service_mode,
         "Checked official NetworkHelper-Core release status"
     );
     Ok(CoreUpdateCheckResult {
         current_version: current,
         latest_version: latest,
         update_available,
+        can_hot_update: service_mode && update_available,
         release_name: release
             .name
             .as_deref()

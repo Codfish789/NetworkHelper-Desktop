@@ -413,6 +413,29 @@ pub struct ServiceInfo {
 #[serde(rename_all = "camelCase")]
 pub struct CoreStartRequest {}
 
+/// Hot-upgrade request for the pinned Core daemon.
+/// Strictly accepts ONLY an optional semver `expectedVersion`; all URLs, hosts, and asset names
+/// are hardcoded and verified inside `networkhelper-service` (zero client-supplied URLs or paths).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CoreUpgradeRequest {
+    pub expected_version: Option<String>,
+}
+
+/// Outcome of an atomic, cryptographically verified `POST /service/v1/core/upgrade`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CoreUpgradeResult {
+    pub upgraded: bool,
+    pub previous_version: Option<String>,
+    pub installed_version: String,
+    pub core_sha256: String,
+    pub checksum_verified: bool,
+    pub signature_verified: bool,
+    pub rolled_back: bool,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreEndpoint {

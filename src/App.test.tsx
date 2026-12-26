@@ -687,7 +687,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.9.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.10.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -1328,11 +1328,11 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByText(/Candidate Measurements/i)).toBeInTheDocument();
     expect(screen.getByText("140.82.121.3")).toBeInTheDocument();
 
-    // Test a Domain displays ECH badge when echSupported is true
+    // Test a Domain displays ECH badge and ECH strategy result when echSupported is true
     const diagInput = screen.getByLabelText("Test a Domain");
     await user.type(diagInput, "cloudflare.com");
     await user.click(screen.getByRole("button", { name: "Diagnose" }));
-    expect(await screen.findByText("ECH")).toBeInTheDocument();
+    expect((await screen.findAllByText("ECH")).length).toBeGreaterThanOrEqual(2);
 
     // Doctor renders VPN / TUN badge for vpn-conflict
     const ctxVal = {
@@ -1443,6 +1443,57 @@ describe("NetworkHelper Desktop UI", () => {
     // Core Engine Update Check button works with zero forbidden service/sidecar text
     await user.click(screen.getByRole("button", { name: "Check Core" }));
     expect(await screen.findByText(/Core Engine v/i)).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
+  });
+
+  it("renders Phase-4 ECH strategy, one-click Firefox Policy & Git CA Trust, Local DNS System Auto-Switch, and preserves invariants", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Invariant: Zero Preview Changes button on Home
+    expect(screen.queryByRole("button", { name: /Preview Changes/i })).not.toBeInTheDocument();
+
+    // 1. Rules -> RuleEditorModal includes ECH option in SNI Strategy Override
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const ruleDialog = screen.getByRole("dialog");
+    await user.click(within(ruleDialog).getByRole("button", { name: "Advanced options" }));
+    const sniOverrideSelect = within(ruleDialog).getByLabelText("SNI Strategy Override");
+    expect(
+      Array.from((sniOverrideSelect as HTMLSelectElement).options).map((o) => o.value),
+    ).toContain("ech");
+    await user.keyboard("{Escape}");
+
+    // 2. Proxy -> ECH strategy selector + banner + Runtime CA hints (Firefox Policy & Git CA Trust)
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("tab", { name: "ECH" }));
+    expect(await screen.findByText(/Native TLS 1\.3 ECH \(RFC 9460\) is active/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(await screen.findByRole("button", { name: "Install Firefox Policy" }));
+    expect(await screen.findByText(/Restart Firefox to apply/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove Firefox Policy" })).toBeInTheDocument();
+
+    await user.click(await screen.findByRole("button", { name: "Configure Git CA Trust" }));
+    expect(await screen.findByText("Configured (Windows SChannel)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove Git CA Trust" }));
+    expect(await screen.findByText("Not Configured")).toBeInTheDocument();
+
+    // 3. Settings -> Advanced Settings -> Local DNS System Auto-Switch & Private/LAN Forwarding
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    expect(
+      screen.getByRole("switch", { name: "Auto-Configure System DNS" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("switch", { name: "Allow Private/LAN Forwarding" }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Private\/LAN domain suffixes/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Restore System DNS" }));
+    expect(await screen.findByText(/Original system DNS restored/i)).toBeInTheDocument();
+
     expect(document.body.textContent).not.toMatch(
       /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
     );
