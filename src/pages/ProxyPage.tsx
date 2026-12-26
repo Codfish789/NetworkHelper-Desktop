@@ -14,6 +14,8 @@ import {
 import type {
   CDNProviderStatus,
   CoreSnapshot,
+  DevToolCAId,
+  DevToolsCAStatus,
   FirefoxPolicyApplyResponse,
   FirefoxPolicyResponse,
   GitCATrustStatus,
@@ -96,6 +98,9 @@ interface ProxyPageProps {
   onFetchGitCaStatus?: () => Promise<GitCATrustStatus | undefined>;
   onApplyGitCaTrust?: (preferBundle?: boolean) => Promise<GitCATrustStatus | undefined>;
   onRemoveGitCaTrust?: () => Promise<GitCATrustStatus | undefined>;
+  onFetchDevtoolsCaStatus?: () => Promise<DevToolsCAStatus | undefined>;
+  onApplyDevtoolCa?: (tool: DevToolCAId) => Promise<DevToolsCAStatus | undefined>;
+  onRemoveDevtoolCa?: (tool: DevToolCAId) => Promise<DevToolsCAStatus | undefined>;
   onRedirectAction: (action: "install" | "remove") => Promise<void>;
   onSaveForwardOptions?: (opts: {
     proxyForwardListen: string;
@@ -280,6 +285,9 @@ export function ProxyPage({
   onFetchGitCaStatus,
   onApplyGitCaTrust,
   onRemoveGitCaTrust,
+  onFetchDevtoolsCaStatus,
+  onApplyDevtoolCa,
+  onRemoveDevtoolCa,
   onRedirectAction,
   onSaveForwardOptions,
   onUpdateProviderIps,
@@ -294,11 +302,16 @@ export function ProxyPage({
   const [confirmRemoveCa, setConfirmRemoveCa] = useState(false);
   const [confirmRotateCa, setConfirmRotateCa] = useState(false);
   const [showCaHints, setShowCaHints] = useState(false);
+  const [forwardOpen, setForwardOpen] = useState(false);
+  const [cdnOpen, setCdnOpen] = useState(false);
   const [firefoxPolicy, setFirefoxPolicy] = useState<FirefoxPolicyResponse | null>(null);
   const [loadingFirefoxPolicy, setLoadingFirefoxPolicy] = useState(false);
   const [firefoxRestartHint, setFirefoxRestartHint] = useState(false);
   const [gitCaStatus, setGitCaStatus] = useState<GitCATrustStatus | null>(null);
   const [loadingGitCa, setLoadingGitCa] = useState(false);
+  const [devtoolsCaStatus, setDevtoolsCaStatus] = useState<DevToolsCAStatus | null>(null);
+  const [loadingDevtoolsCa, setLoadingDevtoolsCa] = useState(false);
+  const [devtoolsRestartHint, setDevtoolsRestartHint] = useState(false);
   const [showAddCustomProvider, setShowAddCustomProvider] = useState(false);
   const [customProviderId, setCustomProviderId] = useState("");
   const [customProviderSource, setCustomProviderSource] = useState("");
@@ -377,6 +390,23 @@ export function ProxyPage({
       cancelled = true;
     };
   }, [gitCaStatus, onFetchGitCaStatus, showCaHints]);
+
+  useEffect(() => {
+    if (!showCaHints || !onFetchDevtoolsCaStatus || devtoolsCaStatus) return;
+    let cancelled = false;
+    setLoadingDevtoolsCa(true);
+    void onFetchDevtoolsCaStatus()
+      .then((res) => {
+        if (!cancelled && res) setDevtoolsCaStatus(res);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingDevtoolsCa(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [devtoolsCaStatus, onFetchDevtoolsCaStatus, showCaHints]);
 
   const providers = useMemo(() => buildProviderList(snapshot), [snapshot]);
   const activeProvider =
@@ -584,6 +614,19 @@ export function ProxyPage({
   const dockerMountPath = caBundlePath || caCertPath;
   const dockerCaHint = `docker run -v "${dockerMountPath}:/etc/ssl/certs/networkhelper-ca.crt:ro" -e SSL_CERT_FILE=/etc/ssl/certs/networkhelper-ca.crt <image>`;
   const activeForwardAddr = snapshot.proxy.forwardListen?.trim() || savedForwardListen;
+  const totalCustomEdgeIps = useMemo(
+    () => providers.reduce((acc, p) => acc + (p.customIps?.length ?? 0), 0),
+    [providers],
+  );
+  const devToolDisplayName: Record<DevToolCAId, string> = {
+    node: "Node.js",
+    python: "Python",
+    cargo: "Cargo",
+  };
+  const configuredDevToolsCount =
+    (gitCaStatus?.configured ? 1 : 0) +
+    (devtoolsCaStatus?.tools.filter((item) => item.configured).length ?? 0) +
+    (snapshot.ca.firefoxPolicyInstalled ? 1 : 0);
   const forwardEnvSnippet = activeForwardAddr
     ? isWinRuntime
       ? `$env:HTTP_PROXY = "http://${activeForwardAddr}"; $env:HTTPS_PROXY = "http://${activeForwardAddr}"; $env:ALL_PROXY = "socks5h://${activeForwardAddr}"`
@@ -765,16 +808,16 @@ export function ProxyPage({
         </SettingRow>
 
         {isPassthrough && (
-          <div className="px-5 py-2.5 border-b border-[var(--divider)] bg-[var(--primary-soft)] text-[var(--primary-text)] text-[12px] flex items-start gap-2 select-text">
-            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="leading-snug">{t("proxy.passthroughBanner")}</span>
+          <div className="px-5 py-2 border-b border-[var(--divider)] bg-[var(--surface-subtle)] text-[var(--primary-text)] text-[11.5px] flex items-center gap-1.5 select-text">
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t("proxy.passthroughBanner")}</span>
           </div>
         )}
 
         {isEch && (
-          <div className="px-5 py-2.5 border-b border-[var(--divider)] bg-[var(--primary-soft)] text-[var(--primary-text)] text-[12px] flex items-start gap-2 select-text">
-            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
-            <span className="leading-snug">{t("proxy.echBanner")}</span>
+          <div className="px-5 py-2 border-b border-[var(--divider)] bg-[var(--surface-subtle)] text-[var(--primary-text)] text-[11.5px] flex items-center gap-1.5 select-text">
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t("proxy.echBanner")}</span>
           </div>
         )}
 
@@ -887,49 +930,198 @@ export function ProxyPage({
                 ) : (
                   <ChevronRight className="w-3.5 h-3.5" />
                 )}
-                {t("proxy.certRuntimeHintsToggle")}
+                <span>{t("proxy.certRuntimeHintsToggle")}</span>
+                {configuredDevToolsCount > 0 && (
+                  <Badge tone="success" className="ml-1">
+                    {t("proxy.caToolsSummary", { count: configuredDevToolsCount })}
+                  </Badge>
+                )}
               </button>
               {showCaHints && (
-                <div className="mt-2 space-y-1.5">
-                  <p className="text-[11.5px] text-[var(--text-secondary)]">
-                    {t("proxy.certRuntimeHintsDesc")}
-                  </p>
-                  {caRuntimeHints.map((item) => (
-                    <div
-                      key={item.label}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[10.5px] text-[var(--muted)]">{item.label}</div>
-                        <div className="font-mono text-[11px] text-[var(--text)] truncate">
-                          {item.cmd}
+                <div className="mt-2.5 space-y-2.5">
+                  {/* Unified Dev Tools CA Trust Grid (Git, Node.js, Python, Cargo) */}
+                  {(onFetchGitCaStatus ||
+                    onApplyGitCaTrust ||
+                    onFetchDevtoolsCaStatus ||
+                    onApplyDevtoolCa) && (
+                    <div className="p-2.5 rounded-md bg-[var(--bg)] border border-[var(--divider)] space-y-2">
+                      <div>
+                        <div className="text-[11.5px] font-semibold text-[var(--text)]">
+                          {t("proxy.devToolsCaTitle")}
                         </div>
+                        <p className="text-[11px] text-[var(--text-secondary)]">
+                          {t("proxy.devToolsCaDesc")}
+                        </p>
                       </div>
-                      <CopyButton
-                        text={item.cmd}
-                        label={t("common.copy")}
-                        copiedLabel={t("common.copied")}
-                      />
-                    </div>
-                  ))}
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]">
-                    <div className="min-w-0">
-                      <div className="text-[10.5px] text-[var(--muted)]">Docker</div>
-                      <div className="font-mono text-[11px] text-[var(--text)] truncate">
-                        {dockerCaHint}
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {/* Git */}
+                        {(onFetchGitCaStatus || onApplyGitCaTrust || onRemoveGitCaTrust) && (
+                          <div className="p-2 rounded-md bg-[var(--surface-subtle)] border border-[var(--divider)] flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11.5px] font-semibold text-[var(--text)]">
+                                  {t("proxy.gitCaTitle")}
+                                </span>
+                                {loadingGitCa ? null : gitCaStatus && !gitCaStatus.gitAvailable ? (
+                                  <Badge tone="neutral">{t("proxy.gitCaUnavailable")}</Badge>
+                                ) : gitCaStatus?.configured ? (
+                                  <Badge tone="success" dot>
+                                    {gitCaStatus.mode === "schannel"
+                                      ? t("proxy.gitCaConfiguredSchannel")
+                                      : t("proxy.gitCaConfiguredBundle")}
+                                  </Badge>
+                                ) : (
+                                  <Badge tone="neutral">{t("proxy.gitCaNotConfigured")}</Badge>
+                                )}
+                              </div>
+                              <div className="font-mono text-[10px] text-[var(--muted)] truncate mt-0.5">
+                                http.sslBackend / sslCAInfo
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {gitCaStatus?.managedByNetworkHelper && onRemoveGitCaTrust ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  aria-label={`${t("proxy.gitCaRemoveBtn")} ${t("proxy.gitCaTitle")}`}
+                                  loading={isBusy("git-ca")}
+                                  onClick={() =>
+                                    void run("git-ca", async () => {
+                                      const next = await onRemoveGitCaTrust();
+                                      if (next) setGitCaStatus(next);
+                                    })
+                                  }
+                                >
+                                  {t("proxy.gitCaRemoveBtn")}
+                                </Button>
+                              ) : (
+                                onApplyGitCaTrust && (
+                                  <Button
+                                    variant="primary"
+                                    size="sm"
+                                    aria-label={`${t("proxy.gitCaApplyBtn")} ${t("proxy.gitCaTitle")}`}
+                                    loading={isBusy("git-ca")}
+                                    disabled={Boolean(gitCaStatus && !gitCaStatus.gitAvailable)}
+                                    onClick={() =>
+                                      void run("git-ca", async () => {
+                                        const next = await onApplyGitCaTrust();
+                                        if (next) setGitCaStatus(next);
+                                      })
+                                    }
+                                  >
+                                    {t("proxy.gitCaApplyBtn")}
+                                  </Button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Node.js, Python, Cargo */}
+                        {(["node", "python", "cargo"] as const).map((toolId) => {
+                          const item = devtoolsCaStatus?.tools.find((x) => x.tool === toolId);
+                          const label = devToolDisplayName[toolId];
+                          const envLabel =
+                            item?.envVars?.join(" · ") ||
+                            (toolId === "node"
+                              ? "NODE_EXTRA_CA_CERTS"
+                              : toolId === "python"
+                                ? "REQUESTS_CA_BUNDLE · SSL_CERT_FILE"
+                                : "CARGO_HTTP_CAINFO");
+                          return (
+                            <div
+                              key={toolId}
+                              className="p-2 rounded-md bg-[var(--surface-subtle)] border border-[var(--divider)] flex items-center justify-between gap-2"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[11.5px] font-semibold text-[var(--text)]">
+                                    {label}
+                                  </span>
+                                  {loadingDevtoolsCa ? null : item?.managedByNetworkHelper ? (
+                                    <Badge tone="success" dot>
+                                      {t("proxy.devToolConfigured")}
+                                    </Badge>
+                                  ) : item?.customPreserved ? (
+                                    <Badge tone="warn">{t("proxy.devToolCustom")}</Badge>
+                                  ) : (
+                                    <Badge tone="neutral">
+                                      {t("proxy.devToolNotConfigured")}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <div
+                                  title={item?.currentValue || envLabel}
+                                  className="font-mono text-[10px] text-[var(--muted)] truncate mt-0.5"
+                                >
+                                  {envLabel}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {item?.managedByNetworkHelper && onRemoveDevtoolCa ? (
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    aria-label={`${t("proxy.devToolRemoveBtn")} ${label}`}
+                                    loading={isBusy(`devtool-${toolId}`)}
+                                    onClick={() =>
+                                      void run(`devtool-${toolId}`, async () => {
+                                        const next = await onRemoveDevtoolCa(toolId);
+                                        if (next) {
+                                          setDevtoolsCaStatus(next);
+                                          setDevtoolsRestartHint(true);
+                                        }
+                                      })
+                                    }
+                                  >
+                                    {t("proxy.devToolRemoveBtn")}
+                                  </Button>
+                                ) : (
+                                  onApplyDevtoolCa && (
+                                    <Button
+                                      variant="primary"
+                                      size="sm"
+                                      aria-label={`${t("proxy.devToolConfigureBtn")} ${label}`}
+                                      loading={isBusy(`devtool-${toolId}`)}
+                                      onClick={() =>
+                                        void run(`devtool-${toolId}`, async () => {
+                                          const next = await onApplyDevtoolCa(toolId);
+                                          if (next) {
+                                            setDevtoolsCaStatus(next);
+                                            setDevtoolsRestartHint(true);
+                                          }
+                                        })
+                                      }
+                                    >
+                                      {t("proxy.devToolConfigureBtn")}
+                                    </Button>
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
+
+                      {gitCaStatus?.sslCAInfo && !gitCaStatus.managedByNetworkHelper && (
+                        <p className="text-[11px] text-[var(--warn)] break-all">
+                          {t("proxy.gitCaCustomPreserved", { path: gitCaStatus.sslCAInfo })}
+                        </p>
+                      )}
+                      {devtoolsRestartHint && (
+                        <p className="text-[11px] text-[var(--primary-text)] font-medium">
+                          {t("proxy.devToolRestartHint")}
+                        </p>
+                      )}
                     </div>
-                    <CopyButton
-                      text={dockerCaHint}
-                      label={t("common.copy")}
-                      copiedLabel={t("common.copied")}
-                    />
-                  </div>
+                  )}
+
                   {(onFetchFirefoxPolicy || onApplyFirefoxPolicy || onRemoveFirefoxPolicy) && (
                     <div className="p-2.5 rounded-md bg-[var(--bg)] border border-[var(--divider)] space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] font-semibold text-[var(--text)]">
+                          <span className="text-[11.5px] font-semibold text-[var(--text)]">
                             {t("proxy.firefoxPolicyTitle")}
                           </span>
                           <Badge
@@ -1003,108 +1195,50 @@ export function ProxyPage({
                           {t("proxy.firefoxPolicyLoading")}
                         </p>
                       ) : firefoxPolicy ? (
-                        <>
-                          <pre className="p-2 rounded bg-[var(--surface-subtle)] border border-[var(--divider)] font-mono text-[10.5px] text-[var(--text)] overflow-x-auto">
-                            {firefoxPolicy.policyJson}
-                          </pre>
-                          {Object.keys(firefoxPolicy.paths).length > 0 && (
-                            <div className="space-y-1 text-[10.5px]">
-                              {Object.entries(firefoxPolicy.paths).map(([osKey, pathVal]) => (
-                                <div
-                                  key={osKey}
-                                  className="flex items-center justify-between gap-2 text-[var(--text-secondary)]"
-                                >
-                                  <span className="uppercase font-medium text-[var(--muted)] w-16 shrink-0">
-                                    {osKey}
-                                  </span>
-                                  <span className="font-mono truncate flex-1">{pathVal}</span>
-                                  <CopyButton
-                                    text={pathVal}
-                                    label={t("common.copy")}
-                                    copiedLabel={t("common.copied")}
-                                  />
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </>
+                        <pre className="p-2 rounded bg-[var(--surface-subtle)] border border-[var(--divider)] font-mono text-[10.5px] text-[var(--text)] overflow-x-auto">
+                          {firefoxPolicy.policyJson}
+                        </pre>
                       ) : null}
                     </div>
                   )}
 
-                  {(onFetchGitCaStatus || onApplyGitCaTrust || onRemoveGitCaTrust) && (
-                    <div className="p-2.5 rounded-md bg-[var(--bg)] border border-[var(--divider)] space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] font-semibold text-[var(--text)]">
-                            {t("proxy.gitCaTitle")}
-                          </span>
-                          {loadingGitCa ? null : gitCaStatus && !gitCaStatus.gitAvailable ? (
-                            <Badge tone="neutral">{t("proxy.gitCaUnavailable")}</Badge>
-                          ) : gitCaStatus?.configured ? (
-                            <Badge tone="success" dot>
-                              {gitCaStatus.mode === "schannel"
-                                ? t("proxy.gitCaConfiguredSchannel")
-                                : t("proxy.gitCaConfiguredBundle")}
-                            </Badge>
-                          ) : (
-                            <Badge tone="neutral">{t("proxy.gitCaNotConfigured")}</Badge>
-                          )}
-                          {gitCaStatus?.gitVersion && (
-                            <span className="font-mono text-[10.5px] text-[var(--muted)]">
-                              {gitCaStatus.gitVersion}
-                            </span>
-                          )}
+                  {/* Manual Env Snippets */}
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] text-[var(--muted)]">
+                      {t("proxy.certRuntimeHintsDesc")}
+                    </p>
+                    {caRuntimeHints.map((item) => (
+                      <div
+                        key={item.label}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[10.5px] text-[var(--muted)]">{item.label}</div>
+                          <div className="font-mono text-[11px] text-[var(--text)] truncate">
+                            {item.cmd}
+                          </div>
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {onApplyGitCaTrust && (
-                            <Button
-                              variant="primary"
-                              size="sm"
-                              loading={isBusy("git-ca")}
-                              disabled={Boolean(gitCaStatus && !gitCaStatus.gitAvailable)}
-                              onClick={() =>
-                                void run("git-ca", async () => {
-                                  const next = await onApplyGitCaTrust();
-                                  if (next) setGitCaStatus(next);
-                                })
-                              }
-                            >
-                              {t("proxy.gitCaApplyBtn")}
-                            </Button>
-                          )}
-                          {onRemoveGitCaTrust && gitCaStatus?.managedByNetworkHelper && (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              loading={isBusy("git-ca")}
-                              onClick={() =>
-                                void run("git-ca", async () => {
-                                  const next = await onRemoveGitCaTrust();
-                                  if (next) setGitCaStatus(next);
-                                })
-                              }
-                            >
-                              {t("proxy.gitCaRemoveBtn")}
-                            </Button>
-                          )}
+                        <CopyButton
+                          text={item.cmd}
+                          label={t("common.copy")}
+                          copiedLabel={t("common.copied")}
+                        />
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--divider)]">
+                      <div className="min-w-0">
+                        <div className="text-[10.5px] text-[var(--muted)]">Docker</div>
+                        <div className="font-mono text-[11px] text-[var(--text)] truncate">
+                          {dockerCaHint}
                         </div>
                       </div>
-                      <p className="text-[11px] text-[var(--text-secondary)]">
-                        {t("proxy.gitCaDesc")}
-                      </p>
-                      {gitCaStatus?.sslCAInfo && !gitCaStatus.managedByNetworkHelper && (
-                        <p className="text-[11px] text-[var(--warn)] break-all">
-                          {t("proxy.gitCaCustomPreserved", { path: gitCaStatus.sslCAInfo })}
-                        </p>
-                      )}
-                      {gitCaStatus?.bundlePath && gitCaStatus.mode === "bundle" && (
-                        <div className="font-mono text-[10.5px] text-[var(--muted)] truncate">
-                          {gitCaStatus.bundlePath}
-                        </div>
-                      )}
+                      <CopyButton
+                        text={dockerCaHint}
+                        label={t("common.copy")}
+                        copiedLabel={t("common.copied")}
+                      />
                     </div>
-                  )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1139,162 +1273,219 @@ export function ProxyPage({
         )}
       </Card>
 
-      {/* Forward HTTP/SOCKS5 Proxy, Extra Loopback Ports & QUIC Blocking */}
+      {/* Collapsible Forward HTTP/SOCKS5 Proxy, Extra Loopback Ports & QUIC Blocking */}
       {onSaveForwardOptions && (
         <Card className="overflow-hidden">
-          <div className="px-5 py-3.5 border-b border-[var(--divider)] flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <h2 className="text-[13.5px] font-semibold text-[var(--text)]">
+          <button
+            type="button"
+            aria-expanded={forwardOpen}
+            onClick={() => setForwardOpen((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+          >
+            <div className="min-w-0">
+              <div className="text-[13.5px] font-semibold text-[var(--text)]">
                 {t("proxy.forwardSectionTitle")}
-              </h2>
-              <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+              </div>
+              <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
                 {t("proxy.forwardSectionDesc")}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {snapshot.proxy.forwardConns > 0 && (
-                <Badge tone="primary" className="tabular-nums">
-                  {t("proxy.forwardConns", { count: snapshot.proxy.forwardConns })}
-                </Badge>
-              )}
-              {(snapshot.proxy.quicBlockedCount ?? 0) > 0 && (
-                <Badge tone="neutral" className="tabular-nums">
-                  {t("proxy.quicBlockedCount", { count: snapshot.proxy.quicBlockedCount ?? 0 })}
-                </Badge>
-              )}
-            </div>
-          </div>
-
-          <div className="p-5 space-y-3.5">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px] text-[var(--text-secondary)]">
-              <label className="block space-y-1">
-                <span>{t("proxy.forwardListenLabel")}</span>
-                <input
-                  aria-label={t("proxy.forwardListenLabel")}
-                  value={forwardListenDraft}
-                  onChange={(e) => {
-                    setForwardListenDraft(e.target.value);
-                    setForwardDirty(true);
-                    if (forwardError) setForwardError("");
-                  }}
-                  placeholder={t("proxy.forwardListenPlaceholder")}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span>{t("proxy.extraPortsLabel")}</span>
-                <input
-                  aria-label={t("proxy.extraPortsLabel")}
-                  value={extraPortsDraft}
-                  onChange={(e) => {
-                    setExtraPortsDraft(e.target.value);
-                    setForwardDirty(true);
-                    if (forwardError) setForwardError("");
-                  }}
-                  placeholder={t("proxy.extraPortsPlaceholder")}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
-                />
-              </label>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 pt-1">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-[var(--text)]">
-                  {t("proxy.blockQuicTitle")}
-                </div>
-                <div className="text-[11.5px] text-[var(--text-secondary)]">
-                  {t("proxy.blockQuicDesc")}
-                </div>
               </div>
-              <Switch
-                checked={blockQuicDraft}
-                label={t("proxy.blockQuicTitle")}
-                onChange={(v) => {
-                  setBlockQuicDraft(v);
-                  setForwardDirty(true);
-                  if (forwardError) setForwardError("");
-                }}
-              />
             </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {activeForwardAddr ? (
+                  <Badge tone="primary" dot className="font-mono">
+                    {activeForwardAddr}
+                  </Badge>
+                ) : null}
+                {savedExtraPorts.length > 0 && (
+                  <Badge tone="neutral" className="tabular-nums">
+                    {t("proxy.forwardSummaryExtraPorts", { count: savedExtraPorts.length })}
+                  </Badge>
+                )}
+                {savedBlockQuic && (
+                  <Badge tone="neutral">{t("proxy.forwardSummaryQuicBlocked")}</Badge>
+                )}
+                {!activeForwardAddr && savedExtraPorts.length === 0 && !savedBlockQuic && (
+                  <Badge tone="neutral">{t("proxy.forwardSummaryOff")}</Badge>
+                )}
+              </div>
+              {forwardOpen ? (
+                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              )}
+            </div>
+          </button>
 
-            {forwardEnvSnippet && (
-              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--surface-subtle)] border border-[var(--divider)]">
+          {forwardOpen && (
+            <div className="p-5 border-t border-[var(--divider)] space-y-3.5">
+              {(snapshot.proxy.forwardConns > 0 || (snapshot.proxy.quicBlockedCount ?? 0) > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {snapshot.proxy.forwardConns > 0 && (
+                    <Badge tone="primary" className="tabular-nums">
+                      {t("proxy.forwardConns", { count: snapshot.proxy.forwardConns })}
+                    </Badge>
+                  )}
+                  {(snapshot.proxy.quicBlockedCount ?? 0) > 0 && (
+                    <Badge tone="neutral" className="tabular-nums">
+                      {t("proxy.quicBlockedCount", {
+                        count: snapshot.proxy.quicBlockedCount ?? 0,
+                      })}
+                    </Badge>
+                  )}
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[12px] text-[var(--text-secondary)]">
+                <label className="block space-y-1">
+                  <span>{t("proxy.forwardListenLabel")}</span>
+                  <input
+                    aria-label={t("proxy.forwardListenLabel")}
+                    value={forwardListenDraft}
+                    onChange={(e) => {
+                      setForwardListenDraft(e.target.value);
+                      setForwardDirty(true);
+                      if (forwardError) setForwardError("");
+                    }}
+                    placeholder={t("proxy.forwardListenPlaceholder")}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span>{t("proxy.extraPortsLabel")}</span>
+                  <input
+                    aria-label={t("proxy.extraPortsLabel")}
+                    value={extraPortsDraft}
+                    onChange={(e) => {
+                      setExtraPortsDraft(e.target.value);
+                      setForwardDirty(true);
+                      if (forwardError) setForwardError("");
+                    }}
+                    placeholder={t("proxy.extraPortsPlaceholder")}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-1">
                 <div className="min-w-0">
-                  <div className="text-[10.5px] text-[var(--muted)]">
-                    {t("proxy.forwardSnippetLabel")}
+                  <div className="text-[12.5px] font-medium text-[var(--text)]">
+                    {t("proxy.blockQuicTitle")}
                   </div>
-                  <div className="font-mono text-[11px] text-[var(--text)] truncate select-text">
-                    {forwardEnvSnippet}
+                  <div className="text-[11.5px] text-[var(--text-secondary)]">
+                    {t("proxy.blockQuicDesc")}
                   </div>
                 </div>
-                <CopyButton
-                  text={forwardEnvSnippet}
-                  label={t("common.copy")}
-                  copiedLabel={t("common.copied")}
+                <Switch
+                  checked={blockQuicDraft}
+                  label={t("proxy.blockQuicTitle")}
+                  onChange={(v) => {
+                    setBlockQuicDraft(v);
+                    setForwardDirty(true);
+                    if (forwardError) setForwardError("");
+                  }}
                 />
               </div>
-            )}
 
-            {forwardError && (
-              <div
-                role="alert"
-                className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
-              >
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span>{forwardError}</span>
+              {forwardEnvSnippet && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--surface-subtle)] border border-[var(--divider)]">
+                  <div className="min-w-0">
+                    <div className="text-[10.5px] text-[var(--muted)]">
+                      {t("proxy.forwardSnippetLabel")}
+                    </div>
+                    <div className="font-mono text-[11px] text-[var(--text)] truncate select-text">
+                      {forwardEnvSnippet}
+                    </div>
+                  </div>
+                  <CopyButton
+                    text={forwardEnvSnippet}
+                    label={t("common.copy")}
+                    copiedLabel={t("common.copied")}
+                  />
+                </div>
+              )}
+
+              {forwardError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px] flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{forwardError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={!forwardDirty}
+                  loading={isBusy("forward-opts")}
+                  onClick={() => void handleSaveForwardOptions()}
+                >
+                  {t("common.save")}
+                </Button>
               </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!forwardDirty}
-                loading={isBusy("forward-opts")}
-                onClick={() => void handleSaveForwardOptions()}
-              >
-                {t("common.save")}
-              </Button>
             </div>
-          </div>
+          )}
         </Card>
       )}
 
-      {/* Multi-Provider CDN Edge IPs */}
-      <Card className="p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 className="text-[13.5px] font-semibold text-[var(--text)]">
+      {/* Collapsible Multi-Provider CDN Edge IPs */}
+      <Card className="overflow-hidden">
+        <button
+          type="button"
+          aria-expanded={cdnOpen}
+          onClick={() => setCdnOpen((v) => !v)}
+          className="w-full px-5 py-3.5 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+        >
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-semibold text-[var(--text)]">
               {t("proxy.edgeIpsTitle")}
-            </h2>
-            <p className="text-[12px] text-[var(--text-secondary)] mt-0.5">
+            </div>
+            <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">
               {t("proxy.edgeIpsDesc")}
-            </p>
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<Plus className="w-3.5 h-3.5" />}
-              onClick={() => {
-                setShowAddCustomProvider((v) => !v);
-                setCustomProviderError("");
-              }}
-            >
-              {t("proxy.addCustomProvider")}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<RefreshCw className="w-3.5 h-3.5" />}
-              loading={isBusy("pool-all")}
-              disabled={isBusy(`pool-${activeProvider.id}`)}
-              onClick={() => void run("pool-all", () => onRefreshPool())}
-            >
-              {t("proxy.edgeIpsRefresh")}
-            </Button>
+          <div className="flex items-center gap-2 shrink-0">
+            <Badge tone="neutral" className="tabular-nums">
+              {t("proxy.cdnSummaryBadge", {
+                providers: providers.length,
+                custom: totalCustomEdgeIps,
+              })}
+            </Badge>
+            {cdnOpen ? (
+              <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            )}
           </div>
-        </div>
+        </button>
+
+        {cdnOpen && (
+          <div className="p-5 border-t border-[var(--divider)] space-y-4">
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<Plus className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setShowAddCustomProvider((v) => !v);
+                  setCustomProviderError("");
+                }}
+              >
+                {t("proxy.addCustomProvider")}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RefreshCw className="w-3.5 h-3.5" />}
+                loading={isBusy("pool-all")}
+                disabled={isBusy(`pool-${activeProvider.id}`)}
+                onClick={() => void run("pool-all", () => onRefreshPool())}
+              >
+                {t("proxy.edgeIpsRefresh")}
+              </Button>
+            </div>
 
         {showAddCustomProvider && (
           <div className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--divider)] space-y-2">
@@ -1542,6 +1733,8 @@ export function ProxyPage({
             </div>
           )}
         </div>
+          </div>
+        )}
       </Card>
 
       <ConfirmDialog

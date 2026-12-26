@@ -153,7 +153,9 @@ export function RuleEditorModal({
       .filter(Boolean);
     if (tokens.length === 0) return;
     const extracted = tokens.map((tok) =>
-      tok.includes("://") || tok.includes("/") ? extractHostname(tok) : tok,
+      !/^re:/i.test(tok) && (tok.includes("://") || tok.includes("/"))
+        ? extractHostname(tok)
+        : tok,
     );
     if (extracted.every((item, idx) => item === tokens[idx])) return;
     e.preventDefault();
@@ -344,7 +346,7 @@ export function RuleEditorModal({
             value={domainsText}
             onChange={(e) => setDomainsText(e.target.value)}
             onPaste={handleDomainsPaste}
-            placeholder={"example.com\n*.example.com"}
+            placeholder={"example.com\n*.example.com\ncdn-*.example.com\nre:^edge-[0-9]+\\.example\\.com$"}
             className={`${inputClass} font-mono resize-y`}
           />
           <span className="block text-[11px] text-[var(--muted)]">

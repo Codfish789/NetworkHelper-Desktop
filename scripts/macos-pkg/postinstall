@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# NetworkHelper Desktop — macOS .pkg postinstall (symlink-safe & upgrade-idempotent)
+# - Normalizes /Applications/NetworkHelper Desktop.app binary permissions safely.
+# - Detects logged-in interactive console user UID via /dev/console.
+# - Installs/updates the pinned root LaunchDaemon idempotently while preserving
+#   existing /Library/Application Support/NetworkHelper/core config, rules, state, and CA.
+
+APP_DIR="/Applications/NetworkHelper Desktop.app"
+CONTENTS_DIR="${APP_DIR}/Contents"
+MACOS_DIR="${CONTENTS_DIR}/MacOS"
+SVC_BIN="${MACOS_DIR}/networkhelper-service"
+CORE_BIN="${MACOS_DIR}/networkhelper-core"
+
+# Refuse symlinked installation targets (defense against symlink planting attacks).
+for safe_dir in "/Applications" "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR"; do
+  if [ -L "$safe_dir" ]; then
+    echo "Refusing symlink directory during postinstall: ${safe_dir}" >&2
+    exit 1
+  fi
+done
+
+if [ ! -d "$APP_DIR" ] || [ ! -d "$MACOS_DIR" ]; then
+  echo "Application bundle missing at ${APP_DIR}; skipping service registration." >&2
+  exit 0
+fi
+
+# Ensure safe permissions on the bundle directory and bundled binaries without following symlinks.
+chmod 0755 "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR" || true
+for bin in "$MACOS_DIR"/*; do
+  if [ -f "$bin" ] && [ ! -L "$bin" ]; then
+    chmod 0755 "$bin" || true
+  fi
+done
+
+if [ ! -f "$SVC_BIN" ] || [ -L "$SVC_BIN" ]; then
+  echo "networkhelper-service binary absent or symlinked; skipping LaunchDaemon registration." >&2
+  exit 0
+fi
+
+# Strictly validate interactive console UID (positive non-root 32-bit integer, excluding nobody/sentinels).
+is_valid_console_uid() {
+  local val="$1"
+  case "$val" in
+    ""|[!1-9]*|*[!0-9]*)
+      return 1
+      ;;
+  esac
+  if [ "${#val}" -gt 10 ]; then
+    return 1
+  fi
+  if [ "$val" = "65534" ] || [ "$val" = "4294967294" ] || [ "$val" = "4294967295" ]; then
+    return 1
+  fi
+  if [ "${#val}" -eq 10 ]; then
+    case "$val" in
+      [5-9]*|4[3-9]*|429[5-9]*|42949[7-9]*|429496[8-9]*|4294967[3-9]*|429496729[4-9])
+        return 1
+        ;;
+    esac
+  fi
+  return 0
+}
+
+CONSOLE_UID=""
+RAW_UID="$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)"
+if is_valid_console_uid "$RAW_UID"; then
+  CONSOLE_UID="$RAW_UID"
+fi
+
+INSTALL_ARGS=()
+if [ -f "$CORE_BIN" ] && [ ! -L "$CORE_BIN" ]; then
+  INSTALL_ARGS+=(--core-src "$CORE_BIN")
+fi
+if [ -n "$CONSOLE_UID" ]; then
+  INSTALL_ARGS+=(--allowed-uid "$CONSOLE_UID")
+fi
+
+# Idempotently install or upgrade pinned binaries & LaunchDaemon without touching user config/state.
+if ! "$SVC_BIN" install "${INSTALL_ARGS[@]}"; then
+  echo "Warning: networkhelper-service install exited non-zero; Desktop will fall back cleanly on launch." >&2
+fi
+
+exit 0

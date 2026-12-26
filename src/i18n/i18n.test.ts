@@ -37,4 +37,30 @@ describe("i18n catalogs", () => {
     expect(normalizeLocale("fr-FR")).toBe("en-US");
     expect(translate("en-US", "home.entriesCount", { count: 7 })).toBe("7 entries");
   });
+
+  it("keeps primary page descriptions concise across all locales", () => {
+    const conciseDescKeys = [
+      "home.modeDescHosts",
+      "home.modeDescSni",
+      "home.modeDescBoth",
+      "home.modeDescOff",
+      "proxy.masterDesc",
+      "proxy.strategyDesc",
+      "proxy.certDesc",
+      "proxy.edgeIpsDesc",
+      "settings.themeDesc",
+      "settings.accentDesc",
+      "settings.languageDesc",
+      "settings.prefAutostartDesc",
+      "settings.prefCloseToTrayDesc",
+      "settings.schedDesc",
+      "settings.ipUpdateDesc",
+      "settings.advOutboundInterfaceDesc",
+    ] as const;
+
+    for (const key of conciseDescKeys) {
+      expect(CATALOGS["zh-CN"][key].length, `zh-CN:${key} too verbose`).toBeLessThanOrEqual(22);
+      expect(CATALOGS["en-US"][key].split(/\s+/).length, `en-US:${key} too verbose`).toBeLessThanOrEqual(11);
+    }
+  });
 });

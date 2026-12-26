@@ -112,11 +112,11 @@ export const PLATFORM_CHECKSUM_GROUPS = [
   },
   {
     manifest: "SHA256SUMS-aarch64-apple-darwin.txt",
-    matchesInstaller: (name) => /\.dmg$/i.test(name) && isArm64(name),
+    matchesInstaller: (name) => /\.(dmg|pkg)$/i.test(name) && isArm64(name),
   },
   {
     manifest: "SHA256SUMS-x86_64-apple-darwin.txt",
-    matchesInstaller: (name) => /\.dmg$/i.test(name) && isX64(name),
+    matchesInstaller: (name) => /\.(dmg|pkg)$/i.test(name) && isX64(name),
   },
   {
     manifest: "SHA256SUMS-x86_64-unknown-linux-gnu.txt",

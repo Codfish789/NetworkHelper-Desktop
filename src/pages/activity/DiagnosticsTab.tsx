@@ -293,6 +293,9 @@ export function DiagnosticsTab({
   const [trafficFilter, setTrafficFilter] = useState("");
   const [historyPoints, setHistoryPoints] = useState<ProbeHistoryPoint[]>([]);
   const [expandedRules, setExpandedRules] = useState<Set<string>>(() => new Set());
+  const [dnsResolveOpen, setDnsResolveOpen] = useState(false);
+  const [proxyDiagOpen, setProxyDiagOpen] = useState(false);
+  const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [confirmRestoreInitial, setConfirmRestoreInitial] = useState(false);
   const [confirmResetState, setConfirmResetState] = useState(false);
   const diagnoseInputRef = useRef<HTMLInputElement>(null);
@@ -1461,232 +1464,301 @@ export function DiagnosticsTab({
         </Card>
       </div>
 
-      {/* DNS Resolve Tool */}
+      {/* Collapsible DNS Resolve Tool */}
       {(onResolveDns || onClearDnsCache) && (
-        <Card className="p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[13px] font-semibold text-[var(--text)]">
-              {t("activity.dnsResolveTitle")}
-            </h2>
-            {onClearDnsCache && (
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<Eraser className="w-3.5 h-3.5" />}
-                loading={isBusy("clearDns")}
-                onClick={() => void run("clearDns", onClearDnsCache)}
-              >
-                {t("activity.clearDnsCache")}
-              </Button>
-            )}
-          </div>
-          {onResolveDns && (
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                aria-label={t("activity.dnsResolvePlaceholder")}
-                value={resolveDomain}
-                onChange={(e) => setResolveDomain(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && resolveDomain.trim()) {
-                    void run("resolveDns", async () => {
-                      const res = await onResolveDns(resolveDomain.trim(), resolveFresh);
-                      if (res) setResolveResult(res);
-                    });
-                  }
-                }}
-                placeholder={t("activity.dnsResolvePlaceholder")}
-                className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
-              />
-              <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                <span>{t("activity.dnsResolveFresh")}</span>
-                <Switch
-                  checked={resolveFresh}
-                  onChange={setResolveFresh}
-                  label={t("activity.dnsResolveFresh")}
-                />
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={<Search className="w-3.5 h-3.5" />}
-                disabled={!resolveDomain.trim()}
-                loading={isBusy("resolveDns")}
-                onClick={() =>
-                  void run("resolveDns", async () => {
-                    const res = await onResolveDns(resolveDomain.trim(), resolveFresh);
-                    if (res) setResolveResult(res);
-                  })
-                }
-              >
-                {t("activity.dnsResolveBtn")}
-              </Button>
-            </div>
-          )}
-          {resolveResult && (
-            <div className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--divider)] space-y-2 text-[12px] select-text">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono font-semibold text-[var(--text)]">
-                  {resolveResult.domain}
-                </span>
-                <Badge tone="neutral" className="tabular-nums">
-                  {resolveResult.durationMs} ms
-                </Badge>
-                {resolveResult.systemFallback && (
-                  <Badge tone="warn">{t("activity.dnsSystemFallback")}</Badge>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {resolveResult.ips.length === 0 ? (
-                  <span className="text-[var(--muted)]">{t("activity.dnsNoIps")}</span>
-                ) : (
-                  resolveResult.ips.map((ip) => (
-                    <span
-                      key={ip}
-                      className="font-mono text-[11.5px] px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--divider)] text-[var(--text)]"
-                    >
-                      {ip}
-                    </span>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
-        </Card>
-      )}
-
-      {/* Proxy Upstreams & SNI Cache */}
-      {onFetchProxyDiagnostics && (
         <Card className="overflow-hidden">
-          <div className="px-5 py-3 border-b border-[var(--divider)] flex items-center justify-between gap-2">
-            <h2 className="text-[13px] font-semibold text-[var(--text)]">
-              {t("activity.proxyDiagTitle")}
-            </h2>
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<RefreshCw className="w-3.5 h-3.5" />}
-              loading={isBusy("proxyDiag")}
-              onClick={() =>
-                void run("proxyDiag", async () => {
-                  const res = await onFetchProxyDiagnostics();
-                  if (res) setProxyDiag(res);
-                })
-              }
-            >
-              {t("common.refresh")}
-            </Button>
-          </div>
-          {!proxyDiag ? (
-            <EmptyState message={t("activity.proxyDiagEmpty")} />
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--divider)] select-text">
-              <div className="p-4 space-y-2">
-                <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                  {t("activity.proxyUpstreamsTitle")} ({upstreamEntries.length})
-                </div>
-                {upstreamEntries.length === 0 ? (
-                  <p className="text-[12px] text-[var(--muted)]">{t("activity.noneRecorded")}</p>
-                ) : (
-                  <div className="max-h-48 overflow-y-auto divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] text-[11.5px]">
-                    {upstreamEntries.map(([host, ips]) => (
-                      <div key={host} className="px-3 py-1.5 flex items-start justify-between gap-2">
-                        <span className="font-mono text-[var(--text)] truncate">{host}</span>
-                        <span className="font-mono text-[var(--text-secondary)] text-right break-all">
-                          {ips.join(", ")}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="p-4 space-y-2">
-                <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
-                  {t("activity.proxySniCacheTitle")} ({sniEntries.length})
-                </div>
-                {sniEntries.length === 0 ? (
-                  <p className="text-[12px] text-[var(--muted)]">{t("activity.noneRecorded")}</p>
-                ) : (
-                  <div className="max-h-48 overflow-y-auto divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] text-[11.5px]">
-                    {sniEntries.map((entry) => (
-                      <div
-                        key={entry.host}
-                        className="px-3 py-1.5 flex items-center justify-between gap-2"
-                      >
-                        <span className="font-mono text-[var(--text)] truncate">{entry.host}</span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <Badge tone="primary">{entry.mode}</Badge>
-                          {entry.expiresAt && (
-                            <span className="text-[10.5px] text-[var(--muted)] tabular-nums">
-                              {formatShortTime(entry.expiresAt, locale)}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
+          <button
+            type="button"
+            aria-expanded={dnsResolveOpen}
+            onClick={() => setDnsResolveOpen((v) => !v)}
+            className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold text-[var(--text)]">
+                {t("activity.dnsResolveTitle")}
+              </span>
+              {resolveResult && (
+                <Badge tone="neutral" className="font-mono tabular-nums">
+                  {resolveResult.domain} · {resolveResult.ips.length}
+                </Badge>
+              )}
             </div>
-          )}
-        </Card>
-      )}
+            {dnsResolveOpen ? (
+              <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            )}
+          </button>
 
-      {/* Backups Preview & Maintenance Recovery */}
-      {(backups.length > 0 || onRestoreInitialHosts || onResetState) && (
-        <Card className="p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[13px] font-semibold text-[var(--text)]">
-              {t("activity.maintenanceTitle")}
-            </h2>
-            <div className="flex flex-wrap items-center gap-2">
-              {onRestoreInitialHosts && (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon={<RotateCcw className="w-3.5 h-3.5" />}
-                  loading={isBusy("restoreInitial")}
-                  onClick={() => setConfirmRestoreInitial(true)}
-                >
-                  {t("activity.restoreInitialHosts")}
-                </Button>
-              )}
-              {onResetState && (
-                <Button
-                  variant="danger"
-                  size="sm"
-                  icon={<Trash2 className="w-3.5 h-3.5" />}
-                  loading={isBusy("resetState")}
-                  onClick={() => setConfirmResetState(true)}
-                >
-                  {t("activity.resetState")}
-                </Button>
-              )}
-            </div>
-          </div>
-          {backups.length > 0 && onPreviewBackup && (
-            <div className="divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] select-text">
-              {backups.slice(0, 5).map((b) => (
-                <div
-                  key={b.id}
-                  className="px-3.5 py-2 flex items-center justify-between gap-3 text-[12px]"
-                >
-                  <div className="min-w-0">
-                    <span className="font-mono text-[var(--text)] truncate block">{b.id}</span>
-                    <span className="text-[11px] text-[var(--muted)] tabular-nums">
-                      {formatShortTime(b.createdAt, locale)} · {t("home.entriesCount", { count: b.entryCount })}
-                    </span>
-                  </div>
+          {dnsResolveOpen && (
+            <div className="p-4 pt-3 border-t border-[var(--divider)] space-y-3">
+              {onClearDnsCache && (
+                <div className="flex justify-end">
                   <Button
                     variant="ghost"
                     size="sm"
-                    icon={<Eye className="w-3.5 h-3.5" />}
-                    loading={isBusy(`backup:${b.id}`)}
-                    onClick={() => void run(`backup:${b.id}`, () => onPreviewBackup(b.id))}
+                    icon={<Eraser className="w-3.5 h-3.5" />}
+                    loading={isBusy("clearDns")}
+                    onClick={() => void run("clearDns", onClearDnsCache)}
                   >
-                    {t("rules.subPreview")}
+                    {t("activity.clearDnsCache")}
                   </Button>
                 </div>
-              ))}
+              )}
+              {onResolveDns && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    aria-label={t("activity.dnsResolvePlaceholder")}
+                    value={resolveDomain}
+                    onChange={(e) => setResolveDomain(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && resolveDomain.trim()) {
+                        void run("resolveDns", async () => {
+                          const res = await onResolveDns(resolveDomain.trim(), resolveFresh);
+                          if (res) setResolveResult(res);
+                        });
+                      }
+                    }}
+                    placeholder={t("activity.dnsResolvePlaceholder")}
+                    className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] font-mono text-[12px] text-[var(--text)] placeholder:text-[var(--muted)]"
+                  />
+                  <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                    <span>{t("activity.dnsResolveFresh")}</span>
+                    <Switch
+                      checked={resolveFresh}
+                      onChange={setResolveFresh}
+                      label={t("activity.dnsResolveFresh")}
+                    />
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<Search className="w-3.5 h-3.5" />}
+                    disabled={!resolveDomain.trim()}
+                    loading={isBusy("resolveDns")}
+                    onClick={() =>
+                      void run("resolveDns", async () => {
+                        const res = await onResolveDns(resolveDomain.trim(), resolveFresh);
+                        if (res) setResolveResult(res);
+                      })
+                    }
+                  >
+                    {t("activity.dnsResolveBtn")}
+                  </Button>
+                </div>
+              )}
+              {resolveResult && (
+                <div className="p-3 rounded-lg bg-[var(--surface-subtle)] border border-[var(--divider)] space-y-2 text-[12px] select-text">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono font-semibold text-[var(--text)]">
+                      {resolveResult.domain}
+                    </span>
+                    <Badge tone="neutral" className="tabular-nums">
+                      {resolveResult.durationMs} ms
+                    </Badge>
+                    {resolveResult.systemFallback && (
+                      <Badge tone="warn">{t("activity.dnsSystemFallback")}</Badge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {resolveResult.ips.length === 0 ? (
+                      <span className="text-[var(--muted)]">{t("activity.dnsNoIps")}</span>
+                    ) : (
+                      resolveResult.ips.map((ip) => (
+                        <span
+                          key={ip}
+                          className="font-mono text-[11.5px] px-2 py-0.5 rounded bg-[var(--bg)] border border-[var(--divider)] text-[var(--text)]"
+                        >
+                          {ip}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Collapsible Proxy Upstreams & SNI Cache */}
+      {onFetchProxyDiagnostics && (
+        <Card className="overflow-hidden">
+          <button
+            type="button"
+            aria-expanded={proxyDiagOpen}
+            onClick={() => setProxyDiagOpen((v) => !v)}
+            className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold text-[var(--text)]">
+                {t("activity.proxyDiagTitle")}
+              </span>
+              {proxyDiag && (
+                <Badge tone="neutral" className="tabular-nums">
+                  {upstreamEntries.length} / {sniEntries.length}
+                </Badge>
+              )}
+            </div>
+            {proxyDiagOpen ? (
+              <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            )}
+          </button>
+          {proxyDiagOpen && (
+            <div className="border-t border-[var(--divider)]">
+              <div className="px-5 py-2.5 border-b border-[var(--divider)] flex items-center justify-end">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                  loading={isBusy("proxyDiag")}
+                  onClick={() =>
+                    void run("proxyDiag", async () => {
+                      const res = await onFetchProxyDiagnostics();
+                      if (res) setProxyDiag(res);
+                    })
+                  }
+                >
+                  {t("common.refresh")}
+                </Button>
+              </div>
+              {!proxyDiag ? (
+                <EmptyState message={t("activity.proxyDiagEmpty")} />
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--divider)] select-text">
+                  <div className="p-4 space-y-2">
+                    <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                      {t("activity.proxyUpstreamsTitle")} ({upstreamEntries.length})
+                    </div>
+                    {upstreamEntries.length === 0 ? (
+                      <p className="text-[12px] text-[var(--muted)]">{t("activity.noneRecorded")}</p>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] text-[11.5px]">
+                        {upstreamEntries.map(([host, ips]) => (
+                          <div key={host} className="px-3 py-1.5 flex items-start justify-between gap-2">
+                            <span className="font-mono text-[var(--text)] truncate">{host}</span>
+                            <span className="font-mono text-[var(--text-secondary)] text-right break-all">
+                              {ips.join(", ")}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-4 space-y-2">
+                    <div className="text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                      {t("activity.proxySniCacheTitle")} ({sniEntries.length})
+                    </div>
+                    {sniEntries.length === 0 ? (
+                      <p className="text-[12px] text-[var(--muted)]">{t("activity.noneRecorded")}</p>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] text-[11.5px]">
+                        {sniEntries.map((entry) => (
+                          <div
+                            key={entry.host}
+                            className="px-3 py-1.5 flex items-center justify-between gap-2"
+                          >
+                            <span className="font-mono text-[var(--text)] truncate">{entry.host}</span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <Badge tone="primary">{entry.mode}</Badge>
+                              {entry.expiresAt && (
+                                <span className="text-[10.5px] text-[var(--muted)] tabular-nums">
+                                  {formatShortTime(entry.expiresAt, locale)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Collapsible Backups Preview & Maintenance Recovery */}
+      {(backups.length > 0 || onRestoreInitialHosts || onResetState) && (
+        <Card className="overflow-hidden">
+          <button
+            type="button"
+            aria-expanded={maintenanceOpen}
+            onClick={() => setMaintenanceOpen((v) => !v)}
+            className="w-full px-5 py-3 flex items-center justify-between gap-3 text-left hover:bg-[var(--surface-hover)] transition-colors cursor-pointer"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold text-[var(--text)]">
+                {t("activity.maintenanceTitle")}
+              </span>
+              {backups.length > 0 && (
+                <Badge tone="neutral" className="tabular-nums">
+                  {t("activity.maintenanceBackupsBadge", { count: backups.length })}
+                </Badge>
+              )}
+            </div>
+            {maintenanceOpen ? (
+              <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+            )}
+          </button>
+
+          {maintenanceOpen && (
+            <div className="p-4 pt-3 border-t border-[var(--divider)] space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {onRestoreInitialHosts && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<RotateCcw className="w-3.5 h-3.5" />}
+                    loading={isBusy("restoreInitial")}
+                    onClick={() => setConfirmRestoreInitial(true)}
+                  >
+                    {t("activity.restoreInitialHosts")}
+                  </Button>
+                )}
+                {onResetState && (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon={<Trash2 className="w-3.5 h-3.5" />}
+                    loading={isBusy("resetState")}
+                    onClick={() => setConfirmResetState(true)}
+                  >
+                    {t("activity.resetState")}
+                  </Button>
+                )}
+              </div>
+              {backups.length > 0 && onPreviewBackup && (
+                <div className="divide-y divide-[var(--divider)] rounded-lg border border-[var(--divider)] select-text">
+                  {backups.slice(0, 5).map((b) => (
+                    <div
+                      key={b.id}
+                      className="px-3.5 py-2 flex items-center justify-between gap-3 text-[12px]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono text-[var(--text)] truncate block">{b.id}</span>
+                        <span className="text-[11px] text-[var(--muted)] tabular-nums">
+                          {formatShortTime(b.createdAt, locale)} · {t("home.entriesCount", { count: b.entryCount })}
+                        </span>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        icon={<Eye className="w-3.5 h-3.5" />}
+                        loading={isBusy(`backup:${b.id}`)}
+                        onClick={() => void run(`backup:${b.id}`, () => onPreviewBackup(b.id))}
+                      >
+                        {t("rules.subPreview")}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </Card>

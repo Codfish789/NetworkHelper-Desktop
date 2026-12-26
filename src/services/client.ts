@@ -9,8 +9,11 @@ import {
   type CoreSnapshot,
   type CoreUpdateCheckResult,
   type CoreUpgradeResult,
+  type CustomScenarioPreset,
   type DesktopLogsSnapshot,
   type DesktopPreferences,
+  type DevToolCAId,
+  type DevToolsCAStatus,
   type DiagnosticsHistoryResponse,
   type DNSResolveResponse,
   type DoctorReport,
@@ -29,6 +32,7 @@ import {
   type JobSnapshot,
   type LogEntry,
   type LogQueryOptions,
+  type NetworkInterfacesResponse,
   type ProxyDomainStatsResponse,
   type ProxySNICacheResponse,
   type ProxyUpstreamsResponse,
@@ -79,6 +83,55 @@ function normalizeHostsMode(raw?: unknown): "ip" | "loopback" {
   return raw === "loopback" ? "loopback" : "ip";
 }
 
+export const MAX_CUSTOM_PRESETS = 16;
+export const MAX_CUSTOM_PRESET_NAME_LEN = 32;
+
+export function sanitizeCustomPresets(raw?: unknown): CustomScenarioPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomScenarioPreset[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < raw.length && out.length < MAX_CUSTOM_PRESETS; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<CustomScenarioPreset>;
+    const cleanName = String(obj.name ?? "")
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .trim()
+      .slice(0, MAX_CUSTOM_PRESET_NAME_LEN);
+    if (!cleanName) continue;
+    const rawGroups = Array.isArray(obj.groups) ? obj.groups : [];
+    const cleanGroups: string[] = [];
+    const seenGroups = new Set<string>();
+    for (const g of rawGroups) {
+      if (cleanGroups.length >= 64) break;
+      const cg = String(g ?? "")
+        .replace(/[\x00-\x1f\x7f]/g, "")
+        .trim()
+        .slice(0, 64);
+      if (cg && !seenGroups.has(cg)) {
+        seenGroups.add(cg);
+        cleanGroups.push(cg);
+      }
+    }
+    if (cleanGroups.length === 0) continue;
+    const baseId = String(obj.id ?? "")
+      .trim()
+      .replace(/[^A-Za-z0-9_-]/g, "")
+      .slice(0, 48);
+    let cleanId = baseId || `preset-${i + 1}`;
+    if (seenIds.has(cleanId)) {
+      let suffix = 2;
+      while (seenIds.has(`${cleanId.slice(0, 44)}-${suffix}`)) {
+        suffix += 1;
+      }
+      cleanId = `${cleanId.slice(0, 44)}-${suffix}`;
+    }
+    seenIds.add(cleanId);
+    out.push({ id: cleanId, name: cleanName, groups: cleanGroups });
+  }
+  return out;
+}
+
 export function normalizeDesktopPreferences(
   raw?: Partial<DesktopPreferences> | null,
 ): DesktopPreferences {
@@ -115,6 +168,7 @@ export function normalizeDesktopPreferences(
       typeof raw?.desktopNotifications === "boolean"
         ? raw.desktopNotifications
         : DEFAULT_DESKTOP_PREFERENCES.desktopNotifications,
+    customPresets: sanitizeCustomPresets(raw?.customPresets),
   };
 }
 
@@ -592,6 +646,21 @@ export const desktopClient = {
       message: typeof res?.message === "string" ? res.message : undefined,
       error: typeof res?.error === "string" ? res.error : undefined,
     })),
+  networkInterfaces: () =>
+    call<NetworkInterfacesResponse>("core_network_interfaces").then((res) => ({
+      interfaces: arr(res?.interfaces).map((ifc) => ({
+        name: typeof ifc?.name === "string" ? ifc.name : "",
+        index: typeof ifc?.index === "number" ? ifc.index : 0,
+        ipv4: arr(ifc?.ipv4),
+        ipv6: arr(ifc?.ipv6),
+        up: Boolean(ifc?.up),
+        virtual: Boolean(ifc?.virtual),
+      })),
+      configured:
+        typeof res?.configured === "string" && res.configured.trim()
+          ? res.configured.trim()
+          : undefined,
+    })),
   cancelJob: (jobId: string) => call<JobSnapshot>("core_cancel_job", { jobId }),
 
   upsertRule: (rule: Rule) => call<RulesResponse>("core_upsert_rule", { rule }),
@@ -692,6 +761,51 @@ export const desktopClient = {
       typeof preferBundle === "boolean" ? { preferBundle } : undefined,
     ),
   removeGitCaTrust: () => call<GitCATrustStatus>("desktop_remove_git_ca_trust"),
+  devtoolsCaStatus: () =>
+    call<DevToolsCAStatus>("desktop_devtools_ca_status").then((res) => ({
+      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
+      tools: arr(res?.tools).map((item) => ({
+        tool: typeof item?.tool === "string" ? item.tool : "",
+        envVars: arr(item?.envVars),
+        configured: Boolean(item?.configured),
+        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
+        currentValue:
+          typeof item?.currentValue === "string" && item.currentValue.trim()
+            ? item.currentValue.trim()
+            : undefined,
+        customPreserved: Boolean(item?.customPreserved),
+      })),
+    })),
+  applyDevtoolCa: (tool: DevToolCAId) =>
+    call<DevToolsCAStatus>("desktop_apply_devtool_ca", { tool }).then((res) => ({
+      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
+      tools: arr(res?.tools).map((item) => ({
+        tool: typeof item?.tool === "string" ? item.tool : "",
+        envVars: arr(item?.envVars),
+        configured: Boolean(item?.configured),
+        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
+        currentValue:
+          typeof item?.currentValue === "string" && item.currentValue.trim()
+            ? item.currentValue.trim()
+            : undefined,
+        customPreserved: Boolean(item?.customPreserved),
+      })),
+    })),
+  removeDevtoolCa: (tool: DevToolCAId) =>
+    call<DevToolsCAStatus>("desktop_remove_devtool_ca", { tool }).then((res) => ({
+      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
+      tools: arr(res?.tools).map((item) => ({
+        tool: typeof item?.tool === "string" ? item.tool : "",
+        envVars: arr(item?.envVars),
+        configured: Boolean(item?.configured),
+        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
+        currentValue:
+          typeof item?.currentValue === "string" && item.currentValue.trim()
+            ? item.currentValue.trim()
+            : undefined,
+        customPreserved: Boolean(item?.customPreserved),
+      })),
+    })),
   alertsTest: () =>
     call<AlertTestResponse>("core_alerts_test").then((res) => ({
       sent: Boolean(res?.sent),

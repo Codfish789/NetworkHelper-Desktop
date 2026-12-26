@@ -4,6 +4,7 @@ import type {
   CoreSnapshot,
   CoreUpdateCheckResult,
   CoreUpgradeResult,
+  DevToolsCAStatus,
   DiagnosticsHistoryResponse,
   DNSResolveResponse,
   DomainDiagnoseReport,
@@ -15,6 +16,7 @@ import type {
   HostsBackupDocument,
   HostsRawDocument,
   JobSnapshot,
+  NetworkInterfacesResponse,
   ProxyDomainStatsResponse,
   ProxySNICacheResponse,
   ProxyUpstreamsResponse,
@@ -33,7 +35,7 @@ import type {
   SchedulerSettingsValues,
   SpeedTestSettingsValues,
 } from "../utils/configDraft";
-import { DEMO_HOST_ENTRIES, DEMO_RESOLVERS } from "./demoData";
+import { DEMO_HOST_ENTRIES, DEMO_NETWORK_INTERFACES, DEMO_RESOLVERS } from "./demoData";
 
 export function applyDemoMode(
   s: CoreSnapshot,
@@ -325,6 +327,7 @@ export function applyDemoAdvanced(s: CoreSnapshot, next: AdvancedSettingsValues)
     configVersion: s.configVersion + 1,
     config: {
       ...s.config,
+      outboundInterface: next.outboundInterface,
       scheduler: {
         ...((s.config?.scheduler as Record<string, unknown> | undefined) ?? {}),
         refreshOnStartup: next.refreshOnStartup,
@@ -804,6 +807,43 @@ export function buildDemoGitCaStatus(configured = false): GitCATrustStatus {
     mode: configured ? "schannel" : undefined,
     sslBackend: configured ? "schannel" : undefined,
     managedByNetworkHelper: configured,
+  };
+}
+
+export function buildDemoNetworkInterfaces(configured = ""): NetworkInterfacesResponse {
+  return {
+    interfaces: DEMO_NETWORK_INTERFACES.interfaces.map((i) => ({
+      ...i,
+      ipv4: [...(i.ipv4 ?? [])],
+      ipv6: [...(i.ipv6 ?? [])],
+    })),
+    configured: configured.trim() || undefined,
+  };
+}
+
+export function buildDemoDevToolsCaStatus(
+  configuredTools: Iterable<string> = [],
+): DevToolsCAStatus {
+  const active = new Set(Array.from(configuredTools, (t) => t.toLowerCase()));
+  const bundlePath = "C:\\Users\\Demo\\AppData\\Local\\NetworkHelper Desktop\\ca-bundle.pem";
+  const specs: Array<{ tool: "node" | "python" | "cargo"; envVars: string[] }> = [
+    { tool: "node", envVars: ["NODE_EXTRA_CA_CERTS"] },
+    { tool: "python", envVars: ["REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"] },
+    { tool: "cargo", envVars: ["CARGO_HTTP_CAINFO"] },
+  ];
+  return {
+    bundlePath: active.size > 0 ? bundlePath : undefined,
+    tools: specs.map(({ tool, envVars }) => {
+      const configured = active.has(tool);
+      return {
+        tool,
+        envVars,
+        configured,
+        managedByNetworkHelper: configured,
+        currentValue: configured ? bundlePath : undefined,
+        customPreserved: false,
+      };
+    }),
   };
 }
 

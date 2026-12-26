@@ -62,6 +62,7 @@ export interface AdvancedSettingsValues {
   refreshCloudflarePool: boolean;
   customFeedUrls: string[];
   preferFamily: PreferFamily;
+  outboundInterface: string;
   logMaxFileMB: number;
   logMaxBackups: number;
   proxyListen: string;
@@ -326,6 +327,10 @@ export function extractAdvancedSettings(snapshot: CoreSnapshot): AdvancedSetting
         : Boolean(snapshot.ipAutoUpdate?.refreshCloudflarePool ?? true),
     customFeedUrls,
     preferFamily: normalizePreferFamily(cfgProbe?.preferFamily),
+    outboundInterface:
+      typeof snapshot.config?.outboundInterface === "string"
+        ? snapshot.config.outboundInterface.trim()
+        : "",
     logMaxFileMB:
       typeof cfgLog?.maxFileMB === "number" && cfgLog.maxFileMB >= 1
         ? cfgLog.maxFileMB
@@ -552,6 +557,7 @@ export function buildAdvancedPatch(
   const patch: Record<string, unknown> = {};
   if (diff.refreshOnStartup !== undefined) patch.refreshOnStartup = diff.refreshOnStartup;
   if (diff.preferFamily !== undefined) patch.preferFamily = diff.preferFamily;
+  if (diff.outboundInterface !== undefined) patch.outboundInterface = diff.outboundInterface;
   if (diff.logMaxFileMB !== undefined) patch.logMaxFileMB = diff.logMaxFileMB;
   if (diff.logMaxBackups !== undefined) patch.logMaxBackups = diff.logMaxBackups;
   if (diff.proxyListen !== undefined) patch.proxyListen = diff.proxyListen;

@@ -54,6 +54,7 @@ import type {
   CoreSnapshot,
   CoreUpdateCheckResult,
   CoreUpgradeResult,
+  DevToolCAId,
   DomainDiagnoseReport,
   GitCATrustStatus,
   HostsBackupDocument,
@@ -98,6 +99,7 @@ const LOGGING_FIELD_LABELS: Record<keyof LoggingSettingsValues, TranslationKey> 
 };
 
 const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
+  outboundInterface: "settings.advOutboundInterface",
   refreshOnStartup: "settings.advRefreshOnStartup",
   refreshCloudflarePool: "settings.advRefreshCloudflarePool",
   customFeedUrls: "settings.advCustomFeedUrls",
@@ -115,7 +117,7 @@ const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
   dnsPrivateDomains: "settings.advDnsPrivateDomains",
 };
 
-const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.10.0";
+const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "1.11.0";
 
 let demoModPromise: Promise<typeof import("./services/demoClient")> | null = null;
 function getDemo() {
@@ -162,6 +164,7 @@ export function App() {
   const [coreUpdateInstalling, setCoreUpdateInstalling] = useState(false);
   const [coreUpgradeResult, setCoreUpgradeResult] = useState<CoreUpgradeResult | null>(null);
   const [demoGitCaStatus, setDemoGitCaStatus] = useState<GitCATrustStatus | null>(null);
+  const [demoDevtoolsCa, setDemoDevtoolsCa] = useState<Set<DevToolCAId>>(() => new Set());
   const [demoHostsRaw, setDemoHostsRaw] = useState<HostsRawDocument>(() => ({
     ...DEMO_HOSTS_RAW,
   }));
@@ -1096,6 +1099,17 @@ export function App() {
                   snapshot={snapshot}
                   activeJob={ctrl.activeJob}
                   focusSearchSeq={focusRulesSearchSeq}
+                  customPresets={ctrl.desktopPrefs.customPresets}
+                  onSaveCustomPresets={async (customPresets, action) => {
+                    await ctrl.updateDesktopPrefs(
+                      { ...ctrl.desktopPrefs, customPresets },
+                      { silent: true },
+                    );
+                    ctrl.pushToast(
+                      "success",
+                      t(action === "save" ? "toast.presetSaved" : "toast.presetDeleted"),
+                    );
+                  }}
                   onProbe={async (ruleIds) => {
                     if (!isDesktop) {
                       ctrl.pushToast("info", t("common.probe"));
@@ -1618,6 +1632,53 @@ export function App() {
                         false,
                       )
                       .catch(() => undefined);
+                  }}
+                  onFetchDevtoolsCaStatus={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      return demo.buildDemoDevToolsCaStatus(demoDevtoolsCa);
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.devtoolsCaStatus(), undefined, false)
+                      .catch(() => undefined);
+                  }}
+                  onApplyDevtoolCa={async (tool) => {
+                    const toolLabel =
+                      tool === "node" ? "Node.js" : tool === "python" ? "Python" : "Cargo";
+                    if (!isDesktop) {
+                      const nextSet = new Set(demoDevtoolsCa);
+                      nextSet.add(tool);
+                      setDemoDevtoolsCa(nextSet);
+                      const demo = await getDemo();
+                      ctrl.pushToast("success", t("toast.devtoolCaApplied", { tool: toolLabel }));
+                      return demo.buildDemoDevToolsCaStatus(nextSet);
+                    }
+                    const res = await ctrl
+                      .runAction(() => desktopClient.applyDevtoolCa(tool), undefined, false)
+                      .catch(() => undefined);
+                    if (res) {
+                      ctrl.pushToast("success", t("toast.devtoolCaApplied", { tool: toolLabel }));
+                    }
+                    return res;
+                  }}
+                  onRemoveDevtoolCa={async (tool) => {
+                    const toolLabel =
+                      tool === "node" ? "Node.js" : tool === "python" ? "Python" : "Cargo";
+                    if (!isDesktop) {
+                      const nextSet = new Set(demoDevtoolsCa);
+                      nextSet.delete(tool);
+                      setDemoDevtoolsCa(nextSet);
+                      const demo = await getDemo();
+                      ctrl.pushToast("success", t("toast.devtoolCaRemoved", { tool: toolLabel }));
+                      return demo.buildDemoDevToolsCaStatus(nextSet);
+                    }
+                    const res = await ctrl
+                      .runAction(() => desktopClient.removeDevtoolCa(tool), undefined, false)
+                      .catch(() => undefined);
+                    if (res) {
+                      ctrl.pushToast("success", t("toast.devtoolCaRemoved", { tool: toolLabel }));
+                    }
+                    return res;
                   }}
                   onSaveForwardOptions={async ({
                     proxyForwardListen,
@@ -2287,6 +2348,17 @@ export function App() {
                       ctrl.pushToast("success", t("toast.systemDnsRestored"));
                     }
                     return res;
+                  }}
+                  onFetchNetworkInterfaces={async () => {
+                    if (!isDesktop) {
+                      const demo = await getDemo();
+                      const cfg = (snapshot.config as { outboundInterface?: string } | undefined)
+                        ?.outboundInterface;
+                      return demo.buildDemoNetworkInterfaces(cfg);
+                    }
+                    return ctrl
+                      .runAction(() => desktopClient.networkInterfaces(), undefined, false)
+                      .catch(() => undefined);
                   }}
                   autoInstallUpdates={ctrl.autoInstallUpdates}
                   onChangeAutoInstallUpdates={ctrl.setAutoInstallUpdates}

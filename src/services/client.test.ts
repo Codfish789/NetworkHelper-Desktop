@@ -577,4 +577,65 @@ describe("desktopClient", () => {
     expect(norm.dnsServer?.systemDnsInterfaces).toEqual([]);
     expect(norm.dnsServer?.privateForwarded).toBe(7);
   });
+
+  it("wires Phase-5 IPC commands (networkInterfaces, devtoolsCaStatus/apply/remove) and normalizes customPresets", async () => {
+    const normPrefs = normalizeDesktopPreferences({
+      customPresets: [
+        { id: "work-dev", name: "  Work & Dev  ", groups: ["Developer", "Developer", "AI"] },
+        { id: "bad/id", name: "", groups: ["Developer"] },
+      ],
+    });
+    expect(normPrefs.customPresets).toEqual([
+      { id: "work-dev", name: "Work & Dev", groups: ["Developer", "AI"] },
+    ]);
+
+    setTauriRuntime(true);
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "core_network_interfaces":
+          return {
+            configured: "Ethernet",
+            interfaces: [
+              { name: "Ethernet", index: 1, ipv4: ["192.168.1.42"], up: true, virtual: false },
+              { name: "Meta", index: 9, ipv4: null, up: true, virtual: true },
+            ],
+          };
+        case "desktop_devtools_ca_status":
+        case "desktop_apply_devtool_ca":
+        case "desktop_remove_devtool_ca":
+          return {
+            bundlePath: "C:\\Users\\Test\\ca-bundle.pem",
+            tools: [
+              {
+                tool: "node",
+                envVars: ["NODE_EXTRA_CA_CERTS"],
+                configured: cmd === "desktop_apply_devtool_ca",
+                managedByNetworkHelper: cmd === "desktop_apply_devtool_ca",
+                customPreserved: false,
+              },
+            ],
+          };
+        default:
+          return undefined;
+      }
+    });
+
+    const ifaces = await desktopClient.networkInterfaces();
+    expect(invokeMock).toHaveBeenLastCalledWith("core_network_interfaces", undefined);
+    expect(ifaces.configured).toBe("Ethernet");
+    expect(ifaces.interfaces).toHaveLength(2);
+    expect(ifaces.interfaces[1].ipv4).toEqual([]);
+
+    const status = await desktopClient.devtoolsCaStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_devtools_ca_status", undefined);
+    expect(status.tools[0].configured).toBe(false);
+
+    const applied = await desktopClient.applyDevtoolCa("node");
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_apply_devtool_ca", { tool: "node" });
+    expect(applied.tools[0].configured).toBe(true);
+
+    const removed = await desktopClient.removeDevtoolCa("node");
+    expect(invokeMock).toHaveBeenLastCalledWith("desktop_remove_devtool_ca", { tool: "node" });
+    expect(removed.tools[0].configured).toBe(false);
+  });
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type {
   CoreSnapshot,
+  CustomScenarioPreset,
   JobSnapshot,
   Rule,
   RuleImportResponse,
@@ -21,6 +22,11 @@ interface RulesPageProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
   focusSearchSeq?: number;
+  customPresets?: CustomScenarioPreset[];
+  onSaveCustomPresets?: (
+    presets: CustomScenarioPreset[],
+    action: "save" | "delete",
+  ) => Promise<void>;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
@@ -73,6 +79,8 @@ export function RulesPage(props: RulesPageProps) {
             snapshot={props.snapshot}
             activeJob={props.activeJob}
             focusSearchSeq={props.focusSearchSeq}
+            customPresets={props.customPresets}
+            onSaveCustomPresets={props.onSaveCustomPresets}
             onProbe={props.onProbe}
             onCancelJob={props.onCancelJob}
             onSaveRule={props.onSaveRule}

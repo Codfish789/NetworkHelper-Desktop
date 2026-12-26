@@ -30,6 +30,8 @@ import {
   type DesktopLogLevel,
   type DesktopPreferences,
   type EngineServiceStatus,
+  type NetworkInterfaceInfo,
+  type NetworkInterfacesResponse,
   type PreferFamily,
   type ResolverConfig,
   type SystemDNSResult,
@@ -67,6 +69,7 @@ import {
   LOG_MAX_FILE_MB,
   LOG_MIN_BACKUPS,
   LOG_MIN_FILE_MB,
+  normalizeRuleDomainInput,
   parseStrictInteger,
   PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC,
   PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC,
@@ -144,6 +147,7 @@ interface SettingsPageProps {
   onInstallCoreUpdate?: (expectedVersion?: string) => Promise<void>;
   onApplySystemDns?: () => Promise<SystemDNSResult | undefined>;
   onRestoreSystemDns?: () => Promise<SystemDNSResult | undefined>;
+  onFetchNetworkInterfaces?: () => Promise<NetworkInterfacesResponse | undefined>;
   autoInstallUpdates: boolean;
   onChangeAutoInstallUpdates: (enabled: boolean) => void;
   onCheckUpdates: () => void;
@@ -185,6 +189,7 @@ const IP_FIELD_LABELS: Record<keyof IpAutoUpdateSettingsValues, TranslationKey> 
 };
 
 const ADV_FIELD_LABELS: Record<keyof AdvancedSettingsValues, TranslationKey> = {
+  outboundInterface: "settings.advOutboundInterface",
   refreshOnStartup: "settings.advRefreshOnStartup",
   refreshCloudflarePool: "settings.advRefreshCloudflarePool",
   customFeedUrls: "settings.advCustomFeedUrls",
@@ -239,6 +244,7 @@ export function SettingsPage({
   onInstallCoreUpdate,
   onApplySystemDns,
   onRestoreSystemDns,
+  onFetchNetworkInterfaces,
   autoInstallUpdates,
   onChangeAutoInstallUpdates,
   onCheckUpdates,
@@ -383,6 +389,12 @@ export function SettingsPage({
   const [advBaseValues, setAdvBaseValues] = useState<AdvancedSettingsValues>(() =>
     extractAdvancedSettings(snapshot),
   );
+  const [advOutboundInterface, setAdvOutboundInterface] = useState(
+    () => advBaseValues.outboundInterface,
+  );
+  const [networkIfaces, setNetworkIfaces] = useState<NetworkInterfaceInfo[]>([]);
+  const [loadingIfaces, setLoadingIfaces] = useState(false);
+  const [ifacesLoaded, setIfacesLoaded] = useState(false);
   const [advRefreshStartup, setAdvRefreshStartup] = useState(() => advBaseValues.refreshOnStartup);
   const [advRefreshCf, setAdvRefreshCf] = useState(() => advBaseValues.refreshCloudflarePool);
   const [advFeedUrlsText, setAdvFeedUrlsText] = useState(() =>
@@ -464,6 +476,7 @@ export function SettingsPage({
       const next = extractAdvancedSettings(snapshot);
       setAdvBaseVersion(snapshot.configVersion);
       setAdvBaseValues(next);
+      setAdvOutboundInterface(next.outboundInterface);
       setAdvRefreshStartup(next.refreshOnStartup);
       setAdvRefreshCf(next.refreshCloudflarePool);
       setAdvFeedUrlsText(next.customFeedUrls.join("\n"));
@@ -525,6 +538,26 @@ export function SettingsPage({
       setAlertsError(null);
     }
   }, [alertsDirty, snapshot]);
+
+  useEffect(() => {
+    if (!advancedOpen || !onFetchNetworkInterfaces || ifacesLoaded) return;
+    let cancelled = false;
+    setLoadingIfaces(true);
+    void onFetchNetworkInterfaces()
+      .then((res) => {
+        if (!cancelled) {
+          if (res?.interfaces) setNetworkIfaces(res.interfaces);
+          setIfacesLoaded(true);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingIfaces(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [advancedOpen, ifacesLoaded, onFetchNetworkInterfaces]);
 
   const anyDirty =
     schedDirty || speedDirty || ipDirty || advDirty || resolversDirty || probeTuningDirty || alertsDirty;
@@ -1588,11 +1621,18 @@ export function SettingsPage({
                   {t("settings.sectionResolversDesc")}
                 </div>
               </div>
-              {resolversOpen ? (
-                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              ) : (
-                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                <Badge tone="neutral" className="tabular-nums">
+                  {t("settings.resolversBadge", {
+                    count: resolversDraft.filter((r) => r.enabled !== false).length,
+                  })}
+                </Badge>
+                {resolversOpen ? (
+                  <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                )}
+              </div>
             </button>
 
             {resolversOpen && (
@@ -2077,7 +2117,7 @@ export function SettingsPage({
                         }
                         const proxyAllowedDomains = ptAllowedDomainsText
                           .split(/[\n,]+/)
-                          .map((s) => s.trim().toLowerCase())
+                          .map((s) => normalizeRuleDomainInput(s))
                           .filter(Boolean);
                         for (const dom of proxyAllowedDomains) {
                           if (!isValidRuleDomain(dom)) {
@@ -2142,11 +2182,16 @@ export function SettingsPage({
                   </div>
                 </div>
               </div>
-              {alertsOpen ? (
-                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              ) : (
-                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                <Badge tone={alertsEnabled ? "success" : "neutral"} dot={alertsEnabled}>
+                  {alertsEnabled ? t("settings.alertsBadgeOn") : t("settings.alertsBadgeOff")}
+                </Badge>
+                {alertsOpen ? (
+                  <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                )}
+              </div>
             </button>
 
             {alertsOpen && (
@@ -2492,15 +2537,86 @@ export function SettingsPage({
                   {t("settings.sectionAdvancedDesc")}
                 </div>
               </div>
-              {advancedOpen ? (
-                <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              ) : (
-                <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {advOutboundInterface && (
+                  <Badge tone="primary" className="font-mono">
+                    {advOutboundInterface}
+                  </Badge>
+                )}
+                {snapshot.dnsServer?.running && (
+                  <Badge tone="success" dot>
+                    DNS
+                  </Badge>
+                )}
+                {advancedOpen ? (
+                  <ChevronDown className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                ) : (
+                  <ChevronRight className="w-4 h-4 text-[var(--muted)] shrink-0" />
+                )}
+              </div>
             </button>
 
             {advancedOpen && (
               <div className="border-t border-[var(--divider)]">
+                <SettingRow
+                  title={t("settings.advOutboundInterface")}
+                  description={t("settings.advOutboundInterfaceDesc")}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label={t("settings.advOutboundInterface")}
+                      value={advOutboundInterface}
+                      onChange={(e) => {
+                        setAdvOutboundInterface(e.target.value);
+                        setAdvDirty(true);
+                        if (advError) setAdvError(null);
+                      }}
+                      className="max-w-[260px] px-3 py-1.5 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[12.5px] text-[var(--text)] cursor-pointer"
+                    >
+                      <option value="">{t("settings.advOutboundDefault")}</option>
+                      {advOutboundInterface &&
+                        !networkIfaces.some((iface) => iface.name === advOutboundInterface) && (
+                          <option value={advOutboundInterface}>{advOutboundInterface}</option>
+                        )}
+                      {networkIfaces.map((iface) => {
+                        const tags: string[] = [];
+                        if (iface.virtual) tags.push(t("settings.advOutboundVirtualTag"));
+                        if (!iface.up) tags.push(t("settings.advOutboundOfflineTag"));
+                        const ipHint = iface.ipv4?.[0] || iface.ipv6?.[0] || "";
+                        const suffix = [
+                          tags.length > 0 ? `[${tags.join(" · ")}]` : "",
+                          ipHint ? `(${ipHint})` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <option key={`${iface.index}-${iface.name}`} value={iface.name}>
+                            {suffix ? `${iface.name} ${suffix}` : iface.name}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    {onFetchNetworkInterfaces && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        aria-label={`${t("common.refresh")} ${t("settings.advOutboundInterface")}`}
+                        icon={<RefreshCw className="w-3.5 h-3.5" />}
+                        loading={loadingIfaces}
+                        onClick={async () => {
+                          setLoadingIfaces(true);
+                          try {
+                            const res = await onFetchNetworkInterfaces();
+                            if (res?.interfaces) setNetworkIfaces(res.interfaces);
+                            setIfacesLoaded(true);
+                          } finally {
+                            setLoadingIfaces(false);
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
+                </SettingRow>
                 <SettingRow
                   title={t("settings.advRefreshOnStartup")}
                   description={t("settings.advRefreshOnStartupDesc")}
@@ -2879,6 +2995,7 @@ export function SettingsPage({
                       loading={savingAdv}
                       onClick={async () => {
                         const validated = validateAdvancedSettingsDraft({
+                          outboundInterface: advOutboundInterface,
                           logMaxFileMBDraft: advLogMaxMB,
                           logMaxBackupsDraft: advLogBackups,
                           responseHeaderTimeoutSecDraft: advHeaderTimeout,
@@ -2903,6 +3020,7 @@ export function SettingsPage({
                             baseVersion: advBaseVersion,
                             baseValues: advBaseValues,
                             draftValues: {
+                              outboundInterface: validated.values.outboundInterface,
                               refreshOnStartup: advRefreshStartup,
                               refreshCloudflarePool: advRefreshCf,
                               customFeedUrls: validated.values.customFeedUrls,
@@ -2925,6 +3043,7 @@ export function SettingsPage({
                           if (result?.status === "conflict") {
                             setAdvBaseVersion(result.baseVersion);
                             setAdvBaseValues(result.baseValues);
+                            setAdvOutboundInterface(result.mergedDraft.outboundInterface);
                             setAdvRefreshStartup(result.mergedDraft.refreshOnStartup);
                             setAdvRefreshCf(result.mergedDraft.refreshCloudflarePool);
                             setAdvFeedUrlsText(result.mergedDraft.customFeedUrls.join("\n"));
@@ -2949,6 +3068,7 @@ export function SettingsPage({
                           } else if (result?.status === "saved") {
                             setAdvBaseVersion(result.version);
                             setAdvBaseValues(result.values);
+                            setAdvOutboundInterface(result.values.outboundInterface);
                             setAdvProxyListen(result.values.proxyListen);
                             setAdvProxyHttpListen(result.values.proxyHttpListen);
                             setAdvLoopbackIP(result.values.loopbackIP);

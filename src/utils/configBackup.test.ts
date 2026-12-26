@@ -180,4 +180,34 @@ describe("configBackup utilities", () => {
       ).ok,
     ).toBe(false);
   });
+
+  it("round-trips Phase-5 outboundInterface and customPresets and strips invalid outboundInterface", () => {
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    snap.config = { ...(snap.config ?? {}), outboundInterface: "Ethernet" };
+    const bundle = buildConfigBackupBundle({
+      snapshot: snap,
+      desktopPrefs: {
+        ...DEFAULT_DESKTOP_PREFERENCES,
+        customPresets: [{ id: "work-dev", name: "Work & Dev", groups: ["Developer", "AI"] }],
+      },
+      appVersion: "1.10.0",
+    });
+
+    expect(bundle.coreConfig.outboundInterface).toBe("Ethernet");
+    expect(bundle.desktopPrefs.customPresets).toEqual([
+      { id: "work-dev", name: "Work & Dev", groups: ["Developer", "AI"] },
+    ]);
+
+    const parsed = parseAndValidateConfigBackup(JSON.stringify(bundle));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.data.coreConfigPatch.outboundInterface).toBe("Ethernet");
+      expect(parsed.data.desktopPrefs?.customPresets).toEqual([
+        { id: "work-dev", name: "Work & Dev", groups: ["Developer", "AI"] },
+      ]);
+    }
+
+    const stripped = extractSafeCoreConfigPatch({ outboundInterface: "bad/iface" });
+    expect(stripped.outboundInterface).toBeUndefined();
+  });
 });

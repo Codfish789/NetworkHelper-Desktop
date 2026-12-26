@@ -28,26 +28,19 @@
 - **Linux（x64 與 ARM64）**：
   - 安裝 `.deb` 或 `.rpm` 套件即可自動註冊並啟動系統層級的 `systemd` 服務單元（`networkhelper-service.service`）。最終移除套件時會自動還原受管 Hosts、清理本機根憑證信任與迴環防火牆重新導向規則。
   - 亦可直接執行 `.AppImage`，以非特權的使用者 Sidecar 模式運作。
-- **macOS（Apple Silicon 與 Intel）**：開啟 `.dmg` 並將 `NetworkHelper Desktop.app` 拖放至 `/Applications`（預設以使用者 Sidecar 模式執行）。若要透過 `launchd` 啟用常駐 root 服務模式，請執行：
-  ```bash
-  sudo "/Applications/NetworkHelper Desktop.app/Contents/MacOS/networkhelper-service" install --allowed-uid "$(id -u)"
-  ```
-  若要在 macOS 上徹底解除安裝（停止 LaunchDaemon、還原 `/etc/hosts` 受管區塊、移除系統鑰匙圈中的本機根憑證並移除應用程式套件）：
-  ```bash
-  sudo ./scripts/uninstall-macos.sh          # 加上 --purge-data 可一併清除設定與狀態資料
-  ```
+- **macOS（Apple Silicon 與 Intel）**：執行 `.pkg` 安裝程式（自動安裝並註冊常駐 `launchd` 服務），或開啟 `.dmg` 拖放至 `/Applications`。徹底解除安裝請執行 `sudo ./scripts/uninstall-macos.sh`（加 `--purge-data` 一併清除資料）。
 
 ### 操作流程
 
 `NetworkHelper-Desktop` 提供精簡專注的 5 頁式桌面介面與首次啟動**新手引導精靈**（環境檢查、情境預設與零 MITM 模式選擇）：
 
 - **首頁**：切換運作模式、直接執行**開始 / 更新 / 停止**、檢視**目前對映**、透過**手動 Hosts 編輯器**編輯系統 Hosts 檔案，並可自**歷史備份**還原。
-- **規則**：管理可摺疊的內建與自訂規則群組（狀態篩選標籤、延遲／名稱排序、群組自動補全、受控 `*.domain` 萬用字元、單筆規則測速與模式／SNI／CDN／TLS 覆寫、規則重設），支援多格式匯入（**YAML/JSON 雲端規則包、Hosts 檔案、純網域清單、Clash/geosite 規則集**），以及遠端雲端規則訂閱（支援乾跑差異預覽與 SHA-256 / Ed25519 簽章驗證）。
-- **代理**：控制本機 SNI 防護代理（含原生 **`ech`** 與**零 MITM `passthrough`**）、本機迴環**正向 HTTP/SOCKS5 代理**、**額外迴環連接埠**與**封鎖本機 UDP/443 QUIC**；支援一鍵套用／移除 **Firefox 企業原則（`policies.json`）** 與 **Git CA 信任**，以及管理 **8 家內建 CDN + 自訂 CDN**。
-- **活動**：檢視**診斷**（含原生 **`ech`** 的 6 策略矩陣、**即時網域流量**、**延遲與速度趨勢圖**、**可展開測速明細**、環境健檢一鍵修復與 VPN/TUN 衝突偵測）、**稽核紀錄**、**工作清單**與**即時日誌**。
-- **設定**：設定排程任務、**本機 DNS 轉發器**（迴環 `:53` **自動接管系統 DNS**、一鍵還原與**私網域名直通**）、上游 DNS 解析器、探測與評分調校、警報與通知、備份還原以及**軟體與核心引擎一鍵熱更新**。
+- **規則**：管理可摺疊群組（支援自訂情境預設、狀態篩選、排序、精確／`*.domain`／中間萬用字元 `cdn-*.example.com`／RE2 `re:...` 比對、單筆覆寫）、多格式匯入與雲端訂閱。
+- **代理**：精簡呈現 SNI 代理（原生 **`ech`** 與**零 MITM `passthrough`**）與 HTTPS 根憑證，預設摺疊 **Firefox 原則與開發工具（Git / Node.js / Python / Cargo）一鍵 CA 信任**、**正向代理／額外連接埠／QUIC** 及 **8+ CDN**。
+- **活動**：檢視**診斷**（6 策略矩陣、即時網域流量、趨勢圖、可展開明細、健康與 VPN/TUN 健檢，預設摺疊次級工具）、**稽核**、**工作**與**即時日誌**。
+- **設定**：排程自動化、**實體網卡出站繫結**（`outboundInterface`）、**本機 DNS 自動接管系統 DNS 與私網直通**、可摺疊進階選項、設定備份還原（含自訂預設）及**軟體與核心引擎熱更新**（Win NSIS／macOS `.pkg`／Linux `.AppImage` 原子替換）。
 
-預設情況下，關閉主視窗會將應用程式隱藏至帶有即時狀態徽章（啟用中／警告／已停止）的系統匣，不會中止由系統服務監管的 `NetworkHelper-Core` 執行個體。支援應用內快捷鍵（`Ctrl/Cmd+Shift+S` 開始／停止、`Ctrl/Cmd+K` 跳至規則搜尋、`Ctrl/Cmd+Shift+D` 跳至網域診斷）。以 `--minimized` 參數啟動時會直接最小化至系統匣，最小化期間亦可接收更新或健康警告的原生桌面通知。應用程式會在啟動時自動檢查更新（可於設定中調整），偵測到新版本時會在左下角側邊欄顯示下載更新按鈕；手動檢查更新位於**設定 → 軟體更新**中。
+關閉視窗會最小化至極簡系統匣（狀態徽章 + `開啟`、`開始/更新`、`停止`、`模式 ▸`、`清除 DNS`、`結束`），並支援快捷鍵與原生系統通知。
 
 ## 從原始碼建置
 

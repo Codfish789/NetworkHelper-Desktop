@@ -423,12 +423,15 @@ export function isValidHostsDomain(raw: string): boolean {
 }
 
 /**
- * Auto-extracts a normalized lowercase hostname (or strict `*.example.com` wildcard)
+ * Auto-extracts a normalized lowercase hostname, glob pattern, or `re:<expr>` regex
  * when the user pastes a full URL (`https://github.com/foo/bar?x=1`) or `host:port/path`.
  */
 export function extractHostname(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
+  if (trimmed.length >= 3 && trimmed.slice(0, 3).toLowerCase() === "re:") {
+    return `re:${trimmed.slice(3).trim()}`;
+  }
   if (trimmed.startsWith("*.")) {
     const rest = trimmed.slice(2).split(/[/?#]/)[0]?.split(":")[0] ?? "";
     return `*.${rest.toLowerCase().replace(/\.+$/, "")}`;
@@ -452,10 +455,37 @@ export function extractHostname(raw: string): string {
     }
   }
   const withoutPort =
-    !trimmed.includes("::") && /^[^:]+:\d+$/.test(trimmed)
+    !trimmed.includes("::") && !trimmed.includes("*") && /^[^:]+:\d+$/.test(trimmed)
       ? trimmed.slice(0, trimmed.lastIndexOf(":"))
       : trimmed;
   return withoutPort.toLowerCase().replace(/\.+$/, "");
+}
+
+export function normalizeRuleDomainInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.length >= 3 && trimmed.slice(0, 3).toLowerCase() === "re:") {
+    return `re:${trimmed.slice(3).trim()}`;
+  }
+  return trimmed.toLowerCase().replace(/\.$/, "");
+}
+
+export const MAX_OUTBOUND_INTERFACE_LEN = 64;
+
+/**
+ * Validates an optional outbound network interface name aligned with Core's
+ * `netguard.ValidateOutboundInterfaceName`: empty = OS default routing;
+ * non-empty max 64 chars, no control chars, `/`, or `\`.
+ */
+export function isValidOutboundInterface(raw: string): boolean {
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f || raw[i] === "/" || raw[i] === "\\") {
+      return false;
+    }
+  }
+  const trimmed = raw.trim();
+  return trimmed.length <= MAX_OUTBOUND_INTERFACE_LEN;
 }
 
 function isLegacyNumericIPv4Label(lbl: string): boolean {
@@ -498,20 +528,67 @@ export function isValidExactRuleDomain(raw: string): boolean {
   return true;
 }
 
+const REGEX_CANARY_DOMAINS = [
+  "unrelated-canary-1.invalid",
+  "example.org",
+  "a.b",
+] as const;
+
 /**
- * Returns true for a valid rule domain pattern aligned with Core's `catalog.ValidateDomain`:
- * either an exact public hostname (`example.com`) or a strictly controlled wildcard
- * (`*.example.com`), forbidding bare `*`, `*.com`, `**`, and mid-string `*`.
+ * Returns true for a valid rule domain pattern aligned with Core Phase 5 (`netguard.ValidateRuleDomainPattern`):
+ * - Exact public RFC 1035 domain (`example.com`)
+ * - Prefix wildcard (`*.example.com`)
+ * - Mid-label glob (`cdn-*.example.com`, `s*.steamstatic.com` — `[a-z0-9.*-]`, <=253 chars,
+ *   1..3 `*`, no `**`, concrete >=2-label public tail suffix)
+ * - Controlled regex (`re:<expr>` — <=128 chars, valid regex, rejects catch-alls matching all 3 canaries)
  */
 export function isValidRuleDomain(raw: string): boolean {
-  const d = raw.trim().toLowerCase().replace(/\.$/, "");
-  if (!d || d.length > 253) return false;
-  if (d.includes("*")) {
-    const starCount = (d.match(/\*/g) ?? []).length;
-    if (starCount !== 1 || !d.startsWith("*.")) return false;
-    return isValidExactRuleDomain(d.slice(2));
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
   }
-  return isValidExactRuleDomain(d);
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+
+  // 1. Controlled regex ("re:<expr>")
+  if (trimmed.length >= 3 && trimmed.slice(0, 3).toLowerCase() === "re:") {
+    const expr = trimmed.slice(3).trim();
+    if (!expr || expr.length > 128) return false;
+    let re: RegExp;
+    try {
+      re = new RegExp(expr, "i");
+    } catch {
+      return false;
+    }
+    const matchedAll = REGEX_CANARY_DOMAINS.every((canary) => re.test(canary));
+    return !matchedAll;
+  }
+
+  // 2. Exact domain or wildcard/glob pattern
+  const d = trimmed.toLowerCase().replace(/\.$/, "");
+  if (!d || d.length > 253) return false;
+  if (!d.includes("*")) {
+    return isValidExactRuleDomain(d);
+  }
+
+  if (!/^[a-z0-9.*-]+$/.test(d)) return false;
+  if (d.includes("**") || d.startsWith(".") || d.endsWith(".") || d.includes("..")) {
+    return false;
+  }
+  const starCount = (d.match(/\*/g) ?? []).length;
+  if (starCount < 1 || starCount > 3) return false;
+
+  const labels = d.split(".");
+  let lastWildIdx = -1;
+  for (let i = 0; i < labels.length; i++) {
+    const lbl = labels[i];
+    if (lbl.length === 0 || lbl.length > 63) return false;
+    if (lbl.startsWith("-") || lbl.endsWith("-")) return false;
+    if (lbl.includes("*")) lastWildIdx = i;
+  }
+  const tailLabels = labels.slice(lastWildIdx + 1);
+  if (tailLabels.length < 2) return false;
+  return isValidExactRuleDomain(tailLabels.join("."));
 }
 
 /**
@@ -845,6 +922,7 @@ export type AdvancedValidationErrorKey =
   | "settings.validationProxyHttpListen"
   | "settings.validationProxyListenCollision"
   | "settings.validationLoopbackIP"
+  | "settings.validationOutboundInterface"
   | "settings.validationDnsServerListen"
   | "settings.validationDnsSystemPort53"
   | "settings.validationDnsPrivateDomainsLimit"
@@ -858,6 +936,7 @@ export function validateAdvancedSettingsDraft(input: {
   proxyListen?: string;
   proxyHttpListen?: string;
   loopbackIP?: string;
+  outboundInterface?: string;
   dnsServerEnabled: boolean;
   dnsServerListen: string;
   dnsAutoConfigureSystemDns?: boolean;
@@ -872,6 +951,7 @@ export function validateAdvancedSettingsDraft(input: {
     proxyListen: string;
     proxyHttpListen: string;
     loopbackIP: string;
+    outboundInterface: string;
     dnsServerListen: string;
     dnsAutoConfigureSystemDns: boolean;
     dnsAllowPrivateForward: boolean;
@@ -919,6 +999,11 @@ export function validateAdvancedSettingsDraft(input: {
   if (!isValidLoopbackIP(loopbackIP)) {
     return { ok: false, errorKey: "settings.validationLoopbackIP" };
   }
+  const rawOutboundInterface = input.outboundInterface ?? "";
+  if (!isValidOutboundInterface(rawOutboundInterface)) {
+    return { ok: false, errorKey: "settings.validationOutboundInterface" };
+  }
+  const outboundInterface = rawOutboundInterface.trim();
   const dnsServerListen = input.dnsServerListen.trim();
   if (input.dnsServerEnabled) {
     if (!isValidLoopbackListen(dnsServerListen)) {
@@ -971,6 +1056,7 @@ export function validateAdvancedSettingsDraft(input: {
       proxyListen,
       proxyHttpListen,
       loopbackIP,
+      outboundInterface,
       dnsServerListen: normalizedDnsListen,
       dnsAutoConfigureSystemDns,
       dnsAllowPrivateForward,

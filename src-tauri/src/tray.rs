@@ -4,7 +4,7 @@ use crate::service_bridge::ServiceBridge;
 use reqwest::Method;
 use std::sync::{OnceLock, RwLock};
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
@@ -165,18 +165,102 @@ fn tray_state() -> &'static RwLock<TrayStatusState> {
     STATE.get_or_init(|| RwLock::new(TrayStatusState::default()))
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrayMenuDescriptor {
+    Item {
+        id: &'static str,
+        label: String,
+        enabled: bool,
+    },
+    Submenu {
+        id: &'static str,
+        label: String,
+        items: Vec<(&'static str, String, bool)>,
+    },
+    Separator,
+}
+
+#[cfg(test)]
+fn describe_tray_menu(state: &TrayStatusState) -> Vec<TrayMenuDescriptor> {
+    let s = state.locale.tray_strings();
+    let status_text = state
+        .locale
+        .format_tray_status(state.active, state.entry_count);
+    let primary_label = state
+        .locale
+        .format_tray_primary_action(state.active, state.entry_count);
+    vec![
+        TrayMenuDescriptor::Item {
+            id: "status",
+            label: status_text,
+            enabled: false,
+        },
+        TrayMenuDescriptor::Separator,
+        TrayMenuDescriptor::Item {
+            id: "open",
+            label: s.open.to_string(),
+            enabled: true,
+        },
+        TrayMenuDescriptor::Item {
+            id: "optimize",
+            label: primary_label.to_string(),
+            enabled: true,
+        },
+        TrayMenuDescriptor::Item {
+            id: "restore",
+            label: s.stop.to_string(),
+            enabled: true,
+        },
+        TrayMenuDescriptor::Submenu {
+            id: "mode_menu",
+            label: s.mode_menu.to_string(),
+            items: vec![
+                (
+                    "mode_hosts",
+                    s.mode_hosts.to_string(),
+                    state.effective_mode == "hosts_optimize",
+                ),
+                (
+                    "mode_sni",
+                    s.mode_sni.to_string(),
+                    state.effective_mode == "sni_guard",
+                ),
+                (
+                    "mode_combined",
+                    s.mode_combined.to_string(),
+                    state.effective_mode == "combined",
+                ),
+            ],
+        },
+        TrayMenuDescriptor::Item {
+            id: "flush_dns",
+            label: s.flush_dns.to_string(),
+            enabled: true,
+        },
+        TrayMenuDescriptor::Separator,
+        TrayMenuDescriptor::Item {
+            id: "quit",
+            label: s.quit.to_string(),
+            enabled: true,
+        },
+    ]
+}
+
 fn build_tray_menu(app: &AppHandle, state: &TrayStatusState) -> tauri::Result<Menu<tauri::Wry>> {
     let s = state.locale.tray_strings();
     let status_text = state
         .locale
         .format_tray_status(state.active, state.entry_count);
+    let primary_label = state
+        .locale
+        .format_tray_primary_action(state.active, state.entry_count);
+
     let status = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
-    let show = MenuItem::with_id(app, "open", s.open, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let optimize = MenuItem::with_id(app, "optimize", s.optimize, true, None::<&str>)?;
-    let restore = MenuItem::with_id(app, "restore", s.restore, true, None::<&str>)?;
-    let flush_dns = MenuItem::with_id(app, "flush_dns", s.flush_dns, true, None::<&str>)?;
-    let sep2 = PredefinedMenuItem::separator(app)?;
+    let show = MenuItem::with_id(app, "open", s.open, true, None::<&str>)?;
+    let optimize = MenuItem::with_id(app, "optimize", primary_label, true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, "restore", s.stop, true, None::<&str>)?;
     let mode_hosts = CheckMenuItem::with_id(
         app,
         "mode_hosts",
@@ -201,26 +285,28 @@ fn build_tray_menu(app: &AppHandle, state: &TrayStatusState) -> tauri::Result<Me
         state.effective_mode == "combined",
         None::<&str>,
     )?;
-    let sep3 = PredefinedMenuItem::separator(app)?;
-    let check_updates =
-        MenuItem::with_id(app, "check_updates", s.check_updates, true, None::<&str>)?;
+    let mode_submenu = Submenu::with_id_and_items(
+        app,
+        "mode_menu",
+        s.mode_menu,
+        true,
+        &[&mode_hosts, &mode_sni, &mode_combined],
+    )?;
+    let flush_dns = MenuItem::with_id(app, "flush_dns", s.flush_dns, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", s.quit, true, None::<&str>)?;
 
     Menu::with_items(
         app,
         &[
             &status,
-            &show,
             &sep1,
+            &show,
             &optimize,
-            &restore,
+            &stop,
+            &mode_submenu,
             &flush_dns,
             &sep2,
-            &mode_hosts,
-            &mode_sni,
-            &mode_combined,
-            &sep3,
-            &check_updates,
             &quit,
         ],
     )
@@ -232,7 +318,7 @@ fn apply_tray_state(app: &AppHandle, state: &TrayStatusState) -> Result<(), Stri
         tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
         let tooltip = state
             .locale
-            .format_tray_status(state.active, state.entry_count);
+            .format_tray_tooltip(state.active, state.entry_count);
         let _ = tray.set_tooltip(Some(tooltip));
         if let Some(icon) = build_badged_tray_icon(app, state.badge_status()) {
             let _ = tray.set_icon(Some(icon));
@@ -316,7 +402,7 @@ pub fn reset_tray_tooltip(app: &AppHandle, locale: Locale) {
     };
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
         let _ = tray.set_tooltip(Some(
-            locale.format_tray_status(snap.active, snap.entry_count),
+            locale.format_tray_tooltip(snap.active, snap.entry_count),
         ));
         if let Some(icon) = build_badged_tray_icon(app, snap.badge_status()) {
             let _ = tray.set_icon(Some(icon));
@@ -485,12 +571,11 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
         guard.locale = Locale::detect_system();
         guard.clone()
     };
-    let s = initial_state.locale.tray_strings();
     let menu = build_tray_menu(app, &initial_state)?;
 
     let mut builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
         .menu(&menu)
-        .tooltip(s.status_idle);
+        .tooltip(initial_state.locale.format_tray_tooltip(false, 0));
 
     if let Some(icon) = build_badged_tray_icon(app, initial_state.badge_status()) {
         builder = builder.icon(icon);
@@ -724,10 +809,6 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                     }
                 });
             }
-            "check_updates" => {
-                focus_main_window(app);
-                let _ = app.emit("tray-check-updates", serde_json::json!({}));
-            }
             "quit" => {
                 // Honor persistCore preference: leave persistent Core running or stop session sidecar cleanly.
                 let app_handle = app.clone();
@@ -770,10 +851,119 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        base_tray_icon_rgba, composite_status_dot, extract_apply_outcome_issue,
+        base_tray_icon_rgba, composite_status_dot, describe_tray_menu, extract_apply_outcome_issue,
         snapshot_is_passthrough_sni, snapshot_requires_ca_trust,
-        snapshot_requires_ca_trust_for_sni, TrayBadgeStatus, TrayStatusState,
+        snapshot_requires_ca_trust_for_sni, TrayBadgeStatus, TrayMenuDescriptor, TrayStatusState,
     };
+    use crate::i18n::Locale;
+
+    #[test]
+    fn concise_tray_menu_layout_uses_mode_submenu_and_dynamic_start_update() {
+        let idle = TrayStatusState {
+            locale: Locale::ZhCN,
+            active: false,
+            warning: false,
+            entry_count: 0,
+            effective_mode: "combined".into(),
+        };
+        let idle_items = describe_tray_menu(&idle);
+        assert_eq!(idle_items.len(), 9); // 1 header + 2 separators + 6 actions/submenu
+        assert_eq!(
+            idle_items[0],
+            TrayMenuDescriptor::Item {
+                id: "status",
+                label: "未启用".into(),
+                enabled: false,
+            }
+        );
+        assert_eq!(idle_items[1], TrayMenuDescriptor::Separator);
+        assert_eq!(
+            idle_items[2],
+            TrayMenuDescriptor::Item {
+                id: "open",
+                label: "打开".into(),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            idle_items[3],
+            TrayMenuDescriptor::Item {
+                id: "optimize",
+                label: "开始".into(),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            idle_items[4],
+            TrayMenuDescriptor::Item {
+                id: "restore",
+                label: "停止".into(),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            idle_items[5],
+            TrayMenuDescriptor::Submenu {
+                id: "mode_menu",
+                label: "模式".into(),
+                items: vec![
+                    ("mode_hosts", "Hosts".into(), false),
+                    ("mode_sni", "SNI".into(), false),
+                    ("mode_combined", "组合".into(), true),
+                ],
+            }
+        );
+        assert_eq!(
+            idle_items[6],
+            TrayMenuDescriptor::Item {
+                id: "flush_dns",
+                label: "刷新 DNS".into(),
+                enabled: true,
+            }
+        );
+        assert_eq!(idle_items[7], TrayMenuDescriptor::Separator);
+        assert_eq!(
+            idle_items[8],
+            TrayMenuDescriptor::Item {
+                id: "quit",
+                label: "退出".into(),
+                enabled: true,
+            }
+        );
+
+        // Active state switches status header to "Active (83)" and Start -> Update, with no Check for Updates item.
+        let active = TrayStatusState {
+            locale: Locale::EnUS,
+            active: true,
+            warning: false,
+            entry_count: 83,
+            effective_mode: "sni_guard".into(),
+        };
+        let active_items = describe_tray_menu(&active);
+        assert_eq!(
+            active_items[0],
+            TrayMenuDescriptor::Item {
+                id: "status",
+                label: "Active (83)".into(),
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            active_items[3],
+            TrayMenuDescriptor::Item {
+                id: "optimize",
+                label: "Update".into(),
+                enabled: true,
+            }
+        );
+        assert!(active_items.iter().all(|item| !matches!(
+            item,
+            TrayMenuDescriptor::Item {
+                id: "check_updates",
+                ..
+            }
+        )));
+    }
 
     #[test]
     fn composite_status_dot_paints_distinct_active_warning_and_stopped_badges() {

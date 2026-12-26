@@ -5,6 +5,7 @@ import type {
   HostsBackupInfo,
   HostsRawDocument,
   LogEntry,
+  NetworkInterfacesResponse,
   ResolverNodeResult,
 } from "../types/api";
 
@@ -58,6 +59,7 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
   eventCursor: 42,
   config: {
     schemaVersion: 2,
+    outboundInterface: "",
     proxy: {
       sniMode: "auto",
       listen: "127.0.0.1:443",
@@ -786,4 +788,34 @@ export const DEMO_DESKTOP_LOGS: DesktopLogsSnapshot = {
       fields: { durationMs: 145 },
     },
   ],
+};
+
+export const DEMO_NETWORK_INTERFACES: NetworkInterfacesResponse = {
+  interfaces: [
+    {
+      name: "Ethernet",
+      index: 1,
+      ipv4: ["192.168.1.42"],
+      ipv6: [],
+      up: true,
+      virtual: false,
+    },
+    {
+      name: "Wi-Fi",
+      index: 2,
+      ipv4: ["192.168.1.88"],
+      ipv6: ["240e:3b4:1200::88"],
+      up: true,
+      virtual: false,
+    },
+    {
+      name: "Meta",
+      index: 3,
+      ipv4: ["198.18.0.1"],
+      ipv6: [],
+      up: true,
+      virtual: true,
+    },
+  ],
+  configured: "",
 };

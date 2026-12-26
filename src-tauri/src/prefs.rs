@@ -17,6 +17,11 @@ use std::path::{Component, Path, PathBuf};
 pub const PREFS_FILE_NAME: &str = "desktop-prefs.json";
 const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
 pub const MAX_EXPORT_TEXT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CUSTOM_PRESETS: usize = 16;
+pub const MAX_CUSTOM_PRESET_NAME_CHARS: usize = 32;
+const MAX_CUSTOM_PRESET_ID_LEN: usize = 48;
+const MAX_CUSTOM_PRESET_GROUPS: usize = 64;
+const MAX_CUSTOM_PRESET_GROUP_CHARS: usize = 64;
 
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -32,6 +37,99 @@ fn default_true() -> bool {
 
 fn default_log_level() -> String {
     "info".to_string()
+}
+
+/// User-saved scenario preset mapping a custom label to a set of rule group names.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScenarioPreset {
+    pub id: String,
+    pub name: String,
+    pub groups: Vec<String>,
+}
+
+/// Sanitizes and bounds user-defined scenario presets (cap 16, name max 32 chars, clean ASCII IDs, non-empty groups).
+pub fn sanitize_custom_presets(raw: &[CustomScenarioPreset]) -> Vec<CustomScenarioPreset> {
+    let mut out = Vec::with_capacity(raw.len().min(MAX_CUSTOM_PRESETS));
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for (idx, item) in raw.iter().enumerate() {
+        if out.len() >= MAX_CUSTOM_PRESETS {
+            break;
+        }
+        let clean_name: String = item
+            .name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(MAX_CUSTOM_PRESET_NAME_CHARS)
+            .collect();
+        if clean_name.is_empty() {
+            continue;
+        }
+
+        let mut clean_groups = Vec::new();
+        let mut seen_groups = std::collections::HashSet::new();
+        for g in &item.groups {
+            if clean_groups.len() >= MAX_CUSTOM_PRESET_GROUPS {
+                break;
+            }
+            let cg: String = g
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(MAX_CUSTOM_PRESET_GROUP_CHARS)
+                .collect();
+            if !cg.is_empty() && seen_groups.insert(cg.clone()) {
+                clean_groups.push(cg);
+            }
+        }
+        if clean_groups.is_empty() {
+            continue;
+        }
+
+        let base_id: String = item
+            .id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(MAX_CUSTOM_PRESET_ID_LEN)
+            .collect();
+        let mut clean_id = if base_id.is_empty() {
+            format!("preset-{}", idx + 1)
+        } else {
+            base_id
+        };
+        if !seen_ids.insert(clean_id.clone()) {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!(
+                    "{}-{}",
+                    clean_id
+                        .chars()
+                        .take(MAX_CUSTOM_PRESET_ID_LEN.saturating_sub(4))
+                        .collect::<String>(),
+                    suffix
+                );
+                if seen_ids.insert(candidate.clone()) {
+                    clean_id = candidate;
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+
+        out.push(CustomScenarioPreset {
+            id: clean_id,
+            name: clean_name,
+            groups: clean_groups,
+        });
+    }
+    out
 }
 
 /// Persistent desktop shell preferences stored in `desktop-prefs.json`.
@@ -54,6 +152,8 @@ pub struct DesktopPreferences {
     pub onboarding_completed: bool,
     #[serde(default = "default_true")]
     pub desktop_notifications: bool,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomScenarioPreset>,
 }
 
 impl Default for DesktopPreferences {
@@ -67,6 +167,7 @@ impl Default for DesktopPreferences {
             log_level: default_log_level(),
             onboarding_completed: false,
             desktop_notifications: true,
+            custom_presets: Vec::new(),
         }
     }
 }
@@ -304,6 +405,7 @@ pub fn load_preferences_from(dir: &Path) -> DesktopPreferences {
     prefs.log_level = normalize_log_level(&prefs.log_level)
         .unwrap_or("info")
         .to_string();
+    prefs.custom_presets = sanitize_custom_presets(&prefs.custom_presets);
     prefs
 }
 
@@ -321,6 +423,7 @@ pub fn save_preferences_to(
 ) -> Result<DesktopPreferences, String> {
     let mut normalized = prefs.clone();
     normalized.log_level = normalize_log_level(&prefs.log_level)?.to_string();
+    normalized.custom_presets = sanitize_custom_presets(&prefs.custom_presets);
     ensure_prefs_dir(dir)?;
     let path = dir.join(PREFS_FILE_NAME);
     let json = serde_json::to_string_pretty(&normalized)
@@ -983,9 +1086,15 @@ mod tests {
             log_level: "DEBUG".into(),
             onboarding_completed: true,
             desktop_notifications: false,
+            custom_presets: vec![CustomScenarioPreset {
+                id: "my-work".into(),
+                name: "Work Stack".into(),
+                groups: vec!["Developer".into(), "AI".into()],
+            }],
         };
         let saved = save_preferences_to(&dir, &custom).expect("save prefs");
         assert_eq!(saved.log_level, "debug");
+        assert_eq!(saved.custom_presets.len(), 1);
         assert_eq!(load_preferences_from(&dir), saved);
 
         let invalid = DesktopPreferences {
@@ -995,6 +1104,52 @@ mod tests {
         assert!(save_preferences_to(&dir, &invalid).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_custom_presets_enforces_cap_name_length_id_sanitization_and_dedup() {
+        let mut raw = Vec::new();
+        for i in 0..20 {
+            raw.push(CustomScenarioPreset {
+                id: if i == 0 {
+                    "../bad id!!".into()
+                } else {
+                    "dup-id".into()
+                },
+                name: if i == 0 {
+                    format!("  {}  ", "A".repeat(45))
+                } else {
+                    format!("Preset\x07 {}", i)
+                },
+                groups: vec!["Dev".into(), "Dev".into(), "  ".into(), "AI\n".into()],
+            });
+        }
+        // Empty name and empty groups should be dropped cleanly
+        let filtered = sanitize_custom_presets(&[
+            CustomScenarioPreset {
+                id: "empty-name".into(),
+                name: "   \n\t ".into(),
+                groups: vec!["Dev".into()],
+            },
+            CustomScenarioPreset {
+                id: "empty-groups".into(),
+                name: "Valid".into(),
+                groups: vec!["   ".into()],
+            },
+        ]);
+        assert!(filtered.is_empty());
+
+        let cleaned = sanitize_custom_presets(&raw);
+        assert_eq!(cleaned.len(), MAX_CUSTOM_PRESETS);
+        assert_eq!(cleaned[0].id, "badid");
+        assert_eq!(
+            cleaned[0].name.chars().count(),
+            MAX_CUSTOM_PRESET_NAME_CHARS
+        );
+        assert_eq!(cleaned[0].groups, vec!["Dev", "AI"]);
+        assert_eq!(cleaned[1].id, "dup-id");
+        assert_eq!(cleaned[2].id, "dup-id-2");
+        assert_eq!(cleaned[1].name, "Preset 1");
     }
 
     #[test]

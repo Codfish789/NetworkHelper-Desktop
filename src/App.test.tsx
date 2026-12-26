@@ -154,7 +154,10 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    expect(screen.getByText("CDN Edge IPs")).toBeInTheDocument();
+    // CDN Edge IPs starts collapsed by default to keep Proxy clean
+    const cdnToggle = screen.getByRole("button", { name: /CDN Edge IPs/i });
+    expect(cdnToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(cdnToggle);
     expect(screen.getByText("Cloudflare Edge IP")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Refresh Public Lists" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Refresh Cloudflare" })).toBeInTheDocument();
@@ -687,15 +690,13 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Bottom-left sidebar shows version without any manual Check for Updates or Download button when no update is available
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.10.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.11.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
     // Manual Check for Updates lives inside Settings -> Software Updates
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(
-      screen.getByText("Automatically checks for updates on every startup"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Auto-checks on startup")).toBeInTheDocument();
     expect(
       screen.getByRole("switch", { name: "Check for updates on startup" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -1106,7 +1107,7 @@ describe("NetworkHelper Desktop UI", () => {
     // Proxy page renders PowerShell env snippets for the Windows demo CA path
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     expect(screen.getByText(/\$env:NODE_EXTRA_CA_CERTS = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:REQUESTS_CA_BUNDLE = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:SSL_CERT_FILE = "/)).toBeInTheDocument();
@@ -1116,11 +1117,11 @@ describe("NetworkHelper Desktop UI", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    // 1. Proxy: switch to Zero-MITM passthrough — shows banner and unblocks CA removal even while SNI Guard is on
+    // 1. Proxy: switch to Zero-MITM passthrough — shows compact caption and unblocks CA removal even while SNI Guard is on
     await user.click(screen.getByRole("button", { name: "Proxy" }));
     await user.click(screen.getByRole("tab", { name: "Zero-MITM" }));
     expect(
-      await screen.findByText(/Zero-MITM passthrough is active/i),
+      await screen.findByText(/Zero-MITM passthrough active/i),
     ).toBeInTheDocument();
     const removeCaBtn = screen.getByRole("button", { name: "Remove" });
     expect(removeCaBtn).toBeEnabled();
@@ -1254,6 +1255,7 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
 
     // All 8 built-in CDN providers appear
     const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
@@ -1279,7 +1281,8 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(addButtons[addButtons.length - 1]);
     expect(await within(providerTabs).findByRole("tab", { name: /my-edge/i })).toBeInTheDocument();
 
-    // Forward HTTP/SOCKS5 Proxy rejects non-loopback address and saves valid loopback + extra ports + QUIC toggle
+    // Forward HTTP/SOCKS5 Proxy starts collapsed, then rejects non-loopback address and saves valid loopback + extra ports + QUIC toggle
+    await user.click(screen.getByRole("button", { name: /Forward Proxy, Ports & QUIC/i }));
     const forwardInput = screen.getByLabelText("Forward HTTP/SOCKS5 listen (loopback)");
     await user.clear(forwardInput);
     await user.type(forwardInput, "0.0.0.0:7890");
@@ -1296,7 +1299,7 @@ describe("NetworkHelper Desktop UI", () => {
     expect(await screen.findByText(/HTTP_PROXY.*127\.0\.0\.1:7890/)).toBeInTheDocument();
 
     // CA runtime hints show Docker + Firefox Enterprise Policy fetched from Core/Demo
-    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     expect(await screen.findByText("Firefox Enterprise Policy (policies.json)")).toBeInTheDocument();
     expect((await screen.findAllByText(/ImportEnterpriseRoots/)).length).toBeGreaterThanOrEqual(2);
     expect(screen.getByText(/docker run -v/)).toBeInTheDocument();
@@ -1466,20 +1469,20 @@ describe("NetworkHelper Desktop UI", () => {
     ).toContain("ech");
     await user.keyboard("{Escape}");
 
-    // 2. Proxy -> ECH strategy selector + banner + Runtime CA hints (Firefox Policy & Git CA Trust)
+    // 2. Proxy -> ECH strategy selector + compact caption + Dev Tools & Browser CA Trust (Firefox Policy & Git CA Trust)
     await user.click(screen.getByRole("button", { name: "Proxy" }));
     await user.click(screen.getByRole("tab", { name: "ECH" }));
-    expect(await screen.findByText(/Native TLS 1\.3 ECH \(RFC 9460\) is active/i)).toBeInTheDocument();
+    expect(await screen.findByText(/TLS 1\.3 ECH \(RFC 9460\) active/i)).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     await user.click(await screen.findByRole("button", { name: "Install Firefox Policy" }));
     expect(await screen.findByText(/Restart Firefox to apply/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Remove Firefox Policy" })).toBeInTheDocument();
 
-    await user.click(await screen.findByRole("button", { name: "Configure Git CA Trust" }));
-    expect(await screen.findByText("Configured (Windows SChannel)")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Remove Git CA Trust" }));
-    expect(await screen.findByText("Not Configured")).toBeInTheDocument();
+    await user.click(await screen.findByRole("button", { name: "Configure Git" }));
+    expect(await screen.findByText("SChannel")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove Git" }));
+    expect((await screen.findAllByText("Not set")).length).toBeGreaterThanOrEqual(1);
 
     // 3. Settings -> Advanced Settings -> Local DNS System Auto-Switch & Private/LAN Forwarding
     await user.click(screen.getByRole("button", { name: "Settings" }));
@@ -1493,6 +1496,98 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByLabelText(/Private\/LAN domain suffixes/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Restore System DNS" }));
     expect(await screen.findByText(/Original system DNS restored/i)).toBeInTheDocument();
+
+    expect(document.body.textContent).not.toMatch(
+      /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
+    );
+  });
+
+  it("supports Phase-5 features: Outbound Interface dropdown, glob/regex rules, Custom Scenario Presets, DevTools CA Trust (Node/Python/Cargo + Git), and default-collapsed decluttered panels", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Invariant: zero Preview Changes button on Home
+    expect(screen.queryByRole("button", { name: /Preview Changes/i })).not.toBeInTheDocument();
+
+    // 1. Rules: Flexible glob + regex validation in Rule Editor & Custom Scenario Presets (save/apply/delete)
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    const ruleDialog = screen.getByRole("dialog");
+    await user.type(within(ruleDialog).getByLabelText("Rule ID"), "glob-regex-rule");
+    await user.type(within(ruleDialog).getByLabelText("Display Name"), "Glob Regex Rule");
+    await user.type(within(ruleDialog).getByLabelText(/Domains/i), "re:.*");
+    await user.click(within(ruleDialog).getByRole("button", { name: "Save" }));
+    expect(within(ruleDialog).getByRole("alert")).toHaveTextContent(/Invalid pattern/i);
+
+    await user.clear(within(ruleDialog).getByLabelText(/Domains/i));
+    fireEvent.change(within(ruleDialog).getByLabelText(/Domains/i), {
+      target: { value: "cdn-*.example.com\nre:^edge-[0-9]+\\.example\\.com$" },
+    });
+    await user.click(within(ruleDialog).getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Rule saved")).toBeInTheDocument();
+
+    // Save Custom Scenario Preset, click it to apply, then delete it
+    await user.click(screen.getByRole("button", { name: "Save Preset" }));
+    const presetDialog = screen.getByRole("dialog");
+    await user.type(within(presetDialog).getByLabelText("Preset Name"), "Work Stack");
+    await user.click(within(presetDialog).getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Preset saved")).toBeInTheDocument();
+    const customPresetBtn = screen.getByRole("button", { name: "Presets: Work Stack" });
+    expect(customPresetBtn).toBeInTheDocument();
+    await user.click(customPresetBtn);
+    await user.click(screen.getByRole("button", { name: "Delete preset Work Stack" }));
+    expect(await screen.findByText("Preset deleted")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Presets: Work Stack" })).not.toBeInTheDocument();
+
+    // 2. Proxy: secondary cards default-collapsed; unified Dev Tools CA Trust grid configures Node.js / Python / Cargo
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    expect(screen.getByRole("button", { name: /Forward Proxy, Ports & QUIC/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: /CDN Edge IPs/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    const caToolsToggle = screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i });
+    expect(caToolsToggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(caToolsToggle);
+
+    expect(await screen.findByText("Dev Tools CA Trust")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Configure Node.js" }));
+    expect(await screen.findByText("Node.js CA trust configured")).toBeInTheDocument();
+    expect(screen.getByText(/Open a new terminal/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Remove Node.js" }));
+    expect(await screen.findByText("Node.js CA trust removed")).toBeInTheDocument();
+
+    // 3. Activity -> Diagnostics: secondary tools start collapsed by default
+    await user.click(screen.getByRole("button", { name: "Activity" }));
+    expect(screen.getByRole("button", { name: /DNS Lookup/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: /Proxy Upstreams & SNI Cache/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.getByRole("button", { name: /Maintenance & Recovery/i })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+
+    // 4. Settings -> Advanced Settings -> Outbound Interface dropdown with physical & tagged virtual adapters
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    const ifaceSelect = (await screen.findByLabelText("Outbound Interface")) as HTMLSelectElement;
+    await vi.waitFor(() => {
+      const labels = Array.from(ifaceSelect.options).map((o) => o.textContent ?? "");
+      expect(labels.some((l) => l.includes("Ethernet"))).toBe(true);
+      expect(labels.some((l) => l.includes("Meta") && l.includes("Virtual / VPN"))).toBe(true);
+    });
+    await user.selectOptions(ifaceSelect, "Ethernet");
+    const saveBtns = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveBtns[saveBtns.length - 1]);
+    expect(await screen.findByText("Settings saved")).toBeInTheDocument();
 
     expect(document.body.textContent).not.toMatch(
       /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,

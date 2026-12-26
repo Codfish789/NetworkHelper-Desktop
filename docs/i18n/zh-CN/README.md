@@ -29,11 +29,8 @@
 - **Linux（x64 与 ARM64）**：
   - 安装 `.deb` 或 `.rpm` 软件包，即可自动注册并启动系统级 `systemd` 服务单元（`networkhelper-service.service`）。最终卸载软件包时会自动还原受管 Hosts、清理本地根证书信任锚点与回环防火墙重定向规则。
   - 也可直接运行 `.AppImage`，以非特权用户侧车模式启动。
-- **macOS（Apple Silicon 与 Intel）**：打开 `.dmg` 并将 `NetworkHelper Desktop.app` 拖入 `/Applications`（默认以用户侧车模式运行）。如需通过 `launchd` 启用持久化 root 服务模式，可执行：
-  ```bash
-  sudo "/Applications/NetworkHelper Desktop.app/Contents/MacOS/networkhelper-service" install --allowed-uid "$(id -u)"
-  ```
-  如需在 macOS 上干净卸载（停止 LaunchDaemon、还原 `/etc/hosts` 受管区块、移除系统钥匙串中的本地根证书并删除应用包）：
+- **macOS（Apple Silicon 与 Intel）**：运行官方 `.pkg` 安装程序（自动安装 `NetworkHelper Desktop.app` 并注册常驻 `launchd` 服务），或打开 `.dmg` 拖入 `/Applications`（默认以用户模式运行，也可手动执行 `sudo "/Applications/NetworkHelper Desktop.app/Contents/MacOS/networkhelper-service" install --allowed-uid "$(id -u)"`）。
+  如需在 macOS 上干净卸载（停止 LaunchDaemon、还原 `/etc/hosts` 与系统 DNS、移除本地根证书并删除应用包）：
   ```bash
   sudo ./scripts/uninstall-macos.sh          # 追加 --purge-data 可一并清理配置与状态目录
   ```
@@ -43,12 +40,12 @@
 `NetworkHelper-Desktop` 提供简洁专注的 5 页面桌面界面及首次运行**新手引导向导**（环境体检、使用场景预设、零 MITM 模式选择）：
 
 - **首页**：切换运行模式，直接触发**开始 / 更新 / 停止**，查看**当前映射**，在**手动 Hosts 编辑器**中编辑系统 Hosts 文件，并可从**历史备份**中一键还原。
-- **规则**：管理可折叠的内置与自定义规则分组（支持状态筛选标签、延迟/名称排序、分组自动补全、受控 `*.domain` 通配符、单条规则测速及模式/SNI/CDN/TLS 独立覆盖、规则重置），支持多格式批量导入（**YAML/JSON 云规则包、Hosts 文件、纯域名列表、Clash/geosite 规则集**），以及远程云端规则订阅（支持演练差异预览与 SHA-256 / Ed25519 签名校验）。
-- **代理**：控制本地 SNI 防护代理（含原生 **TLS 1.3 `ech`** 与**零 MITM `passthrough`**），配置仅限本机回环的**正向 HTTP/SOCKS5 代理**、**额外回环端口**与**拦截本地 UDP/443 QUIC**，管理 HTTPS 根证书与合并证书包，支持一键写入/移除 **Firefox 企业策略（`policies.json`）** 与一键配置/移除 **Git CA 信任**（Windows `schannel` 或合并 `ca-bundle.pem`），以及管理 **8 家内置 CDN + 自定义 CDN**。
-- **活动**：查看**诊断**信息（**域名诊断**支持 URL 提取、含原生 **`ech`** 的 6 种 SNI 策略矩阵、**ECH** 检测与一键修复；**实时域名流量**；**延迟与速率趋势图**；**可展开测速明细**；健康检查；环境体检含一键修复与 VPN/TUN 冲突识别）、**审计记录**、**任务列表**与**实时日志**。
-- **设置**：配置定时优化、定时测速、边缘 IP 自动更新、**本地 DNS 转发器**（支持回环 `:53` **自动接管系统 DNS**、活跃网卡状态与一键**恢复系统 DNS**、以及无环路**内网私有域名直通**）、可折叠的**上游 DNS 解析器**、**测速与评分调优**、**告警与通知**、配置备份与恢复、外观/语言/桌面偏好以及**软件与核心引擎一键热更新**。
+- **规则**：管理可折叠规则分组（支持自定义场景预设、状态筛选、延迟/名称排序、精确/`*.domain`/中间通配符 `cdn-*.example.com`/线性时间 RE2 `re:...` 匹配、单规则测速与覆写）、多格式批量导入及远程订阅。
+- **代理**：简洁呈现 SNI 防护代理（原生 **`ech`** 与**零 MITM `passthrough`**）与 HTTPS 根证书，并默认折叠**Firefox 企业策略与开发工具（Git / Node.js / Python / Cargo）一键 CA 信任**、**正向代理/扩展端口/QUIC** 与 **8 家内置 + 自定义 CDN** 面板。
+- **活动**：查看**诊断**（含 **`ech`** 的 6 策略矩阵、实时域名流量、趋势图、可展开测速明细、健康检查与 VPN/TUN 体检，默认折叠次级工具）、**审计**、**任务**与**实时日志**。
+- **设置**：配置自动化、**出站物理网卡绑定**（`outboundInterface`）、**本地 DNS 自动接管系统 DNS 与内网直通**、默认折叠的上游 DNS / 测速调优 / 告警通知、全量配置备份（含自定义预设）以及**软件与核心引擎热更新**（支持 Windows NSIS 自动安装、macOS `.pkg` 启动与 Linux `.AppImage` 原子替换）。
 
-默认情况下，关闭主窗口会将应用隐藏至带有动态状态角标（运行中 / 警告 / 已停止）的系统托盘，而不会停止由系统服务托管的 `NetworkHelper-Core` 实例。支持应用内快捷键（`Ctrl/Cmd+Shift+S` 开始/停止、`Ctrl/Cmd+K` 跳转规则搜索、`Ctrl/Cmd+Shift+D` 跳转域名诊断）。使用 `--minimized` 参数启动时会直接隐藏在系统托盘中，最小化期间可选接收更新或健康异常的原生桌面通知。应用会在启动时自动检查更新（可在设置中关闭），检测到新版本时会在左下角侧边栏显示更新下载按钮；手动检查更新位于**设置 → 软件更新**中。
+默认情况下，关闭窗口会最小化至极简系统托盘（状态角标 + `打开`、`开始/更新`、`停止`、`模式 ▸`、`刷新 DNS`、`退出`），不会中断后台加速。支持快捷键（`Ctrl/Cmd+Shift+S`、`Ctrl/Cmd+K`、`Ctrl/Cmd+Shift+D`）、`--minimized` 启动与系统原生通知。
 
 ## 从源码构建
 

@@ -188,6 +188,7 @@ export interface AlertTestResponse {
 export interface Config {
   schemaVersion?: number;
   language?: string;
+  outboundInterface?: string;
   modes?: { hostsOptimize: boolean; sniGuard: boolean };
   logging?: { level: string; fileEnabled: boolean; maxFileMB: number; maxBackups: number };
   probe?: Partial<ProbeConfig>;
@@ -418,6 +419,36 @@ export interface GitCATrustStatus {
   bundlePath?: string;
   managedByNetworkHelper: boolean;
   message?: string;
+}
+
+export type DevToolCAId = "node" | "python" | "cargo";
+
+export interface DevToolCAItem {
+  tool: DevToolCAId | string;
+  envVars: string[];
+  configured: boolean;
+  managedByNetworkHelper: boolean;
+  currentValue?: string;
+  customPreserved: boolean;
+}
+
+export interface DevToolsCAStatus {
+  bundlePath?: string;
+  tools: DevToolCAItem[];
+}
+
+export interface NetworkInterfaceInfo {
+  name: string;
+  index: number;
+  ipv4?: string[];
+  ipv6?: string[];
+  up: boolean;
+  virtual: boolean;
+}
+
+export interface NetworkInterfacesResponse {
+  interfaces: NetworkInterfaceInfo[];
+  configured?: string;
 }
 
 export interface ProbeHistoryPoint {
@@ -990,6 +1021,12 @@ export interface CoreSnapshot {
   lastAppliedAt?: string;
 }
 
+export interface CustomScenarioPreset {
+  id: string;
+  name: string;
+  groups: string[];
+}
+
 export interface DesktopPreferences {
   autostart: boolean;
   startMinimized: boolean;
@@ -999,6 +1036,7 @@ export interface DesktopPreferences {
   logLevel: DesktopLogLevel | string;
   onboardingCompleted: boolean;
   desktopNotifications: boolean;
+  customPresets?: CustomScenarioPreset[];
 }
 
 export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
@@ -1010,6 +1048,7 @@ export const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = {
   logLevel: "info",
   onboardingCompleted: true,
   desktopNotifications: true,
+  customPresets: [],
 };
 
 export interface TrayErrorEvent {
@@ -1101,6 +1140,7 @@ export interface UpdateInstallResult {
 export interface ConfigPatchRequest {
   expectedVersion?: number;
   language?: string;
+  outboundInterface?: string;
   hostsOptimize?: boolean;
   sniGuard?: boolean;
   hostsMode?: "ip" | "loopback";

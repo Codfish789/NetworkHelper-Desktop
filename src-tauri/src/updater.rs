@@ -434,25 +434,28 @@ fn select_installer_asset<'a>(
                 .or_else(|| candidates.first().copied())
         }
         "macos" => {
-            let candidates: Vec<&GitHubReleaseAsset> = assets
-                .iter()
-                .filter(|a| {
-                    let l = a.name.to_ascii_lowercase();
-                    is_desktop_installer(a) && l.ends_with(".dmg") && asset_matches_arch(&l, arch)
-                })
-                .collect();
-            candidates
-                .iter()
-                .copied()
-                .find(|a| {
-                    let l = a.name.to_ascii_lowercase();
-                    match arch {
-                        "aarch64" => l.contains("aarch64") || l.contains("arm64"),
-                        "x86_64" => l.contains("x64") || l.contains("x86_64"),
-                        _ => false,
-                    }
-                })
-                .or_else(|| candidates.first().copied())
+            let pick_arch_preferred = |ext: &str| -> Option<&'a GitHubReleaseAsset> {
+                let candidates: Vec<&GitHubReleaseAsset> = assets
+                    .iter()
+                    .filter(|a| {
+                        let l = a.name.to_ascii_lowercase();
+                        is_desktop_installer(a) && l.ends_with(ext) && asset_matches_arch(&l, arch)
+                    })
+                    .collect();
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|a| {
+                        let l = a.name.to_ascii_lowercase();
+                        match arch {
+                            "aarch64" => l.contains("aarch64") || l.contains("arm64"),
+                            "x86_64" => l.contains("x64") || l.contains("x86_64"),
+                            _ => false,
+                        }
+                    })
+                    .or_else(|| candidates.first().copied())
+            };
+            pick_arch_preferred(".pkg").or_else(|| pick_arch_preferred(".dmg"))
         }
         "linux" => {
             let order: &[&str] = match linux_pref {
@@ -758,6 +761,7 @@ pub fn sanitize_download_filename(raw: &str) -> Result<String, String> {
     }
     let lower = trimmed.to_ascii_lowercase();
     let allowed_ext = lower.ends_with(".exe")
+        || lower.ends_with(".pkg")
         || lower.ends_with(".dmg")
         || lower.ends_with(".appimage")
         || lower.ends_with(".deb")
@@ -942,12 +946,30 @@ pub async fn check_core_update(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn platform_install_guidance(os: &str, asset_name: &str) -> Option<String> {
+    platform_install_guidance_ext(os, asset_name, false)
+}
+
+pub(crate) fn platform_install_guidance_ext(
+    os: &str,
+    asset_name: &str,
+    replaced_in_place: bool,
+) -> Option<String> {
     match os {
-        "macos" => Some(format!(
-            "Verified disk image '{}' opened. Drag NetworkHelper Desktop.app into Applications to complete the update.",
-            asset_name
-        )),
+        "macos" => {
+            if asset_name.to_ascii_lowercase().ends_with(".pkg") {
+                Some(format!(
+                    "Verified installer '{}' opened in macOS Installer. Follow the prompts to complete the update.",
+                    asset_name
+                ))
+            } else {
+                Some(format!(
+                    "Verified disk image '{}' opened. Drag NetworkHelper Desktop.app into Applications to complete the update.",
+                    asset_name
+                ))
+            }
+        }
         "linux" => {
             let lower = asset_name.to_ascii_lowercase();
             if lower.ends_with(".deb") {
@@ -959,6 +981,11 @@ pub(crate) fn platform_install_guidance(os: &str, asset_name: &str) -> Option<St
                 Some(format!(
                     "Verified package '{}' saved. Install with: sudo dnf install ./{}",
                     asset_name, asset_name
+                ))
+            } else if replaced_in_place {
+                Some(format!(
+                    "Verified AppImage '{}' replaced your existing AppImage safely. Restart NetworkHelper Desktop to run the new version.",
+                    asset_name
                 ))
             } else {
                 Some(format!(
@@ -1489,12 +1516,221 @@ fn resolve_windows_system32_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn detect_writable_appimage_target(
+    env_val: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    use std::path::Component;
+    let raw = env_val?;
+    let s = raw.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    if update_fs::verify_no_reparse_ancestors(&path).is_err() {
+        return None;
+    }
+    if !matches!(
+        update_fs::verify_existing_safe_regular_file(&path),
+        Ok(true)
+    ) {
+        return None;
+    }
+    let parent = path.parent()?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let p_c = CString::new(parent.as_os_str().as_bytes()).ok()?;
+        let f_c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        if unsafe { libc::access(p_c.as_ptr(), libc::W_OK) } != 0
+            || unsafe { libc::access(f_c.as_ptr(), libc::W_OK) } != 0
+        {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        if std::fs::metadata(&path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(true)
+        {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// Atomically replaces `target_appimage` with `verified_src` using a sibling `.new` (`0755`)
+/// staging file and `.bak` backup, rolling back automatically from `.bak` if the final rename fails.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn atomic_replace_appimage_with<F>(
+    verified_src: &Path,
+    target_appimage: &Path,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    use std::io::Read;
+
+    update_fs::verify_no_reparse_ancestors(verified_src)?;
+    if !matches!(
+        update_fs::verify_existing_safe_regular_file(verified_src),
+        Ok(true)
+    ) {
+        return Err(format!(
+            "refusing unsafe source AppImage {}",
+            verified_src.display()
+        ));
+    }
+    update_fs::verify_no_reparse_ancestors(target_appimage)?;
+    if !matches!(
+        update_fs::verify_existing_safe_regular_file(target_appimage),
+        Ok(true)
+    ) {
+        return Err(format!(
+            "refusing non-regular or symlink AppImage target {}",
+            target_appimage.display()
+        ));
+    }
+
+    let parent = target_appimage
+        .parent()
+        .ok_or_else(|| format!("missing parent directory for {}", target_appimage.display()))?;
+    let file_name = target_appimage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid AppImage filename {}", target_appimage.display()))?;
+
+    let new_path = parent.join(format!(".{}.new.{}", file_name, std::process::id()));
+    let bak_path = parent.join(format!(".{}.bak.{}", file_name, std::process::id()));
+
+    for slot in [&new_path, &bak_path] {
+        if update_fs::verify_existing_safe_regular_file(slot)? {
+            std::fs::remove_file(slot)
+                .map_err(|e| format!("remove stale staging file {}: {}", slot.display(), e))?;
+        }
+    }
+
+    let mut src = std::fs::File::open(verified_src)
+        .map_err(|e| format!("open verified AppImage {}: {}", verified_src.display(), e))?;
+
+    #[cfg(unix)]
+    let mut dst = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o755)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&new_path)
+            .map_err(|e| format!("create staged AppImage {}: {}", new_path.display(), e))?;
+        unsafe {
+            let _ = libc::fchmod(f.as_raw_fd(), 0o755);
+        }
+        f
+    };
+    #[cfg(target_os = "windows")]
+    let mut dst = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&new_path)
+            .map_err(|e| format!("create staged AppImage {}: {}", new_path.display(), e))?
+    };
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let mut dst = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&new_path)
+        .map_err(|e| format!("create staged AppImage {}: {}", new_path.display(), e))?;
+
+    let mut buf = [0u8; 64 * 1024];
+    let copy_res: Result<(), String> = (|| {
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| format!("read verified AppImage: {}", e))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .map_err(|e| format!("write staged AppImage: {}", e))?;
+        }
+        dst.flush()
+            .and_then(|_| dst.sync_all())
+            .map_err(|e| format!("sync staged AppImage: {}", e))
+    })();
+    drop(dst);
+    drop(src);
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(err);
+    }
+
+    if let Err(err) = rename_fn(target_appimage, &bak_path) {
+        let _ = std::fs::remove_file(&new_path);
+        return Err(format!(
+            "backup existing AppImage {} -> {}: {}",
+            target_appimage.display(),
+            bak_path.display(),
+            err
+        ));
+    }
+
+    if let Err(err) = rename_fn(&new_path, target_appimage) {
+        let rollback_err = std::fs::rename(&bak_path, target_appimage).err();
+        let _ = std::fs::remove_file(&new_path);
+        return match rollback_err {
+            None => Err(format!(
+                "replace AppImage {} failed (restored previous AppImage): {}",
+                target_appimage.display(),
+                err
+            )),
+            Some(rb) => Err(format!(
+                "replace AppImage {} failed ({}) and backup restore failed ({}); backup preserved at {}",
+                target_appimage.display(),
+                err,
+                rb,
+                bak_path.display()
+            )),
+        };
+    }
+
+    let _ = std::fs::remove_file(&bak_path);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn atomic_replace_appimage(verified_src: &Path, target_appimage: &Path) -> Result<(), String> {
+    atomic_replace_appimage_with(verified_src, target_appimage, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+struct LaunchOutcome {
+    launched: bool,
+    should_exit: bool,
+    replaced_in_place: bool,
+    effective_path: Option<PathBuf>,
+}
+
 #[cfg(target_os = "windows")]
 fn launch_verified_installer(
     verified_path: &Path,
     _updates_parent: &Path,
     silent: bool,
-) -> Result<(bool, bool), String> {
+) -> Result<LaunchOutcome, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
@@ -1530,7 +1766,12 @@ fn launch_verified_installer(
             hinst
         ));
     }
-    Ok((true, true))
+    Ok(LaunchOutcome {
+        launched: true,
+        should_exit: true,
+        replaced_in_place: false,
+        effective_path: None,
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -1538,7 +1779,7 @@ fn launch_verified_installer(
     verified_path: &Path,
     _updates_parent: &Path,
     _silent: bool,
-) -> Result<(bool, bool), String> {
+) -> Result<LaunchOutcome, String> {
     use std::process::{Command, Stdio};
     Command::new("/usr/bin/open")
         .arg(verified_path)
@@ -1553,18 +1794,58 @@ fn launch_verified_installer(
                 e
             )
         })?;
-    Ok((true, false))
+    Ok(LaunchOutcome {
+        launched: true,
+        should_exit: false,
+        replaced_in_place: false,
+        effective_path: None,
+    })
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn launch_verified_installer(
-    _verified_path: &Path,
+    verified_path: &Path,
     updates_parent: &Path,
     _silent: bool,
-) -> Result<(bool, bool), String> {
+) -> Result<LaunchOutcome, String> {
     use std::process::{Command, Stdio};
-    // On Linux, safely reveal the verified installer in the user's file manager rather than
-    // blindly executing downloaded package files.
+    #[cfg(target_os = "linux")]
+    {
+        let is_appimage = verified_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase().ends_with(".appimage"))
+            .unwrap_or(false);
+        if is_appimage {
+            if let Some(target) =
+                detect_writable_appimage_target(std::env::var_os("APPIMAGE").as_deref())
+            {
+                match atomic_replace_appimage(verified_path, &target) {
+                    Ok(()) => {
+                        info!(
+                            target = %target.display(),
+                            "Atomically replaced running AppImage with verified update"
+                        );
+                        return Ok(LaunchOutcome {
+                            launched: true,
+                            should_exit: false,
+                            replaced_in_place: true,
+                            effective_path: Some(target),
+                        });
+                    }
+                    Err(err) => {
+                        warn!(
+                            target = %target.display(),
+                            error = %err,
+                            "In-place AppImage replacement failed; falling back to opening updates directory"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // On Linux (.deb/.rpm or read-only AppImage), safely reveal the verified installer in the
+    // user's file manager rather than blindly executing downloaded package files.
     Command::new(crate::logging::resolve_linux_xdg_open_bin())
         .arg(updates_parent)
         .stdin(Stdio::null())
@@ -1578,7 +1859,12 @@ fn launch_verified_installer(
                 e
             )
         })?;
-    Ok((true, false))
+    Ok(LaunchOutcome {
+        launched: true,
+        should_exit: false,
+        replaced_in_place: false,
+        effective_path: None,
+    })
 }
 
 fn cleanup_failed_update_artifact(part_path: &Path, final_path: &Path, renamed_to_final: bool) {
@@ -1952,11 +2238,15 @@ pub(crate) async fn download_and_install_update(
     // Offload blocking `ShellExecuteW` / launcher spawn to Tokio's blocking pool.
     let final_for_launch = final_path.clone();
     let dir_for_launch = dir.clone();
-    let (launched, should_exit) = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         launch_verified_installer(&final_for_launch, &dir_for_launch, silent)
     })
     .await
     .map_err(|e| format!("installer launch task failed: {}", e))??;
+
+    let launched = outcome.launched;
+    let should_exit = outcome.should_exit;
+    let effective_installer_path = outcome.effective_path.unwrap_or(final_path);
 
     info!(
         repo = OFFICIAL_GITHUB_REPO,
@@ -1966,6 +2256,7 @@ pub(crate) async fn download_and_install_update(
         signature_verified,
         reused_cached,
         should_exit,
+        replaced_in_place = outcome.replaced_in_place,
         "Verified update installer launched"
     );
 
@@ -1976,13 +2267,13 @@ pub(crate) async fn download_and_install_update(
         drop(verified_handle);
         None
     };
-    let guidance = platform_install_guidance(os, &sanitized_name);
+    let guidance = platform_install_guidance_ext(os, &sanitized_name, outcome.replaced_in_place);
     Ok((
         UpdateInstallResult {
             version: latest,
             asset_name: sanitized_name,
             sha256: actual_sha256,
-            installer_path: final_path.to_string_lossy().to_string(),
+            installer_path: effective_installer_path.to_string_lossy().to_string(),
             launched,
             should_exit,
             checksum_verified: true,
@@ -2555,5 +2846,132 @@ mod tests {
         assert!(*rx.borrow());
         drop(guard);
         assert!(!cancel_update_download());
+    }
+
+    #[test]
+    fn macos_prefers_pkg_over_dmg_with_arch_matching_and_concise_guidance() {
+        assert!(sanitize_download_filename("NetworkHelper.Desktop_1.11.0_aarch64.pkg").is_ok());
+        assert!(sanitize_download_filename("NetworkHelper.Desktop_1.11.0_x64.pkg").is_ok());
+
+        let with_pkg = vec![
+            mk_asset("NetworkHelper.Desktop_1.11.0_aarch64.dmg", 19_000_000),
+            mk_asset("NetworkHelper.Desktop_1.11.0_aarch64.pkg", 20_000_000),
+            mk_asset("NetworkHelper.Desktop_1.11.0_x64.dmg", 19_500_000),
+            mk_asset("NetworkHelper.Desktop_1.11.0_x64.pkg", 20_500_000),
+        ];
+        assert_eq!(
+            select_installer_asset(&with_pkg, "macos", "aarch64", LinuxPkgPref::Deb)
+                .unwrap()
+                .name,
+            "NetworkHelper.Desktop_1.11.0_aarch64.pkg"
+        );
+        assert_eq!(
+            select_installer_asset(&with_pkg, "macos", "x86_64", LinuxPkgPref::Deb)
+                .unwrap()
+                .name,
+            "NetworkHelper.Desktop_1.11.0_x64.pkg"
+        );
+
+        // Falls back to .dmg cleanly when .pkg is absent
+        let dmg_only = vec![
+            mk_asset("NetworkHelper.Desktop_1.11.0_aarch64.dmg", 19_000_000),
+            mk_asset("NetworkHelper.Desktop_1.11.0_x64.dmg", 19_500_000),
+        ];
+        assert_eq!(
+            select_installer_asset(&dmg_only, "macos", "aarch64", LinuxPkgPref::Deb)
+                .unwrap()
+                .name,
+            "NetworkHelper.Desktop_1.11.0_aarch64.dmg"
+        );
+
+        let pkg_guide = platform_install_guidance_ext(
+            "macos",
+            "NetworkHelper.Desktop_1.11.0_aarch64.pkg",
+            false,
+        )
+        .unwrap();
+        assert!(pkg_guide.contains("macOS Installer"));
+        let appimage_replaced = platform_install_guidance_ext(
+            "linux",
+            "NetworkHelper.Desktop_1.11.0_amd64.AppImage",
+            true,
+        )
+        .unwrap();
+        assert!(appimage_replaced.contains("replaced"));
+    }
+
+    #[test]
+    fn linux_appimage_atomic_replacement_succeeds_and_rolls_back_on_rename_failure() {
+        let root = std::env::temp_dir().join(format!("nh-appimage-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let src = root.join("downloaded.AppImage");
+        let target = root.join("NetworkHelper.AppImage");
+        std::fs::write(&src, b"NEW-APPIMAGE-BINARY-V2").unwrap();
+        std::fs::write(&target, b"OLD-APPIMAGE-BINARY-V1").unwrap();
+
+        // 1. Detect writable regular file target
+        assert_eq!(
+            detect_writable_appimage_target(Some(target.as_os_str())),
+            Some(target.clone())
+        );
+        assert!(
+            detect_writable_appimage_target(Some(std::ffi::OsStr::new("relative.AppImage")))
+                .is_none()
+        );
+        assert!(detect_writable_appimage_target(None).is_none());
+
+        // 2. Rollback test: 1st rename (target -> .bak) succeeds, 2nd rename (.new -> target) fails
+        let mut step = 0usize;
+        let err = atomic_replace_appimage_with(&src, &target, |from, to| {
+            step += 1;
+            if step == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated final rename failure",
+                ))
+            }
+        })
+        .unwrap_err();
+        assert!(err.contains("restored previous AppImage"), "got: {}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"OLD-APPIMAGE-BINARY-V1");
+
+        // 3. Happy path replaces target atomically and cleans up staging files
+        atomic_replace_appimage_with(&src, &target, |from, to| std::fs::rename(from, to))
+            .expect("atomic replace succeeds");
+        assert_eq!(std::fs::read(&target).unwrap(), b"NEW-APPIMAGE-BINARY-V2");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let leftover: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".new.") || n.contains(".bak."))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "unexpected leftover staging files: {:?}",
+            leftover
+        );
+
+        // 4. Hardlinked target must be refused
+        let hardlinked = root.join("linked.AppImage");
+        if std::fs::hard_link(&target, &hardlinked).is_ok() {
+            assert!(detect_writable_appimage_target(Some(hardlinked.as_os_str())).is_none());
+            assert!(
+                atomic_replace_appimage_with(&src, &hardlinked, |a, b| std::fs::rename(a, b))
+                    .is_err()
+            );
+            let _ = std::fs::remove_file(&hardlinked);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

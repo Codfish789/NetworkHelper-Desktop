@@ -67,7 +67,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     // 1. Mode switch must send flat hostsOptimize / sniGuard (never nested `modes`)
-    expect(screen.getByRole("tab", { name: "Hosts Optimize + SNI Guard" })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Hosts + SNI" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "SNI Proxy" })).toBeDisabled();
     await user.click(screen.getByRole("tab", { name: "Hosts Optimize" }));
     await waitFor(() => {
@@ -85,6 +85,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
 
+    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
     await user.type(screen.getByPlaceholderText("e.g. 104.16.132.229"), "1.1.1.1");
     await user.click(screen.getByRole("button", { name: "Add IP" }));
     await waitFor(() => {
@@ -293,7 +294,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Saving Edge IP Auto-Update sends only the edited field so untouched server-side fields are preserved
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("switch", { name: "Apply automatically" }));
+    await user.click(screen.getByRole("switch", { name: "Auto-apply" }));
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     await user.click(saveButtons[2]);
 
@@ -613,7 +614,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(previewBtns[0]);
     const subDialog = await screen.findByRole("dialog");
     expect(within(subDialog).getByText("Signature verified")).toBeInTheDocument();
-    await user.click(within(subDialog).getByRole("button", { name: "Sync & Apply Now" }));
+    await user.click(within(subDialog).getByRole("button", { name: "Sync & Apply" }));
     const certPrompt = await screen.findByRole("dialog");
     expect(within(certPrompt).getByText("Install HTTPS Certificate")).toBeInTheDocument();
     expect(invokeMock).not.toHaveBeenCalledWith("core_sync_subscription", expect.anything());
@@ -621,6 +622,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Cloudflare refresh soft lastError displays error toast rather than success
     await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
     expect(await screen.findByText(/upstream 503/)).toBeInTheDocument();
   });
@@ -748,6 +750,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Proxy: refresh all vs single provider (Bunny CDN) + inline lastError display
     await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_cloudflare_refresh", undefined);
@@ -763,7 +766,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Settings: Scheduled Speed Test independent save + Run Now tracking returned JobSnapshot
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    const intervalInput = screen.getByLabelText("Speed test interval (sec)");
+    const intervalInputs = screen.getAllByLabelText("Interval (sec)");
+    const intervalInput = intervalInputs[0];
     await user.clear(intervalInput);
     await user.type(intervalInput, "1800");
     await user.click(screen.getByRole("switch", { name: "Apply fastest automatically" }));
@@ -909,8 +913,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
 
-    // 3. Open Log Folder (Core) -> open_logs_folder { scope: "core" }
-    await user.click(screen.getByRole("button", { name: "Open Log Folder" }));
+    // 3. Open Folder (Core) -> open_logs_folder { scope: "core" }
+    await user.click(screen.getByRole("button", { name: "Open Folder" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("open_logs_folder", { scope: "core" });
     });
@@ -924,7 +928,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.queryByText("Structured probe trace")).not.toBeInTheDocument();
     });
 
-    // 5. Switch to Desktop logs -> desktop_logs + Open Log Folder { scope: "desktop" }
+    // 5. Switch to Desktop logs -> desktop_logs + Open Folder { scope: "desktop" }
     const sourceTabs = screen.getByRole("tablist", { name: "Log Source" });
     await user.click(within(sourceTabs).getByRole("tab", { name: "Desktop" }));
     await waitFor(() => {
@@ -934,7 +938,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(screen.getByTitle("mode=ipc")).toBeInTheDocument();
     expect(screen.getByText("2.0 KB")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Open Log Folder" }));
+    await user.click(screen.getByRole("button", { name: "Open Folder" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("open_logs_folder", { scope: "desktop" });
     });
@@ -1154,6 +1158,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Single-provider Fastly refresh ignores unrelated stale Cloudflare/Bunny errors
     await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
     const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
     await user.click(within(providerTabs).getByRole("tab", { name: /Fastly/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Fastly" }));
@@ -1502,7 +1507,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     render(<App />);
     expect(
-      await screen.findByText(/NetworkHelperService is installed on this computer/i),
+      await screen.findByText(/Access denied to background helper/i),
     ).toBeInTheDocument();
     expect(invokeMock.mock.calls.filter(([c]) => c === "core_snapshot")).toHaveLength(0);
   });
@@ -1622,7 +1627,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         percent: 100,
       });
     });
-    expect(await within(dialog).findByText("Verifying SHA-256 checksum…")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Verifying SHA-256…")).toBeInTheDocument();
 
     await act(async () => {
       resolveInstall({
@@ -1638,7 +1643,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
     expect(
-      await screen.findByText(/Installer launched\. Closing NetworkHelper Desktop/),
+      await screen.findByText(/Installer launched\. Closing to update/i),
     ).toBeInTheDocument();
     // When shouldExit is true, updateInstalling MUST stay locked during the delayed exit window!
     expect(within(dialog).getByRole("button", { name: "Download & Install" })).toBeDisabled();
@@ -1756,8 +1761,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return [];
         case "check_desktop_update":
           return {
-            currentVersion: "1.10.0",
-            latestVersion: "1.10.0",
+            currentVersion: "1.11.0",
+            latestVersion: "1.11.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -1779,7 +1784,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Bottom-left sidebar has no manual Check for Updates button and no Download button when up to date
     const sidebar = screen.getByRole("complementary");
-    expect(within(sidebar).getByText("v1.10.0")).toBeInTheDocument();
+    expect(within(sidebar).getByText("v1.11.0")).toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Check for Updates/i })).not.toBeInTheDocument();
     expect(within(sidebar).queryByRole("button", { name: /Download/i })).not.toBeInTheDocument();
 
@@ -1913,7 +1918,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Settings" }));
 
     // 1. Disjoint Speed Test edit: Client A edits only intervalSec while Client B enables applyOnSuccess (v12 -> v13)
-    const speedIntervalInput = screen.getByLabelText("Speed test interval (sec)");
+    const speedIntervalInput = screen.getAllByLabelText("Interval (sec)")[0];
     await user.clear(speedIntervalInput);
     await user.type(speedIntervalInput, "1800");
 
@@ -1975,7 +1980,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       "false",
     );
     expect(saveButtons[1]).toBeEnabled();
-    expect(await screen.findByText(/Another client updated Speed test interval \(sec\)/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Another client updated Interval \(sec\)/i)).toBeInTheDocument();
 
     // Explicit second Save overrides cleanly against v15 without touching applyOnSuccess
     await user.click(saveButtons[1]);
@@ -1993,7 +1998,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Scheduler disjoint rebase: Client A edits healthCheckSec while Client B edits refreshIntervalSec (v16 -> v17)
     patchLog.length = 0;
-    const healthInput = screen.getByLabelText("Health check interval (sec)");
+    const healthInput = screen.getByLabelText("Health interval (sec)");
     await user.clear(healthInput);
     await user.type(healthInput, "600");
 
@@ -2015,7 +2020,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 4. IP Auto-Update disjoint rebase: Client A edits applyOnUpdate while Client B edits intervalSec (v18 -> v19)
     patchLog.length = 0;
-    await user.click(screen.getByRole("switch", { name: "Apply automatically" }));
+    await user.click(screen.getByRole("switch", { name: "Auto-apply" }));
     serverConfig.ipAutoUpdate.intervalSec = 7200;
     configVersion = 19;
     await user.click(saveButtons[2]);
@@ -2060,7 +2065,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(patchLog).toEqual([{ expectedVersion: 22, logLevel: "error" }]);
     });
     expect(serverConfig.logging.level).toBe("warn");
-    expect(await screen.findByText(/Another client updated Verbosity at the same time/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Another client updated Verbosity/i)).toBeInTheDocument();
   });
 
   it("enforces scheduler validation bounds without silent clamping, preserves 0 intervals, and separates autoStart from running state", async () => {
@@ -2138,7 +2143,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Initial inputs come from snapshot.config.scheduler (0 and 300), NOT stale stopped runtime values (123 and 456)
     const refreshInput = screen.getByLabelText("Refresh interval (sec)");
-    const healthInput = screen.getByLabelText("Health check interval (sec)");
+    const healthInput = screen.getByLabelText("Health interval (sec)");
     const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
     expect(refreshInput).toHaveValue(0);
     expect(healthInput).toHaveValue(300);
@@ -2187,13 +2192,13 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.clear(refreshInput);
     await user.type(refreshInput, "5");
     await user.click(saveButtons[0]);
-    expect(screen.getByRole("alert")).toHaveTextContent(/0 \(disabled\) or an integer between 10 and 604800/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0 or 10–604800/i);
     expect(patchLog).toEqual([]);
 
     await user.clear(refreshInput);
     await user.type(refreshInput, "700000");
     await user.click(saveButtons[0]);
-    expect(screen.getByRole("alert")).toHaveTextContent(/0 \(disabled\) or an integer between 10 and 604800/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0 or 10–604800/i);
     expect(patchLog).toEqual([]);
 
     await user.clear(refreshInput);
@@ -2202,7 +2207,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.type(healthInput, "0");
     await user.click(schedSwitch); // autoStart = true
     await user.click(saveButtons[0]);
-    expect(screen.getByRole("alert")).toHaveTextContent(/must be greater than 0/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/interval > 0/i);
     expect(patchLog).toEqual([]);
 
     // 5. Turning autoStart=false allows 0/0 cleanly without starting scheduler
@@ -2312,7 +2317,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
-    const healthInput = screen.getByLabelText("Health check interval (sec)");
+    const healthInput = screen.getByLabelText("Health interval (sec)");
 
     // 1. Toggling autoStart alone while stopped preserves unrelated fields and does NOT start the scheduler
     await user.click(schedSwitch); // autoStart = true
@@ -2328,7 +2333,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(schedActions).toEqual([{ action: "start", payload: undefined }]);
     });
     expect(
-      await screen.findByText(/Live override active: refresh 120s, health 45s/i),
+      await screen.findByText(/Override: refresh 120s, health 45s/i),
     ).toBeInTheDocument();
 
     // 3. While running, saving 0/0 with autoStart=false calls stop (never start!)
@@ -2343,7 +2348,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 4. IP Auto-Update boundaries (60 and 604800 seconds) pass untouched without clamping; invalid attempts/backoff rejected inline
     patchLog.length = 0;
-    const ipIntervalInput = screen.getByLabelText("Update interval (sec)");
+    const ipIntervalInput = screen.getAllByLabelText("Interval (sec)")[1];
     await user.clear(ipIntervalInput);
     await user.type(ipIntervalInput, "60");
     await user.click(saveButtons[2]);
@@ -2360,20 +2365,20 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     patchLog.length = 0;
-    const ipAttemptsInput = screen.getByLabelText("Attempts per interval");
+    const ipAttemptsInput = screen.getByLabelText("Attempts");
     await user.clear(ipAttemptsInput);
     await user.type(ipAttemptsInput, "121");
     await user.click(saveButtons[2]);
-    expect(screen.getByRole("alert")).toHaveTextContent(/1 and 120/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/1–120/i);
     expect(patchLog).toEqual([]);
 
-    const ipBackoffInput = screen.getByLabelText("Retry backoff (sec)");
+    const ipBackoffInput = screen.getByLabelText("Backoff (sec)");
     await user.clear(ipAttemptsInput);
     await user.type(ipAttemptsInput, "5");
     await user.clear(ipBackoffInput);
     await user.type(ipBackoffInput, "3601");
     await user.click(saveButtons[2]);
-    expect(screen.getByRole("alert")).toHaveTextContent(/0 and 3600/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/0–3600/i);
     expect(patchLog).toEqual([]);
   }, 10000);
 
@@ -2744,7 +2749,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     expect(
-      await screen.findByText(/A newer background helper version is available/i),
+      await screen.findByText(/A newer background helper is available/i),
     ).toBeInTheDocument();
     // Must skip silent startup update check because autoCheckUpdates is false
     expect(invokeMock).not.toHaveBeenCalledWith("check_desktop_update", undefined);
@@ -2817,19 +2822,19 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(openBtn);
 
     // Cancel during download
-    const cancelBtn = await within(dialog).findByRole("button", { name: "Cancel Download" });
+    const cancelBtn = await within(dialog).findByRole("button", { name: "Cancel" });
     await user.click(cancelBtn);
     expect(invokeMock).toHaveBeenCalledWith("updater_cancel_download", undefined);
 
     act(() => {
       emitTauri("update-progress", { stage: "canceled", downloadedBytes: 1000, totalBytes: 20_000_000 });
     });
-    expect(await within(dialog).findByText("Download canceled")).toBeInTheDocument();
+    expect(await within(dialog).findByText("Canceled")).toBeInTheDocument();
 
     await act(async () => {
       rejectInstall(new Error("Update download canceled by user"));
     });
-    expect(await screen.findByText("Update download canceled")).toBeInTheDocument();
+    expect(await screen.findByText("Download canceled")).toBeInTheDocument();
 
     // Retry and receive reusedCached result
     await user.click(within(dialog).getByRole("button", { name: "Download & Open Installer" }));
@@ -3034,12 +3039,12 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       force: false,
       apply: false,
     });
-    // Preview with invalid signature blocks Sync & Apply Now and displays added/updated/removed IDs
+    // Preview with invalid signature blocks Sync & Apply and displays added/updated/removed IDs
     await user.click(screen.getByRole("button", { name: "Preview" }));
     const subPrevDialog = await screen.findByRole("dialog");
     expect(within(subPrevDialog).getByText("r-new")).toBeInTheDocument();
-    expect(within(subPrevDialog).getByText(/Signature verification failed/i)).toBeInTheDocument();
-    expect(within(subPrevDialog).getByRole("button", { name: "Sync & Apply Now" })).toBeDisabled();
+    expect(within(subPrevDialog).getByText(/Signature check failed/i)).toBeInTheDocument();
+    expect(within(subPrevDialog).getByRole("button", { name: "Sync & Apply" })).toBeDisabled();
     await user.keyboard("{Escape}");
 
     // Edit subscription validates invalid interval (30) and accepts 0 (manual only)
@@ -3049,7 +3054,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.clear(intervalInput);
     await user.type(intervalInput, "30");
     await user.click(within(editDialog).getByRole("button", { name: "Save" }));
-    expect(within(editDialog).getByRole("alert")).toHaveTextContent(/60 and 2592000/);
+    expect(within(editDialog).getByRole("alert")).toHaveTextContent(/60–2592000/);
     await user.clear(intervalInput);
     await user.type(intervalInput, "0");
     await user.click(within(editDialog).getByRole("button", { name: "Save" }));
@@ -3106,11 +3111,13 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Flush DNS" }));
     expect(invokeMock).toHaveBeenCalledWith("core_flush_hosts", undefined);
 
+    // Secondary diagnostic tools start collapsed by default
+    await user.click(screen.getByRole("button", { name: /DNS Lookup/i }));
     await user.click(screen.getByRole("button", { name: "Clear DNS Cache" }));
     expect(invokeMock).toHaveBeenCalledWith("core_clear_dns_cache", undefined);
 
     await user.type(
-      screen.getByPlaceholderText(/Enter domain to resolve/i),
+      screen.getByPlaceholderText(/Domain to resolve/i),
       "example.com",
     );
     await user.click(screen.getByRole("button", { name: "Resolve" }));
@@ -3122,6 +3129,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(screen.getByText("93.184.216.34")).toBeInTheDocument();
     });
 
+    await user.click(screen.getByRole("button", { name: /Proxy Upstreams & SNI Cache/i }));
     const diagRefreshBtns = screen.getAllByRole("button", { name: "Refresh" });
     await user.click(diagRefreshBtns[diagRefreshBtns.length - 1]);
     await waitFor(() => {
@@ -3129,6 +3137,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("core_proxy_sni_cache", undefined);
     });
 
+    await user.click(screen.getByRole("button", { name: /Maintenance & Recovery/i }));
     const backupPreviewBtns = screen.getAllByRole("button", { name: /Preview/i });
     await user.click(backupPreviewBtns[0]);
     const bakDialog = await screen.findByRole("dialog");
@@ -3156,7 +3165,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("tab", { name: "Logs" }));
-    await user.click(screen.getByRole("button", { name: "Download Log File" }));
+    await user.click(screen.getByRole("button", { name: "Download Log" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_download_log_file", undefined);
     });
@@ -3393,8 +3402,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Settings Advanced: rejects non-loopback proxyListen and saves valid loopback + "off"
     await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
-    const proxyListenInput = screen.getByLabelText("Proxy HTTPS listen (loopback)");
-    const proxyHttpInput = screen.getByLabelText("Proxy HTTP listen (loopback or off)");
+    const proxyListenInput = screen.getByLabelText("Proxy HTTPS listen");
+    const proxyHttpInput = screen.getByLabelText("Proxy HTTP listen (or off)");
     const loopbackIpInput = screen.getByLabelText("Hosts loopback IP");
 
     await user.clear(proxyListenInput);
@@ -3525,8 +3534,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
           return {};
         case "check_desktop_update":
           return {
-            currentVersion: "1.10.0",
-            latestVersion: "1.10.0",
+            currentVersion: "1.11.0",
+            latestVersion: "1.11.0",
             updateAvailable: false,
             checksumProvided: false,
             checksumVerified: false,
@@ -3732,11 +3741,12 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Proxy -> Forward HTTP/SOCKS5 + Extra Ports + QUIC patch & Firefox Enterprise Policy fetch
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_ca_firefox_policy", undefined);
     });
 
+    await user.click(screen.getByRole("button", { name: /Forward Proxy, Ports & QUIC/i }));
     const forwardInput = screen.getByLabelText("Forward HTTP/SOCKS5 listen (loopback)");
     await user.clear(forwardInput);
     await user.type(forwardInput, "127.0.0.1:7890");
@@ -3980,7 +3990,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
 
-    await user.click(screen.getByRole("button", { name: /Runtime CA trust setup hints/i }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("desktop_git_ca_status", undefined);
     });
@@ -3993,11 +4003,11 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       expect(invokeMock).toHaveBeenCalledWith("core_remove_firefox_policy", undefined);
     });
 
-    await user.click(screen.getByRole("button", { name: "Configure Git CA Trust" }));
+    await user.click(screen.getByRole("button", { name: "Configure Git" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("desktop_apply_git_ca_trust", undefined);
     });
-    await user.click(await screen.findByRole("button", { name: "Remove Git CA Trust" }));
+    await user.click(await screen.findByRole("button", { name: "Remove Git" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("desktop_remove_git_ca_trust", undefined);
     });
@@ -4042,7 +4052,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 4. Settings -> Core Engine hot-update (rollback first, then verified upgrade)
     await user.click(screen.getByRole("button", { name: "Check Core" }));
-    const updateCoreBtn = await screen.findByRole("button", { name: "Update Core Engine" });
+    const updateCoreBtn = await screen.findByRole("button", { name: "Update Core" });
     await user.click(updateCoreBtn);
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("install_core_update", {
@@ -4051,11 +4061,160 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
     expect(await screen.findByText("Rolled back")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Update Core Engine" }));
+    await user.click(screen.getByRole("button", { name: "Update Core" }));
     expect(await screen.findByText("Verified (v1.9.1)")).toBeInTheDocument();
 
     expect(document.body.textContent).not.toMatch(
       /Install.*Service|Uninstall.*Service|System Service Manager|Bundled Core|Bundled Service|Sidecar/i,
     );
+  }, 15_000);
+
+  it("wires Phase-5 contracts: core_network_interfaces + outboundInterface PATCH, desktop_devtools_ca_* IPC, and customPresets persistence", async () => {
+    const user = userEvent.setup();
+    const snap = structuredClone(DEMO_SNAPSHOT);
+    let prefsState: Record<string, unknown> = {
+      autostart: false,
+      startMinimized: false,
+      closeToTray: true,
+      persistCore: false,
+      autoCheckUpdates: false,
+      desktopNotifications: true,
+      logLevel: "info",
+      onboardingCompleted: true,
+      customPresets: [],
+    };
+    const configuredTools = new Set<string>();
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "set_ui_locale":
+          return "en-US";
+        case "ensure_engine_ready":
+          return { ready: true, mode: "service", actionTaken: "connected_service", detail: "ok" };
+        case "desktop_get_preferences":
+          return structuredClone(prefsState);
+        case "desktop_set_preferences":
+          prefsState = structuredClone((args?.prefs as Record<string, unknown>) ?? prefsState);
+          return structuredClone(prefsState);
+        case "core_snapshot":
+          return structuredClone(snap);
+        case "core_hosts_backups":
+        case "core_logs":
+          return [];
+        case "core_network_interfaces":
+          return {
+            configured: "",
+            interfaces: [
+              { name: "Ethernet", index: 1, ipv4: ["192.168.1.42"], up: true, virtual: false },
+              { name: "Meta", index: 7, ipv4: ["198.18.0.1"], up: true, virtual: true },
+            ],
+          };
+        case "desktop_devtools_ca_status":
+        case "desktop_apply_devtool_ca":
+        case "desktop_remove_devtool_ca": {
+          const tool = typeof args?.tool === "string" ? args.tool : "";
+          if (cmd === "desktop_apply_devtool_ca" && tool) configuredTools.add(tool);
+          if (cmd === "desktop_remove_devtool_ca" && tool) configuredTools.delete(tool);
+          return {
+            bundlePath: "C:\\Users\\Test\\ca-bundle.pem",
+            tools: [
+              {
+                tool: "node",
+                envVars: ["NODE_EXTRA_CA_CERTS"],
+                configured: configuredTools.has("node"),
+                managedByNetworkHelper: configuredTools.has("node"),
+                customPreserved: false,
+              },
+              {
+                tool: "python",
+                envVars: ["REQUESTS_CA_BUNDLE", "SSL_CERT_FILE"],
+                configured: configuredTools.has("python"),
+                managedByNetworkHelper: configuredTools.has("python"),
+                customPreserved: false,
+              },
+              {
+                tool: "cargo",
+                envVars: ["CARGO_HTTP_CAINFO"],
+                configured: configuredTools.has("cargo"),
+                managedByNetworkHelper: configuredTools.has("cargo"),
+                customPreserved: false,
+              },
+            ],
+          };
+        }
+        case "core_patch_config": {
+          const patch = (args?.patch ?? {}) as Record<string, unknown>;
+          if (typeof patch.outboundInterface === "string") {
+            snap.config = { ...snap.config, outboundInterface: patch.outboundInterface };
+          }
+          snap.configVersion += 1;
+          return { version: snap.configVersion };
+        }
+        default:
+          return {};
+      }
+    });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Rules" })).toBeInTheDocument();
+    });
+
+    // 1. Rules -> Save & delete custom preset persists via desktop_set_preferences
+    await user.click(screen.getByRole("button", { name: "Rules" }));
+    await user.click(screen.getByRole("button", { name: "Save Preset" }));
+    const presetDialog = screen.getByRole("dialog");
+    await user.type(within(presetDialog).getByLabelText("Preset Name"), "DevOps");
+    await user.click(within(presetDialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "desktop_set_preferences",
+        expect.objectContaining({
+          prefs: expect.objectContaining({
+            customPresets: [expect.objectContaining({ name: "DevOps" })],
+          }),
+        }),
+      );
+    });
+    await user.click(screen.getByRole("button", { name: "Delete preset DevOps" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "desktop_set_preferences",
+        expect.objectContaining({
+          prefs: expect.objectContaining({ customPresets: [] }),
+        }),
+      );
+    });
+
+    // 2. Proxy -> Dev Tools & Browser CA Trust calls desktop_devtools_ca_status / apply / remove
+    await user.click(screen.getByRole("button", { name: "Proxy" }));
+    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_devtools_ca_status", undefined);
+    });
+    await user.click(screen.getByRole("button", { name: "Configure Node.js" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_apply_devtool_ca", { tool: "node" });
+    });
+    await user.click(await screen.findByRole("button", { name: "Remove Node.js" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("desktop_remove_devtool_ca", { tool: "node" });
+    });
+
+    // 3. Settings -> Advanced Settings fetches core_network_interfaces and patches outboundInterface
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_network_interfaces", undefined);
+    });
+    const ifaceSelect = screen.getByLabelText("Outbound Interface");
+    await user.selectOptions(ifaceSelect, "Ethernet");
+    const saveBtns = screen.getAllByRole("button", { name: "Save" });
+    await user.click(saveBtns[saveBtns.length - 1]);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
+        patch: { expectedVersion: 12, outboundInterface: "Ethernet" },
+      });
+    });
   }, 15_000);
 });

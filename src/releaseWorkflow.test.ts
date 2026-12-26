@@ -287,4 +287,65 @@ describe("release workflow pre-publish verification", () => {
     });
     expect(probeOut).toContain("stage-sidecars-ok");
   });
+
+  it("wires macOS .pkg installer build, collection, checksum verification, and strict LF scripts", () => {
+    const workflow = fs.readFileSync(
+      path.join(REPO_ROOT, ".github", "workflows", "release.yml"),
+      "utf8",
+    );
+    expect(workflow).toContain("Build macOS .pkg installer");
+    expect(workflow).toContain("bash scripts/build-macos-pkg.sh");
+    expect(workflow).toContain("-name '*.pkg'");
+
+    const buildPkgScript = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "build-macos-pkg.sh"),
+      "utf8",
+    );
+    const postinstallScript = fs.readFileSync(
+      path.join(REPO_ROOT, "scripts", "macos-pkg", "postinstall"),
+      "utf8",
+    );
+    expect(buildPkgScript).not.toContain("\r\n");
+    expect(postinstallScript).not.toContain("\r\n");
+    expect(buildPkgScript).toContain("pkgbuild");
+    expect(buildPkgScript).toContain("productbuild");
+    expect(buildPkgScript).toContain("BundleIsRelocatable false");
+    expect(postinstallScript).toContain("stat -f %u /dev/console");
+    expect(postinstallScript).toContain("networkhelper-service");
+    expect(postinstallScript).toContain("--allowed-uid");
+
+    // Verify macOS .pkg checksums are strictly validated when .pkg assets are uploaded
+    const relWithPkg = makeCompleteRelease("v1.5.7");
+    relWithPkg.assets.push(
+      { name: "NetworkHelper.Desktop_1.5.7_aarch64.pkg", size: 19_000_000 },
+      { name: "NetworkHelper.Desktop_1.5.7_x64.pkg", size: 19_400_000 },
+    );
+    const sumsMissingPkg = makeCompleteChecksums();
+    const failMissingPkg = verifyDraftReleaseAssets(relWithPkg, "v1.5.7", {
+      checksums: sumsMissingPkg,
+      requireChecksums: true,
+    });
+    expect(failMissingPkg.ok).toBe(false);
+    expect(failMissingPkg.errors.join("\n")).toContain("NetworkHelper.Desktop_1.5.7_aarch64.pkg");
+
+    const sumsWithPkg = {
+      ...sumsMissingPkg,
+      "SHA256SUMS-aarch64-apple-darwin.txt": [
+        sumsMissingPkg["SHA256SUMS-aarch64-apple-darwin.txt"].trim(),
+        `${"7".repeat(64)}  NetworkHelper.Desktop_1.5.7_aarch64.pkg`,
+      ].join("\n"),
+      "SHA256SUMS-x86_64-apple-darwin.txt": [
+        sumsMissingPkg["SHA256SUMS-x86_64-apple-darwin.txt"].trim(),
+        `${"8".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.pkg`,
+      ].join("\n"),
+    };
+    const passWithPkg = verifyDraftReleaseAssets(relWithPkg, "v1.5.7", {
+      checksums: sumsWithPkg,
+      requireChecksums: true,
+    });
+    expect(passWithPkg.ok).toBe(true);
+    expect(passWithPkg.verifiedInstallers["NetworkHelper.Desktop_1.5.7_aarch64.pkg"]).toBe(
+      "7".repeat(64),
+    );
+  });
 });

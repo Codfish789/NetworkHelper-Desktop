@@ -16,12 +16,14 @@ import {
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidOutboundInterface,
   isValidPrivateDomainSuffix,
   isValidResolverEntry,
   isValidRuleDomain,
   isValidSniMode,
   isValidSubscriptionInterval,
   isValidSystemDnsListen,
+  normalizeRuleDomainInput,
   parseClampedInt,
   parseProxyExtraPorts,
   parseStrictInteger,
@@ -311,6 +313,7 @@ describe("validation helpers", () => {
     expect(validateAdvancedSettingsDraft(validAdv)).toEqual({
       ok: true,
       values: {
+        outboundInterface: "",
         logMaxFileMB: 10,
         logMaxBackups: 5,
         proxyResponseHeaderTimeoutSec: 120,
@@ -335,6 +338,7 @@ describe("validation helpers", () => {
     ).toEqual({
       ok: true,
       values: {
+        outboundInterface: "",
         logMaxFileMB: 10,
         logMaxBackups: 5,
         proxyResponseHeaderTimeoutSec: 120,
@@ -451,15 +455,20 @@ describe("validation helpers", () => {
     expect(isValidExactRuleDomain("140.82.121.4")).toBe(false);
     expect(isValidExactRuleDomain("0x7f.0.0.1")).toBe(false);
 
-    // Controlled wildcard rule domains
+    // Controlled wildcard & glob rule domains (Core Phase 5)
     expect(isValidRuleDomain("github.com")).toBe(true);
     expect(isValidRuleDomain("*.example.com")).toBe(true);
     expect(isValidRuleDomain("*.sub.example.co.uk")).toBe(true);
+    expect(isValidRuleDomain("*.*.example.com")).toBe(true);
+    expect(isValidRuleDomain("a.*.example.com")).toBe(true);
+    expect(isValidRuleDomain("cdn-*.example.com")).toBe(true);
+    expect(isValidRuleDomain("s*.steamstatic.com")).toBe(true);
     expect(isValidRuleDomain("*")).toBe(false);
     expect(isValidRuleDomain("*.com")).toBe(false);
+    expect(isValidRuleDomain("cdn-*.com")).toBe(false);
     expect(isValidRuleDomain("**")).toBe(false);
-    expect(isValidRuleDomain("*.*.example.com")).toBe(false);
-    expect(isValidRuleDomain("a.*.example.com")).toBe(false);
+    expect(isValidRuleDomain("cdn-**.example.com")).toBe(false);
+    expect(isValidRuleDomain("a*-b*-c*-d*.example.com")).toBe(false);
     expect(isValidRuleDomain("*.localhost")).toBe(false);
     expect(isValidRuleDomain("*.1.1.1")).toBe(false);
 
@@ -600,6 +609,60 @@ describe("validation helpers", () => {
     ).toEqual({
       ok: false,
       errorKey: "settings.validationDnsPrivateDomainsLimit",
+    });
+  });
+
+  it("validates Phase-5 flexible domain patterns (mid-label globs, controlled re: regex) and outboundInterface names", () => {
+    expect(normalizeRuleDomainInput("  RE:^Edge-[0-9]+\\.example\\.com$ ")).toBe(
+      "re:^Edge-[0-9]+\\.example\\.com$",
+    );
+    expect(extractHostname("re:^cdn-[0-9]+\\.example\\.com$")).toBe(
+      "re:^cdn-[0-9]+\\.example\\.com$",
+    );
+    expect(extractHostname("CDN-*.Example.com")).toBe("cdn-*.example.com");
+
+    // Valid globs & regexes
+    expect(isValidRuleDomain("cdn-*.example.com")).toBe(true);
+    expect(isValidRuleDomain("s*.steamstatic.com")).toBe(true);
+    expect(isValidRuleDomain("a-*-b-*.example.com")).toBe(true);
+    expect(isValidRuleDomain("re:^cdn-[0-9]+\\.example\\.com$")).toBe(true);
+    expect(isValidRuleDomain("re:^s[0-9]+\\.steamstatic\\.com$")).toBe(true);
+
+    // Rejected catch-alls, malformed regex, excessive length, and invalid globs
+    expect(isValidRuleDomain("re:")).toBe(false);
+    expect(isValidRuleDomain("re:.*")).toBe(false);
+    expect(isValidRuleDomain("re:.+")).toBe(false);
+    expect(isValidRuleDomain("re:[unclosed")).toBe(false);
+    expect(isValidRuleDomain(`re:${"a".repeat(129)}`)).toBe(false);
+    expect(isValidRuleDomain("a-*-b-*-c-*-d-*.example.com")).toBe(false);
+    expect(isValidRuleDomain("cdn-**.example.com")).toBe(false);
+
+    // Outbound interface validation (Core Phase-5 netguard/ifacebind.go parity)
+    expect(isValidOutboundInterface("")).toBe(true);
+    expect(isValidOutboundInterface("Ethernet")).toBe(true);
+    expect(isValidOutboundInterface("Wi-Fi 2")).toBe(true);
+    expect(isValidOutboundInterface("en0")).toBe(true);
+    expect(isValidOutboundInterface("a".repeat(64))).toBe(true);
+    expect(isValidOutboundInterface("a".repeat(65))).toBe(false);
+    expect(isValidOutboundInterface("eth/0")).toBe(false);
+    expect(isValidOutboundInterface("eth\\0")).toBe(false);
+    expect(isValidOutboundInterface("eth0\n")).toBe(false);
+
+    const badIface = validateAdvancedSettingsDraft({
+      outboundInterface: "eth/0",
+      logMaxFileMBDraft: "10",
+      logMaxBackupsDraft: "5",
+      responseHeaderTimeoutSecDraft: "120",
+      proxyListen: "127.0.0.1:443",
+      proxyHttpListen: "127.0.0.1:80",
+      loopbackIP: "127.0.0.1",
+      dnsServerEnabled: false,
+      dnsServerListen: "127.0.0.1:5353",
+      customFeedUrlsText: "",
+    });
+    expect(badIface).toEqual({
+      ok: false,
+      errorKey: "settings.validationOutboundInterface",
     });
   });
 });

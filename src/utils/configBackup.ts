@@ -26,6 +26,7 @@ import {
   isValidLoopbackIP,
   isValidLoopbackListen,
   isValidLoopbackListenOrOff,
+  isValidOutboundInterface,
   isValidPrivateDomainSuffix,
   isValidRuleDomain,
   isValidSchedulerInterval,
@@ -92,6 +93,7 @@ const VALID_CDN_PROVIDERS = new Set<string>([
 const VALID_LOG_LEVELS = new Set<string>(["debug", "info", "warn", "error"]);
 const SAFE_CORE_CONFIG_SECTIONS = [
   "language",
+  "outboundInterface",
   "modes",
   "logging",
   "probe",
@@ -206,7 +208,7 @@ export function buildConfigBackupBundle(opts: {
     formatVersion: CONFIG_BACKUP_FORMAT_VERSION,
     exportedAt: new Date().toISOString(),
     ...(appVersion ? { appVersion } : {}),
-    desktopPrefs: { ...desktopPrefs },
+    desktopPrefs: normalizeDesktopPreferences(desktopPrefs),
     coreConfig,
     customRules,
     subscriptions,
@@ -227,6 +229,13 @@ export function extractSafeCoreConfigPatch(
     if (["auto", "en-US", "zh-CN", "zh-TW", "ja-JP"].includes(lang)) {
       patch.language = lang;
     }
+  }
+
+  if (
+    typeof rawCoreConfig.outboundInterface === "string" &&
+    isValidOutboundInterface(rawCoreConfig.outboundInterface)
+  ) {
+    patch.outboundInterface = rawCoreConfig.outboundInterface.trim();
   }
 
   const modes = asRecord(rawCoreConfig.modes);

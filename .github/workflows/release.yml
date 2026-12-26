@@ -168,6 +168,17 @@ jobs:
           else
             npx tauri build --config src-tauri/tauri.release.conf.json
           fi
+      - name: Build macOS .pkg installer
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross || false }}" = "true" ]; then
+            BUNDLE_DIR="target/${{ matrix.triple }}/release/bundle"
+          else
+            BUNDLE_DIR="target/release/bundle"
+          fi
+          bash scripts/build-macos-pkg.sh --target "${{ matrix.triple }}" --bundle-dir "$BUNDLE_DIR"
       - name: Collect installers and generate SHA256SUMS
         shell: bash
         run: |
@@ -180,7 +191,7 @@ jobs:
           else
             BUNDLE_DIR="target/release/bundle"
           fi
-          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*' -exec cp {} dist-bundles/ \;
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.pkg' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) ! -name 'linuxdeploy*' -exec cp {} dist-bundles/ \;
           ls -la dist-bundles
           FILES=(dist-bundles/*)
           if [ "${#FILES[@]}" -eq 0 ]; then

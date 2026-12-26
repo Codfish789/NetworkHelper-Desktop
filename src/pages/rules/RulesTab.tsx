@@ -26,10 +26,16 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { CoreSnapshot, JobSnapshot, Rule, RuleImportResponse } from "../../types/api";
+import type {
+  CoreSnapshot,
+  CustomScenarioPreset,
+  JobSnapshot,
+  Rule,
+  RuleImportResponse,
+} from "../../types/api";
 import type { RuleImportOptions } from "../../services/client";
 import { useI18n } from "../../i18n";
-import { SCENE_PRESETS, type ScenePresetId } from "../../utils/scenePresets";
+import { SCENE_PRESETS } from "../../utils/scenePresets";
 import {
   Badge,
   Button,
@@ -50,6 +56,11 @@ interface RulesTabProps {
   snapshot: CoreSnapshot;
   activeJob: JobSnapshot | null;
   focusSearchSeq?: number;
+  customPresets?: CustomScenarioPreset[];
+  onSaveCustomPresets?: (
+    presets: CustomScenarioPreset[],
+    action: "save" | "delete",
+  ) => Promise<void>;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
   onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
@@ -89,6 +100,8 @@ export function RulesTab({
   snapshot,
   activeJob,
   focusSearchSeq = 0,
+  customPresets = [],
+  onSaveCustomPresets,
   onProbe,
   onCancelJob,
   onSaveRule,
@@ -125,7 +138,11 @@ export function RulesTab({
   const [busy, setBusy] = useState(false);
   const [probing, setProbing] = useState(false);
   const [togglingAll, setTogglingAll] = useState(false);
-  const [applyingPreset, setApplyingPreset] = useState<ScenePresetId | null>(null);
+  const [applyingPreset, setApplyingPreset] = useState<string | null>(null);
+  const [savePresetOpen, setSavePresetOpen] = useState(false);
+  const [presetNameDraft, setPresetNameDraft] = useState("");
+  const [presetError, setPresetError] = useState("");
+  const [savingPreset, setSavingPreset] = useState(false);
   const [resettingBuiltins, setResettingBuiltins] = useState(false);
   const [resettingRuleId, setResettingRuleId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -253,11 +270,15 @@ export function RulesTab({
   const allRulesEnabled = rules.length > 0 && rules.every((r) => r.enabled);
   const hasBuiltins = rules.some((r) => r.builtin);
 
-  const handleApplyPreset = async (preset: (typeof SCENE_PRESETS)[number]) => {
+  const handleApplyGroupsPreset = async (
+    presetId: string,
+    groups: ReadonlySet<string>,
+    enableAll = false,
+  ) => {
     if (applyingPreset || rules.length === 0) return;
-    setApplyingPreset(preset.id);
+    setApplyingPreset(presetId);
     try {
-      if (preset.id === "all") {
+      if (enableAll) {
         await onToggleAllRules(true);
         return;
       }
@@ -270,7 +291,7 @@ export function RulesTab({
         groupStates.set(g, st);
       }
       for (const [groupName, st] of groupStates.entries()) {
-        const want = preset.groups.has(groupName);
+        const want = groups.has(groupName);
         if (want && st.enabled < st.total) {
           await onToggleGroup(groupName, true);
         } else if (!want && st.enabled > 0) {
@@ -281,6 +302,79 @@ export function RulesTab({
       // toast already displayed
     } finally {
       setApplyingPreset(null);
+    }
+  };
+
+  const handleApplyPreset = async (preset: (typeof SCENE_PRESETS)[number]) => {
+    await handleApplyGroupsPreset(preset.id, preset.groups, preset.id === "all");
+  };
+
+  const activeEnabledGroups = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const r of rules) {
+      if (!r.enabled) continue;
+      const g = (r.group || "Custom").trim();
+      if (g && !seen.has(g)) {
+        seen.add(g);
+        out.push(g);
+      }
+    }
+    return out;
+  }, [rules]);
+
+  const handleSaveCustomPreset = async () => {
+    if (!onSaveCustomPresets) return;
+    const trimmedName = presetNameDraft.trim().slice(0, 32);
+    if (!trimmedName) return;
+    if (activeEnabledGroups.length === 0) {
+      setPresetError(t("rules.savePresetEmptyGroups"));
+      return;
+    }
+    if (customPresets.length >= 16) {
+      setPresetError(t("rules.savePresetLimitHint"));
+      return;
+    }
+    const baseSlug =
+      trimmedName
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 24) || "preset";
+    const existingIds = new Set(customPresets.map((p) => p.id.toLowerCase()));
+    let id = `${baseSlug}-${Date.now().toString(36).slice(-4)}`;
+    let suffix = 1;
+    while (existingIds.has(id.toLowerCase())) {
+      id = `${baseSlug}-${suffix++}`;
+    }
+    setSavingPreset(true);
+    setPresetError("");
+    try {
+      await onSaveCustomPresets(
+        [...customPresets, { id, name: trimmedName, groups: activeEnabledGroups }],
+        "save",
+      );
+      setPresetNameDraft("");
+      setSavePresetOpen(false);
+    } catch {
+      // toast already displayed
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleDeleteCustomPreset = async (presetId: string) => {
+    if (!onSaveCustomPresets || savingPreset) return;
+    setSavingPreset(true);
+    try {
+      await onSaveCustomPresets(
+        customPresets.filter((p) => p.id !== presetId),
+        "delete",
+      );
+    } catch {
+      // toast already displayed
+    } finally {
+      setSavingPreset(false);
     }
   };
 
@@ -477,6 +571,51 @@ export function RulesTab({
                 {t(preset.labelKey)}
               </Button>
             ))}
+            {customPresets.map((cp) => (
+              <span
+                key={cp.id}
+                className="inline-flex items-center h-7 rounded-lg bg-[var(--surface)] border border-[var(--border)] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  aria-label={`${t("rules.presetsLabel")}: ${cp.name}`}
+                  disabled={Boolean(applyingPreset && applyingPreset !== cp.id)}
+                  onClick={() => void handleApplyGroupsPreset(cp.id, new Set(cp.groups))}
+                  className="h-full px-2.5 text-[11.5px] font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50"
+                >
+                  {cp.name}
+                </button>
+                {onSaveCustomPresets && (
+                  <button
+                    type="button"
+                    aria-label={t("rules.deletePresetAria", { name: cp.name })}
+                    title={t("rules.deletePresetAria", { name: cp.name })}
+                    disabled={savingPreset}
+                    onClick={() => void handleDeleteCustomPreset(cp.id)}
+                    className="h-full px-1.5 text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer disabled:opacity-40"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </span>
+            ))}
+            {onSaveCustomPresets && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="!h-7 !px-2 !text-[11.5px]"
+                icon={<Plus className="w-3 h-3" />}
+                title={customPresets.length >= 16 ? t("rules.savePresetLimitHint") : t("rules.savePresetBtn")}
+                disabled={customPresets.length >= 16 || savingPreset}
+                onClick={() => {
+                  setPresetNameDraft("");
+                  setPresetError("");
+                  setSavePresetOpen(true);
+                }}
+              >
+                {t("rules.savePresetBtn")}
+              </Button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -740,6 +879,75 @@ export function RulesTab({
           }
         }}
       />
+
+      <Dialog
+        open={savePresetOpen}
+        onClose={savingPreset ? () => {} : () => setSavePresetOpen(false)}
+        disableClose={savingPreset}
+        title={t("rules.savePresetTitle")}
+        closeLabel={t("common.close")}
+        maxWidthClass="max-w-[400px]"
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              disabled={savingPreset}
+              onClick={() => setSavePresetOpen(false)}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="primary"
+              loading={savingPreset}
+              disabled={!presetNameDraft.trim() || activeEnabledGroups.length === 0}
+              onClick={() => void handleSaveCustomPreset()}
+            >
+              {t("common.save")}
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          {presetError && (
+            <div
+              role="alert"
+              className="px-3 py-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] text-[12px]"
+            >
+              {presetError}
+            </div>
+          )}
+          <label className="block space-y-1">
+            <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+              {t("rules.savePresetNameLabel")}
+            </span>
+            <input
+              aria-label={t("rules.savePresetNameLabel")}
+              maxLength={32}
+              value={presetNameDraft}
+              onChange={(e) => {
+                setPresetNameDraft(e.target.value);
+                if (presetError) setPresetError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && presetNameDraft.trim() && activeEnabledGroups.length > 0) {
+                  void handleSaveCustomPreset();
+                }
+              }}
+              placeholder={t("rules.savePresetNamePlaceholder")}
+              className="w-full px-3 py-2 rounded-lg bg-[var(--bg)] border border-[var(--border)] text-[13px] text-[var(--text)] placeholder:text-[var(--muted)]"
+            />
+          </label>
+          <p className="text-[11.5px] text-[var(--text-secondary)]">
+            {activeEnabledGroups.length > 0
+              ? t("rules.savePresetGroupsSummary", {
+                  count: activeEnabledGroups.length,
+                  groups: activeEnabledGroups.join(", "),
+                })
+              : t("rules.savePresetEmptyGroups")}
+          </p>
+          <p className="text-[11px] text-[var(--muted)]">{t("rules.savePresetLimitHint")}</p>
+        </div>
+      </Dialog>
 
       <Dialog
         open={importOpen}

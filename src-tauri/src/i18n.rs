@@ -13,13 +13,14 @@ pub struct TrayStrings {
     pub status_idle: &'static str,
     pub status_active_prefix: &'static str,
     pub open: &'static str,
-    pub optimize: &'static str,
-    pub restore: &'static str,
-    pub flush_dns: &'static str,
+    pub start: &'static str,
+    pub update: &'static str,
+    pub stop: &'static str,
+    pub mode_menu: &'static str,
     pub mode_hosts: &'static str,
     pub mode_sni: &'static str,
     pub mode_combined: &'static str,
-    pub check_updates: &'static str,
+    pub flush_dns: &'static str,
     pub quit: &'static str,
     pub action_failed_prefix: &'static str,
     pub restore_failed: &'static str,
@@ -123,19 +124,20 @@ impl Locale {
     pub fn tray_strings(self) -> TrayStrings {
         match self {
             Locale::EnUS => TrayStrings {
-                tooltip: "NetworkHelper Desktop",
-                status_idle: "NetworkHelper · Idle",
-                status_active_prefix: "NetworkHelper · Active",
-                open: "Open NetworkHelper Desktop",
-                optimize: "Start / Update Acceleration",
-                restore: "Stop & Restore Hosts",
+                tooltip: "NetworkHelper",
+                status_idle: "Idle",
+                status_active_prefix: "Active",
+                open: "Open",
+                start: "Start",
+                update: "Update",
+                stop: "Stop",
+                mode_menu: "Mode",
+                mode_hosts: "Hosts",
+                mode_sni: "SNI",
+                mode_combined: "Combined",
                 flush_dns: "Flush DNS",
-                mode_hosts: "Mode: Hosts Optimize",
-                mode_sni: "Mode: SNI Guard",
-                mode_combined: "Mode: Combined",
-                check_updates: "Check for Updates",
-                quit: "Quit NetworkHelper Desktop",
-                action_failed_prefix: "Last action failed",
+                quit: "Quit",
+                action_failed_prefix: "Failed",
                 restore_failed: "Hosts restore failed",
                 restore_partial: "Hosts restore completed partially",
                 apply_failed: "Hosts update failed",
@@ -143,19 +145,20 @@ impl Locale {
                 flush_failed: "DNS cache flush failed",
             },
             Locale::ZhCN => TrayStrings {
-                tooltip: "NetworkHelper 桌面端",
-                status_idle: "NetworkHelper · 未启用",
-                status_active_prefix: "NetworkHelper · 已启用",
-                open: "打开 NetworkHelper 桌面端",
-                optimize: "启动 / 更新加速",
-                restore: "停止并还原 Hosts",
-                flush_dns: "刷新 DNS 缓存",
-                mode_hosts: "模式：Hosts 优化",
-                mode_sni: "模式：SNI 防护",
-                mode_combined: "模式：组合加速",
-                check_updates: "检查更新",
-                quit: "退出 NetworkHelper 桌面端",
-                action_failed_prefix: "上次操作失败",
+                tooltip: "NetworkHelper",
+                status_idle: "未启用",
+                status_active_prefix: "已启用",
+                open: "打开",
+                start: "开始",
+                update: "更新",
+                stop: "停止",
+                mode_menu: "模式",
+                mode_hosts: "Hosts",
+                mode_sni: "SNI",
+                mode_combined: "组合",
+                flush_dns: "刷新 DNS",
+                quit: "退出",
+                action_failed_prefix: "操作失败",
                 restore_failed: "Hosts 还原失败",
                 restore_partial: "Hosts 还原部分完成",
                 apply_failed: "Hosts 更新失败",
@@ -163,19 +166,20 @@ impl Locale {
                 flush_failed: "DNS 缓存刷新失败",
             },
             Locale::ZhTW => TrayStrings {
-                tooltip: "NetworkHelper 桌面端",
-                status_idle: "NetworkHelper · 未啟用",
-                status_active_prefix: "NetworkHelper · 已啟用",
-                open: "開啟 NetworkHelper 桌面端",
-                optimize: "啟動 / 更新加速",
-                restore: "停止並還原 Hosts",
-                flush_dns: "清除 DNS 快取",
-                mode_hosts: "模式：Hosts 最佳化",
-                mode_sni: "模式：SNI 防護",
-                mode_combined: "模式：組合加速",
-                check_updates: "檢查更新",
-                quit: "結束 NetworkHelper 桌面端",
-                action_failed_prefix: "上次操作失敗",
+                tooltip: "NetworkHelper",
+                status_idle: "未啟用",
+                status_active_prefix: "已啟用",
+                open: "開啟",
+                start: "開始",
+                update: "更新",
+                stop: "停止",
+                mode_menu: "模式",
+                mode_hosts: "Hosts",
+                mode_sni: "SNI",
+                mode_combined: "組合",
+                flush_dns: "清除 DNS",
+                quit: "結束",
+                action_failed_prefix: "操作失敗",
                 restore_failed: "Hosts 還原失敗",
                 restore_partial: "Hosts 還原部分完成",
                 apply_failed: "Hosts 更新失敗",
@@ -183,19 +187,20 @@ impl Locale {
                 flush_failed: "DNS 快取清除失敗",
             },
             Locale::JaJP => TrayStrings {
-                tooltip: "NetworkHelper デスクトップ",
-                status_idle: "NetworkHelper · 待機中",
-                status_active_prefix: "NetworkHelper · 有効",
-                open: "NetworkHelper デスクトップを開く",
-                optimize: "アクセラレーションを開始 / 更新",
-                restore: "停止して Hosts を復元",
-                flush_dns: "DNS キャッシュをフラッシュ",
-                mode_hosts: "モード: Hosts 最適化",
-                mode_sni: "モード: SNI 保護",
-                mode_combined: "モード: 併用",
-                check_updates: "アップデートを確認",
-                quit: "NetworkHelper デスクトップを終了",
-                action_failed_prefix: "前回の操作に失敗",
+                tooltip: "NetworkHelper",
+                status_idle: "待機中",
+                status_active_prefix: "有効",
+                open: "開く",
+                start: "開始",
+                update: "更新",
+                stop: "停止",
+                mode_menu: "モード",
+                mode_hosts: "Hosts",
+                mode_sni: "SNI",
+                mode_combined: "併用",
+                flush_dns: "DNS 更新",
+                quit: "終了",
+                action_failed_prefix: "操作失敗",
                 restore_failed: "Hosts の復元に失敗しました",
                 restore_partial: "Hosts の復元が一部のみ完了しました",
                 apply_failed: "Hosts の更新に失敗しました",
@@ -205,13 +210,33 @@ impl Locale {
         }
     }
 
-    /// Formats the localized tray menu live status header line.
+    /// Formats the localized tray menu live status header line (concise, no app name prefix).
     pub fn format_tray_status(self, active: bool, entry_count: usize) -> String {
         let s = self.tray_strings();
         if active && entry_count > 0 {
             format!("{} ({})", s.status_active_prefix, entry_count)
         } else {
             s.status_idle.to_string()
+        }
+    }
+
+    /// Formats the native hover tooltip (`NetworkHelper · Active (83)` / `NetworkHelper · Idle`).
+    pub fn format_tray_tooltip(self, active: bool, entry_count: usize) -> String {
+        let s = self.tray_strings();
+        format!(
+            "{} · {}",
+            s.tooltip,
+            self.format_tray_status(active, entry_count)
+        )
+    }
+
+    /// Returns the dynamic primary tray action label (`Start` when inactive, `Update` when active).
+    pub fn format_tray_primary_action(self, active: bool, entry_count: usize) -> &'static str {
+        let s = self.tray_strings();
+        if active && entry_count > 0 {
+            s.update
+        } else {
+            s.start
         }
     }
 
@@ -301,21 +326,25 @@ mod tests {
     }
 
     #[test]
-    fn tray_strings_non_empty_for_all_locales() {
+    fn tray_strings_concise_and_non_empty_for_all_locales() {
         for loc in [Locale::EnUS, Locale::ZhCN, Locale::ZhTW, Locale::JaJP] {
             let s = loc.tray_strings();
             assert!(!s.tooltip.is_empty());
             assert!(!s.status_idle.is_empty());
             assert!(!s.status_active_prefix.is_empty());
-            assert!(!s.open.is_empty());
-            assert!(!s.optimize.is_empty());
-            assert!(!s.restore.is_empty());
-            assert!(!s.flush_dns.is_empty());
+            assert!(!s.status_idle.contains("NetworkHelper"));
+            assert!(!s.status_active_prefix.contains("NetworkHelper"));
+            assert!(!s.open.is_empty() && !s.open.contains("NetworkHelper"));
+            assert!(!s.start.is_empty());
+            assert!(!s.update.is_empty());
+            assert_ne!(s.start, s.update);
+            assert!(!s.stop.is_empty());
+            assert!(!s.mode_menu.is_empty());
             assert!(!s.mode_hosts.is_empty());
             assert!(!s.mode_sni.is_empty());
             assert!(!s.mode_combined.is_empty());
-            assert!(!s.check_updates.is_empty());
-            assert!(!s.quit.is_empty());
+            assert!(!s.flush_dns.is_empty());
+            assert!(!s.quit.is_empty() && !s.quit.contains("NetworkHelper"));
             assert!(!s.action_failed_prefix.is_empty());
             assert!(!s.restore_failed.is_empty());
             assert!(!s.restore_partial.is_empty());
@@ -323,7 +352,11 @@ mod tests {
             assert!(!s.apply_partial.is_empty());
             assert!(!s.flush_failed.is_empty());
             assert!(loc.format_tray_status(true, 6).contains("(6)"));
+            assert!(!loc.format_tray_status(true, 6).contains("NetworkHelper"));
             assert_eq!(loc.format_tray_status(false, 0), s.status_idle);
+            assert_eq!(loc.format_tray_primary_action(false, 0), s.start);
+            assert_eq!(loc.format_tray_primary_action(true, 6), s.update);
+            assert!(loc.format_tray_tooltip(true, 6).contains("NetworkHelper"));
             let skipped = loc.format_skipped_rules(2, &["steam".into(), "github".into()]);
             assert!(skipped.contains('2'));
             assert!(skipped.contains("steam"));

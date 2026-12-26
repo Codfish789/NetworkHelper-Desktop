@@ -353,5 +353,11 @@ describe("configDraft diffing, extraction, and 3-way conflict reconciliation", (
         privateDomains: ["local", "office.internal"],
       },
     });
+
+    // Phase-5 outboundInterface extraction and minimal patch
+    expect(base.outboundInterface).toBe("");
+    expect(buildAdvancedPatch(diffFields(base, { ...base, outboundInterface: "Ethernet" }))).toEqual(
+      { outboundInterface: "Ethernet" },
+    );
   });
 });
