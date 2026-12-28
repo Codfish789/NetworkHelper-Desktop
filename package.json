@@ -1,11 +1,11 @@
 {
   "name": "networkhelper-desktop",
   "private": true,
-  "version": "1.11.0",
+  "version": "1.11.1",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "networkhelper": {
-    "coreRelease": "v1.9.0"
+    "coreRelease": "v1.9.1"
   },
   "scripts": {
     "dev": "vite",
