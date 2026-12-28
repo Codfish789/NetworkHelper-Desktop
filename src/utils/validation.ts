@@ -470,12 +470,23 @@ export function normalizeRuleDomainInput(raw: string): string {
   return trimmed.toLowerCase().replace(/\.$/, "");
 }
 
+// A regex owns the rest of its line, including commas inside {min,max}.
+export function splitDomainInput(raw: string, pasted = false): string[] {
+  return raw.split(/\r?\n/).flatMap((line) => {
+    const firstRegex = line.search(/(?:^|,)\s*re:/i);
+    const plain = firstRegex < 0 ? line : line.slice(0, firstRegex);
+    const parts = plain.split(pasted ? /[,\s]+/ : /,+/).map((s) => s.trim()).filter(Boolean);
+    if (firstRegex >= 0) parts.push(line.slice(firstRegex).replace(/^,/, "").trim());
+    return parts;
+  });
+}
+
 export const MAX_OUTBOUND_INTERFACE_LEN = 64;
 
 /**
  * Validates an optional outbound network interface name aligned with Core's
  * `netguard.ValidateOutboundInterfaceName`: empty = OS default routing;
- * non-empty max 64 chars, no control chars, `/`, or `\`.
+ * non-empty max 64 UTF-8 bytes, no control chars, `/`, or `\`.
  */
 export function isValidOutboundInterface(raw: string): boolean {
   for (let i = 0; i < raw.length; i++) {
@@ -485,7 +496,7 @@ export function isValidOutboundInterface(raw: string): boolean {
     }
   }
   const trimmed = raw.trim();
-  return trimmed.length <= MAX_OUTBOUND_INTERFACE_LEN;
+  return new TextEncoder().encode(trimmed).length <= MAX_OUTBOUND_INTERFACE_LEN;
 }
 
 function isLegacyNumericIPv4Label(lbl: string): boolean {
@@ -528,11 +539,48 @@ export function isValidExactRuleDomain(raw: string): boolean {
   return true;
 }
 
-const REGEX_CANARY_DOMAINS = [
-  "unrelated-canary-1.invalid",
-  "example.org",
-  "a.b",
-] as const;
+// Do not run a user-supplied expression through JavaScript's backtracking
+// engine. Core compiles RE2 and checks the complete grammar and catch-all
+// policy. These inexpensive checks cover common mistakes without stripping
+// inline flags, named groups, quoted text or counted repetitions.
+function looksLikeRE2(expr: string): boolean {
+  if (!expr || new TextEncoder().encode(expr).length > 128 || /^\^?\.[*+]\$?$/.test(expr)) {
+    return false;
+  }
+  let quoted = false;
+  let inClass = false;
+  let parens = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quoted) {
+      if (expr.startsWith("\\E", i)) {
+        quoted = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      const escaped = expr[++i];
+      if (!escaped) return false;
+      if (!inClass && escaped === "Q") quoted = true;
+      if (!inClass && /^[1-9]$/.test(escaped) && !/^[0-7]{2}/.test(expr.slice(i))) return false;
+    } else if (inClass) {
+      const posix = ch === "[" && /^\[:\^?[a-z]+:\]/.exec(expr.slice(i));
+      if (posix) i += posix[0].length - 1;
+      else if (ch === "]") inClass = false;
+    } else if (ch === "[") {
+      inClass = true;
+      if (expr[i + 1] === "^") i++;
+      if (expr[i + 1] === "]") i++;
+    } else if (ch === "(") {
+      if (/^\(\?(?:[=!]|<[=!])/.test(expr.slice(i))) return false;
+      parens++;
+    } else if (ch === ")" && --parens < 0) {
+      return false;
+    }
+  }
+  return !inClass && parens === 0;
+}
 
 /**
  * Returns true for a valid rule domain pattern aligned with Core Phase 5 (`netguard.ValidateRuleDomainPattern`):
@@ -540,7 +588,7 @@ const REGEX_CANARY_DOMAINS = [
  * - Prefix wildcard (`*.example.com`)
  * - Mid-label glob (`cdn-*.example.com`, `s*.steamstatic.com` — `[a-z0-9.*-]`, <=253 chars,
  *   1..3 `*`, no `**`, concrete >=2-label public tail suffix)
- * - Controlled regex (`re:<expr>` — <=128 chars, valid regex, rejects catch-alls matching all 3 canaries)
+ * - Controlled regex (`re:<expr>` — <=128 UTF-8 bytes, final RE2 validation by Core)
  */
 export function isValidRuleDomain(raw: string): boolean {
   for (let i = 0; i < raw.length; i++) {
@@ -552,16 +600,7 @@ export function isValidRuleDomain(raw: string): boolean {
 
   // 1. Controlled regex ("re:<expr>")
   if (trimmed.length >= 3 && trimmed.slice(0, 3).toLowerCase() === "re:") {
-    const expr = trimmed.slice(3).trim();
-    if (!expr || expr.length > 128) return false;
-    let re: RegExp;
-    try {
-      re = new RegExp(expr, "i");
-    } catch {
-      return false;
-    }
-    const matchedAll = REGEX_CANARY_DOMAINS.every((canary) => re.test(canary));
-    return !matchedAll;
+    return looksLikeRE2(trimmed.slice(3).trim());
   }
 
   // 2. Exact domain or wildcard/glob pattern

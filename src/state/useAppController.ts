@@ -33,7 +33,8 @@ import {
   DEMO_SNAPSHOT,
 } from "../services/demoData";
 import {
-  detectInitialLocale,
+  initialUiLocale,
+  loadLocale,
   normalizeLocale,
   translate,
   type LocaleCode,
@@ -159,7 +160,8 @@ export function useAppController() {
   const isDesktop = isTauriRuntime();
 
   const [activePage, setActivePage] = useState<NavPage>("home");
-  const [locale, setLocaleState] = useState<LocaleCode>(detectInitialLocale);
+  const [locale, setLocaleState] = useState<LocaleCode>(initialUiLocale);
+  const localeRequest = useRef(0);
   const [themePref, setThemePref] = useState<ThemePreference>(() =>
     readStored("nh.theme", ["auto", "light", "dark"] as const, "auto"),
   );
@@ -937,7 +939,7 @@ export function useAppController() {
             } else {
               bumpHostsCommitSeq();
               if (isInteractiveSource) {
-                if (outcome && outcome.entryCount === 0) {
+                if (outcome && outcome.entryCount === 0 && !outcome.dynamicEntryCount) {
                   pushToast("info", translate(localeRef.current, "preview.noCandidates"));
                 } else {
                   pushToast("success", translate(localeRef.current, "toast.appliedSuccess"));
@@ -1127,7 +1129,7 @@ export function useAppController() {
   // Keep system tray status indicator, badge dot, and active mode radio items synced with latest snapshot.
   useEffect(() => {
     if (!isDesktop || !snapshot) return;
-    const entryCount = snapshot.hosts?.entryCount ?? 0;
+    const entryCount = (snapshot.hosts?.entryCount ?? 0) + (snapshot.hosts?.dynamicEntryCount ?? 0);
     const active = entryCount > 0;
     const effectiveMode = snapshot.modes?.effectiveMode || "off";
     const warning = Boolean(
@@ -1138,7 +1140,9 @@ export function useAppController() {
     const key = `${active}|${entryCount}|${effectiveMode}|${warning}`;
     if (lastTrayStatusKeyRef.current === key) return;
     lastTrayStatusKeyRef.current = key;
-    void desktopClient.updateTrayStatus(active, entryCount, effectiveMode, warning).catch(() => {});
+    void desktopClient.updateTrayStatus(active, entryCount, effectiveMode, warning).catch(() => {
+      if (lastTrayStatusKeyRef.current === key) lastTrayStatusKeyRef.current = "";
+    });
   }, [health, isDesktop, snapshot]);
 
   // Refresh contextual data on page transitions
@@ -1194,6 +1198,16 @@ export function useAppController() {
   const setLocale = useCallback(
     async (next: LocaleCode) => {
       const normalized = normalizeLocale(next);
+      const request = ++localeRequest.current;
+      try {
+        await loadLocale(normalized);
+      } catch (error) {
+        if (request === localeRequest.current) {
+          pushToast("error", translate(localeRef.current, "toast.actionFailed", { error: String(error) }));
+        }
+        return;
+      }
+      if (request !== localeRequest.current) return;
       setLocaleState(normalized);
       try {
         localStorage.setItem("nh.locale", normalized);

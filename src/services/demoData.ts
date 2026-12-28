@@ -79,6 +79,8 @@ export const DEMO_SNAPSHOT: CoreSnapshot = {
       icmp: true,
       tlsCheck: true,
       preferFamily: "dual",
+      cloudflareCustomIPs: ["104.16.132.229", "172.64.155.209"],
+      cdnCustomIPs: { cloudflare: ["104.16.132.229", "172.64.155.209"] },
       cdnSources: {},
     },
     score: {

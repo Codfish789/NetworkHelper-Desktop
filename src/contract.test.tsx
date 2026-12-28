@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const invokeMock = vi.fn();
@@ -78,7 +78,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Proxy SNI strategy must use Core enum (`auto`/`random`/`empty`/`real`) and exact `cloudflareCustomIPs`
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("tab", { name: "Random" }));
+    await user.click(await screen.findByRole("tab", { name: "Random" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
         patch: { expectedVersion: 12, proxySniMode: "random" },
@@ -119,7 +119,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2b. Rules Probe and Enable All actions invoke Core commands cleanly
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Probe" }));
+    await user.click(await screen.findByRole("button", { name: "Probe" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_start_probe", {
         ruleIds: undefined,
@@ -137,7 +137,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Language switch must send `language` (never `locale`)
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.selectOptions(screen.getByRole("combobox", { name: "Language" }), "zh-CN");
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Language" }), "zh-CN");
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
         patch: { expectedVersion: 12, language: "zh-CN" },
@@ -238,7 +238,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Typing multiple characters in Add Subscription must NOT lose focus to the Close button
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    await user.click(await screen.findByRole("tab", { name: "Subscriptions" }));
     await user.click(screen.getByRole("button", { name: "Add Subscription" }));
 
     const dialog = screen.getByRole("dialog");
@@ -257,7 +257,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("switch", { name: "Auto-start" }));
+    await user.click(await screen.findByRole("switch", { name: "Auto-start" }));
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     expect(saveButtons[0]).toBeEnabled();
     await user.click(saveButtons[0]);
@@ -277,8 +277,11 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Edit GitHub Core & API" }));
+    await user.click(await screen.findByRole("button", { name: "Edit GitHub Core & API" }));
     const dialog = screen.getByRole("dialog");
+    const editedName = within(dialog).getByLabelText("Display Name");
+    await user.clear(editedName);
+    await user.type(editedName, "Edited name");
     await user.click(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
@@ -286,7 +289,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
         "core_patch_rule",
         expect.objectContaining({
           id: "github-core",
-          patch: expect.objectContaining({ port: 0 }),
+          patch: { name: "Edited name", expectedVersion: DEMO_SNAPSHOT.rulesVersion },
         }),
       );
     });
@@ -294,7 +297,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Saving Edge IP Auto-Update sends only the edited field so untouched server-side fields are preserved
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("switch", { name: "Auto-apply" }));
+    await user.click(await screen.findByRole("switch", { name: "Auto-apply" }));
     const saveButtons = screen.getAllByRole("button", { name: "Save" });
     await user.click(saveButtons[2]);
 
@@ -423,11 +426,11 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     // Activated state shows Activated badge and Stop button
     await waitFor(() => {
       expect(screen.getByText("Activated")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Restore mappings" })).toBeInTheDocument();
     });
 
     // Clicking Stop invokes core_restore_hosts and returns to Not Enabled + Start
-    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await user.click(screen.getByRole("button", { name: "Restore mappings" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_restore_hosts", { fromBackup: false });
       expect(screen.getByText("Not Enabled")).toBeInTheDocument();
@@ -609,7 +612,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Subscription Preview displays signatureValid and Sync & Apply Now triggers cert prompt when untrusted
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    await user.click(await screen.findByRole("tab", { name: "Subscriptions" }));
     const previewBtns = screen.getAllByRole("button", { name: "Preview" });
     await user.click(previewBtns[0]);
     const subDialog = await screen.findByRole("dialog");
@@ -622,7 +625,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Cloudflare refresh soft lastError displays error toast rather than success
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
+    await user.click(await screen.findByRole("button", { name: /CDN Edge IPs/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
     expect(await screen.findByText(/upstream 503/)).toBeInTheDocument();
   });
@@ -750,7 +753,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Proxy: refresh all vs single provider (Bunny CDN) + inline lastError display
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
+    await user.click(await screen.findByRole("button", { name: /CDN Edge IPs/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Public Lists" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_cloudflare_refresh", undefined);
@@ -766,7 +769,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Settings: Scheduled Speed Test independent save + Run Now tracking returned JobSnapshot
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    const intervalInputs = screen.getAllByLabelText("Interval (sec)");
+    const intervalInputs = (await screen.findAllByLabelText("Interval (sec)"));
     const intervalInput = intervalInputs[0];
     await user.clear(intervalInput);
     await user.type(intervalInput, "1800");
@@ -811,7 +814,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Activity: Speed column shows formatted throughput
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    expect(screen.getByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
+    expect(await screen.findByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
     expect(screen.getByText("12.16 MB/s")).toBeInTheDocument();
     expect(screen.getByText("743 KB/s")).toBeInTheDocument();
   });
@@ -888,7 +891,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
 
     // Renders structured fields and lastError warning badge
     expect(await screen.findByText("Structured probe trace")).toBeInTheDocument();
@@ -1024,7 +1027,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    const runNowBtn = screen.getAllByRole("button", { name: "Run Now" })[0];
+    const runNowBtn = (await screen.findAllByRole("button", { name: "Run Now" }))[0];
     expect(runNowBtn).toBeDisabled();
 
     // Complete probe job and transition to Activated state
@@ -1052,7 +1055,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Home" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Update" })).toBeEnabled();
-      expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Restore mappings" })).toBeEnabled();
     });
 
     // 3. When Activated and apply job starts, Hero keeps Update (disabled) + Stop (disabled), NOT Start
@@ -1073,9 +1076,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
       });
     });
     expect(screen.getByRole("button", { name: "Update" })).toBeDisabled();
-    const stopButtons = screen.getAllByRole("button", { name: "Stop" });
-    expect(stopButtons.length).toBeGreaterThanOrEqual(2);
-    expect(stopButtons[stopButtons.length - 1]).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Stop" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Restore mappings" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
   });
 
@@ -1134,13 +1136,13 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Restore mappings" })).toBeInTheDocument();
     });
 
-    // 1. Stop failure in ApplyOutcome surfaces error toast instead of "Optimization stopped"
-    await user.click(screen.getByRole("button", { name: "Stop" }));
+    // 1. Stop failure in ApplyOutcome surfaces error toast instead of "Mappings restored"
+    await user.click(screen.getByRole("button", { name: "Restore mappings" }));
     expect(await screen.findByText(/hosts file locked by endpoint policy/)).toBeInTheDocument();
-    expect(screen.queryByText("Optimization stopped")).not.toBeInTheDocument();
+    expect(screen.queryByText("Mappings restored")).not.toBeInTheDocument();
 
     // 2. Restore backup partialSuccess surfaces warning toast instead of plain success
     restoreOutcome = {
@@ -1158,7 +1160,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Single-provider Fastly refresh ignores unrelated stale Cloudflare/Bunny errors
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
+    await user.click(await screen.findByRole("button", { name: /CDN Edge IPs/i }));
     const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
     await user.click(within(providerTabs).getByRole("tab", { name: /Fastly/i }));
     await user.click(screen.getByRole("button", { name: "Refresh Fastly" }));
@@ -1258,7 +1260,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
     expect(await screen.findByText("Old instance boot log")).toBeInTheDocument();
 
     // Core restart (new instanceId) resets old logs and replaces with fresh logs without seq:1 collision!
@@ -1461,7 +1463,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
 
     // Apply server-side component filter (level filtering is client-side over the fetched window)
     const compSelect = screen.getByRole("combobox", { name: "Filter by component" });
@@ -1790,7 +1792,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Manual Check for Updates lives in Settings and triggers a fresh check
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(screen.getByText("Up to date")).toBeInTheDocument();
+    expect(await screen.findByText("Up to date")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Check for Updates" }));
 
     await waitFor(() => {
@@ -1918,9 +1920,8 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Settings" }));
 
     // 1. Disjoint Speed Test edit: Client A edits only intervalSec while Client B enables applyOnSuccess (v12 -> v13)
-    const speedIntervalInput = screen.getAllByLabelText("Interval (sec)")[0];
-    await user.clear(speedIntervalInput);
-    await user.type(speedIntervalInput, "1800");
+    const speedIntervalInput = (await screen.findAllByLabelText("Interval (sec)"))[0];
+    fireEvent.change(speedIntervalInput, { target: { value: "1800" } });
 
     // Simulate Client B saving applyOnSuccess=true and triggering background snapshot refresh before Client A saves
     serverConfig.speedTestSchedule.applyOnSuccess = true;
@@ -1958,8 +1959,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. True same-field conflict on Speed Test intervalSec: Client A edits 1800 -> 2400 while Client B edits 1800 -> 900 and disables applyOnSuccess (v14 -> v15)
     patchLog.length = 0;
-    await user.clear(speedIntervalInput);
-    await user.type(speedIntervalInput, "2400");
+    fireEvent.change(speedIntervalInput, { target: { value: "2400" } });
 
     serverConfig.speedTestSchedule.intervalSec = 900;
     serverConfig.speedTestSchedule.applyOnSuccess = false;
@@ -1999,8 +1999,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     // 3. Scheduler disjoint rebase: Client A edits healthCheckSec while Client B edits refreshIntervalSec (v16 -> v17)
     patchLog.length = 0;
     const healthInput = screen.getByLabelText("Health interval (sec)");
-    await user.clear(healthInput);
-    await user.type(healthInput, "600");
+    fireEvent.change(healthInput, { target: { value: "600" } });
 
     serverConfig.scheduler.refreshIntervalSec = 900;
     configVersion = 17;
@@ -2038,7 +2037,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 5. Logging settings disjoint rebase + true same-field conflict in Activity -> Logs
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
 
     // Disjoint: Client B disables file logging (v20 -> v21), Client A switches verbosity to Debug
     patchLog.length = 0;
@@ -2142,7 +2141,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     await user.click(screen.getByRole("button", { name: "Settings" }));
 
     // 1. Initial inputs come from snapshot.config.scheduler (0 and 300), NOT stale stopped runtime values (123 and 456)
-    const refreshInput = screen.getByLabelText("Refresh interval (sec)");
+    const refreshInput = await screen.findByLabelText("Refresh interval (sec)");
     const healthInput = screen.getByLabelText("Health interval (sec)");
     const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
     expect(refreshInput).toHaveValue(0);
@@ -2315,7 +2314,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
     await user.click(screen.getByRole("button", { name: "Settings" }));
 
-    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    const saveButtons = (await screen.findAllByRole("button", { name: "Save" }));
     const schedSwitch = screen.getByRole("switch", { name: "Auto-start" });
     const healthInput = screen.getByLabelText("Health interval (sec)");
 
@@ -2514,7 +2513,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     expect((editor as HTMLTextAreaElement).value).toContain("9.9.9.9 failed-write.example.com");
 
     // 3. Restore (Stop) with hostsCommitted=true, partialSuccess=true, success=false -> warning toast (not Action failed!)
-    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await user.click(screen.getByRole("button", { name: "Restore mappings" }));
     expect(await screen.findByText(/Applied with warnings:.*state persistence warning/i)).toBeInTheDocument();
 
     // 4. Async apply job completing with hostsCommitted=true, partialSuccess=true, success=false -> warning toast!
@@ -2597,7 +2596,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
     });
 
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
 
     // 1. While full log query is in flight, `logs.cleared` arrives followed by a brand-new post-clear live SSE log entry!
     const delayedFullResolve = pendingLogResolvers[pendingLogResolvers.length - 1];
@@ -3022,7 +3021,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Rules reset & Subscriptions contract
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: /Reset to default GitHub Core/i }));
+    await user.click(await screen.findByRole("button", { name: /Reset to default GitHub Core/i }));
     expect(invokeMock).toHaveBeenCalledWith("core_reset_rule", { id: "github-core" });
     await user.click(screen.getByRole("button", { name: "Reset Built-ins" }));
     const resetDialog = await screen.findByRole("dialog");
@@ -3082,7 +3081,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Proxy download CA PEM
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: "Download PEM" }));
+    await user.click(await screen.findByRole("button", { name: "Download PEM" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_download_ca_cert", undefined);
       expect(invokeMock).toHaveBeenCalledWith(
@@ -3180,7 +3179,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // Settings: Desktop prefs, no redundant start/stop after saving speed test / IP update, and dirty nav guard
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("switch", { name: "Launch on sign-in" }));
+    await user.click(await screen.findByRole("switch", { name: "Launch on sign-in" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith(
         "desktop_set_preferences",
@@ -3368,7 +3367,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Subscriptions Sync All forwards force: false when unchecked and force: true when Force sync is checked
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("tab", { name: "Subscriptions" }));
+    await user.click(await screen.findByRole("tab", { name: "Subscriptions" }));
     await user.click(screen.getByRole("button", { name: "Sync All" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_sync_all_subscriptions", {
@@ -3588,7 +3587,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Activity -> Test a Domain calls core_diagnose_domain with extracted host & fresh flag
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.type(screen.getByLabelText("Test a Domain"), "https://github.com/org/repo");
+    await user.type(await screen.findByLabelText("Test a Domain"), "https://github.com/org/repo");
     await user.click(screen.getByRole("switch", { name: "Fresh" }));
     await user.click(screen.getByRole("button", { name: "Diagnose" }));
 
@@ -3602,7 +3601,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Rules -> Edit existing rule sends Phase-2 override fields cleanly via core_patch_rule
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Edit GitHub Core & API" }));
+    await user.click(await screen.findByRole("button", { name: "Edit GitHub Core & API" }));
     const editDialog = screen.getByRole("dialog");
     await user.click(within(editDialog).getByRole("button", { name: "Advanced options" }));
     await user.selectOptions(
@@ -3741,7 +3740,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Proxy -> Forward HTTP/SOCKS5 + Extra Ports + QUIC patch & Firefox Enterprise Policy fetch
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
+    await user.click(await screen.findByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_ca_firefox_policy", undefined);
     });
@@ -3779,7 +3778,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Settings -> Probe Tuning dualStackLoopback, Alerts masked token badge + Test Alert + Core update check
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: /Probe & Scoring Tuning/i }));
+    await user.click(await screen.findByRole("button", { name: /Probe & Scoring Tuning/i }));
     await user.click(screen.getByRole("switch", { name: "Dual-stack loopback (127.0.0.1 + ::1)" }));
     const tuningSaves = screen.getAllByRole("button", { name: "Save" });
     await user.click(tuningSaves[tuningSaves.length - 1]);
@@ -3983,7 +3982,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Proxy -> ECH strategy + Firefox Policy & Git CA Trust IPC
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("tab", { name: "ECH" }));
+    await user.click(await screen.findByRole("tab", { name: "ECH" }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_patch_config", {
         patch: expect.objectContaining({ proxySniMode: "ech" }),
@@ -4014,7 +4013,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Activity -> Diagnostics `use_ech` one-click remediation
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    const diagInput = screen.getByLabelText("Test a Domain");
+    const diagInput = await screen.findByLabelText("Test a Domain");
     await user.type(diagInput, "cloudflare.com");
     await user.click(screen.getByRole("button", { name: "Diagnose" }));
     const echFixBtn = await screen.findByRole("button", { name: "Switch to ECH" });
@@ -4027,7 +4026,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Settings -> Local DNS System Active + Restore System DNS + Private Domains save
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    await user.click(await screen.findByRole("button", { name: /Advanced Settings/i }));
     expect(screen.getByText("System DNS Active")).toBeInTheDocument();
     expect(screen.getByText(/Interfaces: Ethernet/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Restore System DNS" }));
@@ -4162,7 +4161,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 1. Rules -> Save & delete custom preset persists via desktop_set_preferences
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Save Preset" }));
+    await user.click(await screen.findByRole("button", { name: "Save Preset" }));
     const presetDialog = screen.getByRole("dialog");
     await user.type(within(presetDialog).getByLabelText("Preset Name"), "DevOps");
     await user.click(within(presetDialog).getByRole("button", { name: "Save" }));
@@ -4188,7 +4187,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 2. Proxy -> Dev Tools & Browser CA Trust calls desktop_devtools_ca_status / apply / remove
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
+    await user.click(await screen.findByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("desktop_devtools_ca_status", undefined);
     });
@@ -4203,7 +4202,7 @@ describe("Desktop <-> Core Control API v1 contracts (mocked Tauri)", () => {
 
     // 3. Settings -> Advanced Settings fetches core_network_interfaces and patches outboundInterface
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    await user.click(await screen.findByRole("button", { name: /Advanced Settings/i }));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("core_network_interfaces", undefined);
     });

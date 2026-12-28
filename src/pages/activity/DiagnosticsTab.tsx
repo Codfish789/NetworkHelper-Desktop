@@ -706,6 +706,11 @@ export function DiagnosticsTab({
                     <div className="font-mono text-[var(--text)] truncate mt-0.5 tabular-nums">
                       {diagnoseReport.hostsMappedIp || "—"}
                     </div>
+                    {!!diagnoseReport.appliedIps?.length && (
+                      <div className="break-all mt-1 text-[var(--text-secondary)]">
+                        {t("activity.appliedIps")} · {diagnoseReport.appliedIps.join(", ")}
+                      </div>
+                    )}
                   </div>
                   <div className="px-2.5 py-2 rounded-lg bg-[var(--bg)] border border-[var(--divider)]">
                     <div className="text-[10.5px] text-[var(--muted)]">

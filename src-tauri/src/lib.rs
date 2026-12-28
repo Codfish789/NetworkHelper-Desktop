@@ -90,6 +90,8 @@ pub fn run() {
             prefs: prefs_state,
         })
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            updater::cleanup_previous_appimage_update();
             // Create configured windows programmatically so elevated Windows runs bind WebView2
             // explicitly to the admin-private ProgramData profile instead of Medium-IL %LOCALAPPDATA%.
             let window_configs = app.config().app.windows.clone();
@@ -164,6 +166,8 @@ pub fn run() {
             commands::core_reset_rule,
             commands::core_reset_builtin_rules,
             commands::core_toggle_group,
+            commands::core_apply_rule_selection,
+            commands::core_restore_rules,
             commands::core_import_rules,
             commands::core_export_rules,
             commands::core_patch_config,

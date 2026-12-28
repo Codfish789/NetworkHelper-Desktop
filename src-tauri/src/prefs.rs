@@ -15,13 +15,12 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub const PREFS_FILE_NAME: &str = "desktop-prefs.json";
-const MAX_PREFS_FILE_BYTES: u64 = 64 * 1024;
+// Explicit rule selections can be substantially larger than legacy group presets.
+const MAX_PREFS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_EXPORT_TEXT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CUSTOM_PRESETS: usize = 16;
-pub const MAX_CUSTOM_PRESET_NAME_CHARS: usize = 32;
+pub const MAX_CUSTOM_PRESET_NAME_CHARS: usize = 48;
 const MAX_CUSTOM_PRESET_ID_LEN: usize = 48;
-const MAX_CUSTOM_PRESET_GROUPS: usize = 64;
-const MAX_CUSTOM_PRESET_GROUP_CHARS: usize = 64;
 
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -39,16 +38,19 @@ fn default_log_level() -> String {
     "info".to_string()
 }
 
-/// User-saved scenario preset mapping a custom label to a set of rule group names.
+/// Whole groups and individually selected rules in partially enabled groups.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomScenarioPreset {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default)]
+    pub rule_ids: Vec<String>,
 }
 
-/// Sanitizes and bounds user-defined scenario presets (cap 16, name max 32 chars, clean ASCII IDs, non-empty groups).
+/// Accepts both legacy group presets and selections composed solely of rule IDs.
 pub fn sanitize_custom_presets(raw: &[CustomScenarioPreset]) -> Vec<CustomScenarioPreset> {
     let mut out = Vec::with_capacity(raw.len().min(MAX_CUSTOM_PRESETS));
     let mut seen_ids = std::collections::HashSet::new();
@@ -70,25 +72,28 @@ pub fn sanitize_custom_presets(raw: &[CustomScenarioPreset]) -> Vec<CustomScenar
             continue;
         }
 
-        let mut clean_groups = Vec::new();
-        let mut seen_groups = std::collections::HashSet::new();
-        for g in &item.groups {
-            if clean_groups.len() >= MAX_CUSTOM_PRESET_GROUPS {
-                break;
-            }
-            let cg: String = g
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim()
-                .chars()
-                .take(MAX_CUSTOM_PRESET_GROUP_CHARS)
-                .collect();
-            if !cg.is_empty() && seen_groups.insert(cg.clone()) {
-                clean_groups.push(cg);
-            }
+        // Never truncate identifiers or selections. A shorter group name can
+        // resolve to another group, and partial selections disable unrelated rules.
+        if item
+            .groups
+            .iter()
+            .chain(&item.rule_ids)
+            .any(|id| id.trim().chars().any(char::is_control))
+        {
+            continue;
         }
-        if clean_groups.is_empty() {
+        let clean_values = |items: &[String]| {
+            let mut seen = std::collections::HashSet::new();
+            items
+                .iter()
+                .map(|id| id.trim())
+                .filter(|id| !id.is_empty() && seen.insert(*id))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let clean_groups = clean_values(&item.groups);
+        let rule_ids = clean_values(&item.rule_ids);
+        if clean_groups.is_empty() && rule_ids.is_empty() {
             continue;
         }
 
@@ -127,6 +132,7 @@ pub fn sanitize_custom_presets(raw: &[CustomScenarioPreset]) -> Vec<CustomScenar
             id: clean_id,
             name: clean_name,
             groups: clean_groups,
+            rule_ids,
         });
     }
     out
@@ -395,6 +401,26 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// An existing Git SChannel setting can belong to nhctl or the user. Record
+// ownership only when Desktop actually enabled a previously unset backend.
+const SCHANNEL_MARKER: &str = "desktop-git-schannel";
+
+pub(crate) fn owns_git_schannel(dir: &Path) -> bool {
+    read_bounded_regular_file(&dir.join(SCHANNEL_MARKER), 32).as_deref() == Some("schannel\n")
+}
+
+pub(crate) fn record_git_schannel(dir: &Path, owned: bool) -> Result<(), String> {
+    let path = dir.join(SCHANNEL_MARKER);
+    if owned {
+        ensure_prefs_dir(dir)?;
+        write_file_atomic(&path, b"schannel\n")
+    } else if owns_git_schannel(dir) {
+        std::fs::remove_file(&path).map_err(|err| format!("remove {}: {err}", path.display()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Loads `desktop-prefs.json` from `dir`, falling back to defaults if absent or invalid.
 pub fn load_preferences_from(dir: &Path) -> DesktopPreferences {
     let path = dir.join(PREFS_FILE_NAME);
@@ -423,11 +449,27 @@ pub fn save_preferences_to(
 ) -> Result<DesktopPreferences, String> {
     let mut normalized = prefs.clone();
     normalized.log_level = normalize_log_level(&prefs.log_level)?.to_string();
+    if prefs.custom_presets.len() > MAX_CUSTOM_PRESETS
+        || prefs.custom_presets.iter().any(|preset| {
+            preset
+                .groups
+                .iter()
+                .chain(&preset.rule_ids)
+                .any(|item| item.trim().chars().any(char::is_control))
+        })
+    {
+        return Err("Too many presets or an invalid group/rule identifier.".into());
+    }
     normalized.custom_presets = sanitize_custom_presets(&prefs.custom_presets);
     ensure_prefs_dir(dir)?;
     let path = dir.join(PREFS_FILE_NAME);
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("serialize desktop preferences: {}", e))?;
+    if json.len() as u64 + 1 > MAX_PREFS_FILE_BYTES {
+        return Err(
+            "Desktop preferences are too large to reload. Reduce the saved selections.".into(),
+        );
+    }
     write_file_atomic(&path, format!("{}\n", json).as_bytes())?;
     Ok(normalized)
 }
@@ -1090,6 +1132,7 @@ mod tests {
                 id: "my-work".into(),
                 name: "Work Stack".into(),
                 groups: vec!["Developer".into(), "AI".into()],
+                rule_ids: vec!["selected".into()],
             }],
         };
         let saved = save_preferences_to(&dir, &custom).expect("save prefs");
@@ -1107,6 +1150,38 @@ mod tests {
     }
 
     #[test]
+    fn preset_selection_is_not_truncated_at_legacy_group_limits() {
+        let sample = CustomScenarioPreset {
+            id: "wide".into(),
+            name: "Wide".into(),
+            groups: (0..100).map(|n| format!("{}{n}", "A".repeat(80))).collect(),
+            rule_ids: (0..1500).map(|n| format!("R{n}")).collect(),
+        };
+        let out = sanitize_custom_presets(std::slice::from_ref(&sample));
+        assert_eq!(out[0], sample);
+    }
+
+    #[test]
+    fn preset_selection_supports_legacy_groups_mixed_and_id_only_records() {
+        let data = serde_json::json!([
+            {"id":"legacy","name":"All","groups":["Work"]},
+            {"id":"mixed","name":"Some","groups":["Work"],"ruleIds":["one","one"," two "]},
+            {"id":"ids","name":"界".repeat(49),"ruleIds":["Only-ID"]}
+        ]);
+        let presets: Vec<CustomScenarioPreset> = serde_json::from_value(data).unwrap();
+        let normalized = sanitize_custom_presets(&presets);
+        assert_eq!(normalized.len(), 3);
+        assert!(normalized[0].rule_ids.is_empty());
+        assert_eq!(normalized[1].rule_ids, ["one", "two"]);
+        assert_eq!(normalized[2].name.chars().count(), 48);
+        assert!(normalized[2].groups.is_empty());
+        assert_eq!(
+            serde_json::to_value(&normalized).unwrap()[2]["ruleIds"][0],
+            "Only-ID"
+        );
+    }
+
+    #[test]
     fn sanitize_custom_presets_enforces_cap_name_length_id_sanitization_and_dedup() {
         let mut raw = Vec::new();
         for i in 0..20 {
@@ -1117,11 +1192,12 @@ mod tests {
                     "dup-id".into()
                 },
                 name: if i == 0 {
-                    format!("  {}  ", "A".repeat(45))
+                    format!("  {}  ", "A".repeat(MAX_CUSTOM_PRESET_NAME_CHARS + 1))
                 } else {
                     format!("Preset\x07 {}", i)
                 },
                 groups: vec!["Dev".into(), "Dev".into(), "  ".into(), "AI\n".into()],
+                rule_ids: Vec::new(),
             });
         }
         // Empty name and empty groups should be dropped cleanly
@@ -1130,11 +1206,13 @@ mod tests {
                 id: "empty-name".into(),
                 name: "   \n\t ".into(),
                 groups: vec!["Dev".into()],
+                rule_ids: Vec::new(),
             },
             CustomScenarioPreset {
                 id: "empty-groups".into(),
                 name: "Valid".into(),
                 groups: vec!["   ".into()],
+                rule_ids: Vec::new(),
             },
         ]);
         assert!(filtered.is_empty());

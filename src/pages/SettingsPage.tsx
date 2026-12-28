@@ -64,6 +64,7 @@ import {
   isValidAlertUrl,
   isValidResolverEntry,
   isValidRuleDomain,
+  splitDomainInput,
   isValidSystemDnsListen,
   LOG_MAX_BACKUPS,
   LOG_MAX_FILE_MB,
@@ -82,6 +83,7 @@ import {
   validateSpeedTestDraft,
 } from "../utils/validation";
 import {
+  reconcileConfigConflict,
   extractAdvancedSettings,
   extractAlertsSettings,
   extractIpAutoUpdateSettings,
@@ -95,6 +97,7 @@ import {
   type ConfigSaveResult,
   type IpAutoUpdateSettingsValues,
   type ProbeTuningSettingsValues,
+  type ResolversSettingsValues,
   type SchedulerSettingsValues,
   type SpeedTestSettingsValues,
 } from "../utils/configDraft";
@@ -125,12 +128,13 @@ interface SettingsPageProps {
   onSaveAdvanced?: (
     submission: ConfigGroupSubmission<AdvancedSettingsValues>,
   ) => Promise<ConfigSaveResult<AdvancedSettingsValues> | void>;
-  onSaveResolvers?: (opts: {
-    resolvers: ResolverConfig[];
-    fallbackToSystem: boolean;
-  }) => Promise<void>;
-  onSaveProbeTuning?: (values: ProbeTuningSettingsValues) => Promise<void>;
-  onSaveAlerts?: (patch: AlertsPatch) => Promise<void>;
+  onSaveResolvers?: (
+    values: ResolversSettingsValues, changes: Partial<ResolversSettingsValues>, version: number,
+  ) => Promise<void>;
+  onSaveProbeTuning?: (
+    values: ProbeTuningSettingsValues, changes: Partial<ProbeTuningSettingsValues>, version: number,
+  ) => Promise<void>;
+  onSaveAlerts?: (patch: AlertsPatch, version: number) => Promise<void>;
   onTestAlert?: () => Promise<AlertTestResponse | undefined>;
   desktopPrefs?: DesktopPreferences;
   onChangeDesktopPrefs?: (next: DesktopPreferences) => Promise<void>;
@@ -155,7 +159,7 @@ interface SettingsPageProps {
   serviceStatus?: EngineServiceStatus | null;
   onRestartCore?: () => Promise<void>;
   onExportBackup?: () => Promise<void>;
-  onImportBackup?: (rawJson: string) => Promise<void>;
+  onImportBackup?: (file: File) => Promise<void>;
   onOpenSetupGuide?: () => void;
   onDirtyChange?: (dirty: boolean) => void;
 }
@@ -261,6 +265,7 @@ export function SettingsPage({
   // Independent draft state, base version/values, validation, and conflict tracking for each
   // settings group. Dirty drafts retain their original baseVersion/baseValues across background
   // snapshot refreshes so concurrent edits from other clients are never silently overwritten.
+  const schedInstance = useRef(snapshot.info.instanceId);
   const [schedBaseVersion, setSchedBaseVersion] = useState(snapshot.configVersion);
   const [schedBaseValues, setSchedBaseValues] = useState<SchedulerSettingsValues>(() =>
     extractSchedulerSettings(snapshot),
@@ -281,6 +286,7 @@ export function SettingsPage({
   );
 
   const speedCfg = snapshot.speedTestSchedule;
+  const speedInstance = useRef(snapshot.info.instanceId);
   const [speedBaseVersion, setSpeedBaseVersion] = useState(snapshot.configVersion);
   const [speedBaseValues, setSpeedBaseValues] = useState<SpeedTestSettingsValues>(() =>
     extractSpeedTestSettings(snapshot),
@@ -299,6 +305,7 @@ export function SettingsPage({
     [],
   );
 
+  const ipInstance = useRef(snapshot.info.instanceId);
   const [ipBaseVersion, setIpBaseVersion] = useState(snapshot.configVersion);
   const [ipBaseValues, setIpBaseValues] = useState<IpAutoUpdateSettingsValues>(() =>
     extractIpAutoUpdateSettings(snapshot),
@@ -328,6 +335,29 @@ export function SettingsPage({
   const [aboutPathsOpen, setAboutPathsOpen] = useState(false);
 
   // Upstream DNS Resolvers draft state
+  // Use the snapshot that populated each editor. Incoming snapshots are
+  // compared on save, never paired with unchanged fields from a stale draft.
+  const resolverBase = useRef(snapshot);
+  const probeBase = useRef(snapshot);
+  const alertsBase = useRef(snapshot);
+  const reviewEdit = <T extends object,>(
+    base: CoreSnapshot,
+    draft: T,
+    extract: (source: CoreSnapshot) => T,
+    report: (message: string) => void,
+  ) => {
+    if (base.info.instanceId !== snapshot.info.instanceId || base.configVersion > snapshot.configVersion) {
+      report(t("rules.instanceChanged"));
+      return null;
+    }
+    const result = reconcileConfigConflict(extract(base), draft, extract(snapshot));
+    if (result.kind === "conflict") {
+      report(t("settings.staleDraft", { fields: result.conflictingFields.join(", ") }));
+      return null;
+    }
+    return result;
+  };
+
   const [resolversDraft, setResolversDraft] = useState<ResolverConfig[]>(
     () => extractResolversSettings(snapshot).resolvers,
   );
@@ -385,6 +415,7 @@ export function SettingsPage({
   const [exportingBackup, setExportingBackup] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+  const advInstance = useRef(snapshot.info.instanceId);
   const [advBaseVersion, setAdvBaseVersion] = useState(snapshot.configVersion);
   const [advBaseValues, setAdvBaseValues] = useState<AdvancedSettingsValues>(() =>
     extractAdvancedSettings(snapshot),
@@ -432,6 +463,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!schedDirty) {
       const next = extractSchedulerSettings(snapshot);
+      schedInstance.current = snapshot.info.instanceId;
       setSchedBaseVersion(snapshot.configVersion);
       setSchedBaseValues(next);
       setSchedAutoStart(next.autoStart);
@@ -445,6 +477,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!speedDirty) {
       const next = extractSpeedTestSettings(snapshot);
+      speedInstance.current = snapshot.info.instanceId;
       setSpeedBaseVersion(snapshot.configVersion);
       setSpeedBaseValues(next);
       setSpeedEnabled(next.enabled);
@@ -458,6 +491,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!ipDirty) {
       const next = extractIpAutoUpdateSettings(snapshot);
+      ipInstance.current = snapshot.info.instanceId;
       setIpBaseVersion(snapshot.configVersion);
       setIpBaseValues(next);
       setIpEnabled(next.enabled);
@@ -474,6 +508,7 @@ export function SettingsPage({
   useEffect(() => {
     if (!advDirty) {
       const next = extractAdvancedSettings(snapshot);
+      advInstance.current = snapshot.info.instanceId;
       setAdvBaseVersion(snapshot.configVersion);
       setAdvBaseValues(next);
       setAdvOutboundInterface(next.outboundInterface);
@@ -499,6 +534,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!resolversDirty) {
+      resolverBase.current = snapshot;
       const next = extractResolversSettings(snapshot);
       setResolversDraft(next.resolvers);
       setFallbackSystemDraft(next.fallbackToSystem);
@@ -508,6 +544,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!probeTuningDirty) {
+      probeBase.current = snapshot;
       const next = extractProbeTuningSettings(snapshot);
       setPtTimeoutMs(String(next.timeoutMs));
       setPtConcurrency(String(next.concurrency));
@@ -526,6 +563,7 @@ export function SettingsPage({
 
   useEffect(() => {
     if (!alertsDirty) {
+      alertsBase.current = snapshot;
       const next = extractAlertsSettings(snapshot);
       setAlertsEnabled(next.enabled);
       setAlertsProvider(next.provider);
@@ -612,10 +650,7 @@ export function SettingsPage({
     if (!file || !onImportBackup) return;
     setImportingBackup(true);
     try {
-      const text = await file.text();
-      await onImportBackup(text);
-    } catch {
-      // error toast already surfaced by controller
+      await onImportBackup(file);
     } finally {
       setImportingBackup(false);
     }
@@ -965,6 +1000,7 @@ export function SettingsPage({
                     setSavingSched(true);
                     try {
                       const result = await onSaveScheduler({
+                        baseInstanceId: schedInstance.current,
                         baseVersion: schedBaseVersion,
                         baseValues: schedBaseValues,
                         draftValues: validated.values,
@@ -1265,6 +1301,7 @@ export function SettingsPage({
                   setSavingSpeed(true);
                   try {
                     const result = await onSaveSpeedTest({
+                      baseInstanceId: speedInstance.current,
                       baseVersion: speedBaseVersion,
                       baseValues: speedBaseValues,
                       draftValues: validated.values,
@@ -1545,6 +1582,7 @@ export function SettingsPage({
                   setSavingIp(true);
                   try {
                     const result = await onSaveIpUpdate({
+                      baseInstanceId: ipInstance.current,
                       baseVersion: ipBaseVersion,
                       baseValues: ipBaseValues,
                       draftValues: validated.values,
@@ -1838,10 +1876,18 @@ export function SettingsPage({
                         setResolversError(null);
                         setSavingResolvers(true);
                         try {
-                          await onSaveResolvers({
-                            resolvers: resolversDraft,
-                            fallbackToSystem: fallbackSystemDraft,
-                          });
+                          const edit = reviewEdit(resolverBase.current, {
+                            resolvers: resolversDraft, fallbackToSystem: fallbackSystemDraft,
+                          }, extractResolversSettings, setResolversError);
+                          if (!edit) return;
+                          if (!edit.mergedDraft.fallbackToSystem &&
+                              !edit.mergedDraft.resolvers.some((r) => r.enabled !== false)) {
+                            setResolversError(t("settings.validationResolversNeedOne"));
+                            return;
+                          }
+                          if (edit.kind !== "noop") {
+                            await onSaveResolvers(edit.mergedDraft, edit.retryDiff, snapshot.configVersion);
+                          }
                           setResolversDirty(false);
                         } catch {
                           // preserve dirty draft on error
@@ -2115,8 +2161,7 @@ export function SettingsPage({
                           setProbeTuningError(t("settings.validationScoreWeight"));
                           return;
                         }
-                        const proxyAllowedDomains = ptAllowedDomainsText
-                          .split(/[\n,]+/)
+                        const proxyAllowedDomains = splitDomainInput(ptAllowedDomainsText)
                           .map((s) => normalizeRuleDomainInput(s))
                           .filter(Boolean);
                         for (const dom of proxyAllowedDomains) {
@@ -2130,7 +2175,7 @@ export function SettingsPage({
                         setProbeTuningError(null);
                         setSavingProbeTuning(true);
                         try {
-                          await onSaveProbeTuning({
+                          const edit = reviewEdit(probeBase.current, {
                             timeoutMs,
                             concurrency,
                             samples,
@@ -2142,7 +2187,11 @@ export function SettingsPage({
                             dualStackLoopback: ptDualStack,
                             proxyAllowAll: ptAllowAll,
                             proxyAllowedDomains,
-                          });
+                          }, extractProbeTuningSettings, setProbeTuningError);
+                          if (!edit) return;
+                          if (edit.kind !== "noop") {
+                            await onSaveProbeTuning(edit.mergedDraft, edit.retryDiff, snapshot.configVersion);
+                          }
                           setProbeTuningDirty(false);
                         } catch {
                           // retain dirty draft
@@ -2482,20 +2531,28 @@ export function SettingsPage({
                               setAlertsError(null);
                               setSavingAlerts(true);
                               try {
-                                const patch: AlertsPatch = {
+                                const edit = reviewEdit(alertsBase.current, {
                                   enabled: alertsEnabled,
                                   provider: alertsProvider,
                                   url: urlClean,
                                   chatId: alertsChatId.trim(),
                                   events: alertsEvents,
                                   cooldownSec: cooldown,
-                                };
+                                }, extractAlertsSettings, setAlertsError);
+                                if (!edit) return;
+                                // The token is redacted, so its old and new values cannot be compared.
+                                if ((alertsClearToken || alertsTokenDraft.trim()) &&
+                                    alertsBase.current.configVersion !== snapshot.configVersion) {
+                                  setAlertsError(t("settings.staleDraft", { fields: "token" }));
+                                  return;
+                                }
+                                const patch: AlertsPatch = edit.retryDiff;
                                 if (alertsClearToken) {
                                   patch.token = "";
                                 } else if (alertsTokenDraft.trim()) {
                                   patch.token = alertsTokenDraft.trim();
                                 }
-                                await onSaveAlerts(patch);
+                                if (Object.keys(patch).length) await onSaveAlerts(patch, snapshot.configVersion);
                                 setAlertsTokenDraft("");
                                 setAlertsClearToken(false);
                                 setAlertsDirty(false);
@@ -3017,6 +3074,7 @@ export function SettingsPage({
                         setSavingAdv(true);
                         try {
                           const result = await onSaveAdvanced({
+                            baseInstanceId: advInstance.current,
                             baseVersion: advBaseVersion,
                             baseValues: advBaseValues,
                             draftValues: {

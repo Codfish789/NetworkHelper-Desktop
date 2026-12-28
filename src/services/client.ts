@@ -38,6 +38,9 @@ import {
   type ProxyUpstreamsResponse,
   type Rule,
   type RuleImportResponse,
+  type RulePatch,
+  type RuleRestoreRequest,
+  type RuleSelectionRequest,
   type RulesResponse,
   type SpeedTestRunRequest,
   type SpeedTestScheduleStatus,
@@ -83,8 +86,26 @@ function normalizeHostsMode(raw?: unknown): "ip" | "loopback" {
   return raw === "loopback" ? "loopback" : "ip";
 }
 
+function normalizeDevToolsCAStatus(res: DevToolsCAStatus): DevToolsCAStatus {
+  return {
+    bundleStatus: res?.bundleStatus,
+    bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
+    tools: arr(res?.tools).map((item) => ({
+      tool: typeof item?.tool === "string" ? item.tool : "",
+      envVars: arr(item?.envVars),
+      configured: Boolean(item?.configured),
+      managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
+      currentValue:
+        typeof item?.currentValue === "string" && item.currentValue.trim()
+          ? item.currentValue.trim()
+          : undefined,
+      customPreserved: Boolean(item?.customPreserved),
+    })),
+  };
+}
+
 export const MAX_CUSTOM_PRESETS = 16;
-export const MAX_CUSTOM_PRESET_NAME_LEN = 32;
+export const MAX_CUSTOM_PRESET_NAME_LEN = 48;
 
 export function sanitizeCustomPresets(raw?: unknown): CustomScenarioPreset[] {
   if (!Array.isArray(raw)) return [];
@@ -94,26 +115,18 @@ export function sanitizeCustomPresets(raw?: unknown): CustomScenarioPreset[] {
     const item = raw[i];
     if (!item || typeof item !== "object") continue;
     const obj = item as Partial<CustomScenarioPreset>;
-    const cleanName = String(obj.name ?? "")
-      .replace(/[\x00-\x1f\x7f]/g, "")
-      .trim()
-      .slice(0, MAX_CUSTOM_PRESET_NAME_LEN);
+    const cleanName = Array.from(String(obj.name ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim())
+      .slice(0, MAX_CUSTOM_PRESET_NAME_LEN)
+      .join("");
     if (!cleanName) continue;
-    const rawGroups = Array.isArray(obj.groups) ? obj.groups : [];
-    const cleanGroups: string[] = [];
-    const seenGroups = new Set<string>();
-    for (const g of rawGroups) {
-      if (cleanGroups.length >= 64) break;
-      const cg = String(g ?? "")
-        .replace(/[\x00-\x1f\x7f]/g, "")
-        .trim()
-        .slice(0, 64);
-      if (cg && !seenGroups.has(cg)) {
-        seenGroups.add(cg);
-        cleanGroups.push(cg);
-      }
-    }
-    if (cleanGroups.length === 0) continue;
+    const cleanKeys = (keys?: string[]) => {
+      if (!Array.isArray(keys)) return [];
+      return [...new Set(keys.map((key) => (typeof key === "string" ? key.trim() : "")))];
+    };
+    const groups = cleanKeys(obj.groups);
+    const ruleIds = cleanKeys(obj.ruleIds);
+    if (groups.length + ruleIds.length === 0 || groups.includes("*") ||
+        [...groups, ...ruleIds].some((item) => !item || /[\x00-\x1f\x7f]/.test(item))) continue;
     const baseId = String(obj.id ?? "")
       .trim()
       .replace(/[^A-Za-z0-9_-]/g, "")
@@ -127,7 +140,7 @@ export function sanitizeCustomPresets(raw?: unknown): CustomScenarioPreset[] {
       cleanId = `${cleanId.slice(0, 44)}-${suffix}`;
     }
     seenIds.add(cleanId);
-    out.push({ id: cleanId, name: cleanName, groups: cleanGroups });
+    out.push({ id: cleanId, name: cleanName, groups, ...(ruleIds.length ? { ruleIds } : {}) });
   }
   return out;
 }
@@ -220,6 +233,7 @@ export function normalizeSnapshot(raw: CoreSnapshot): CoreSnapshot {
       digest: "",
       entryCount: 0,
       ...rawHosts,
+      dynamicEntryCount: rawHosts?.dynamicEntryCount ?? 0,
       mode: normalizeHostsMode(rawHosts?.mode),
       entries: arr(rawHosts?.entries),
     },
@@ -431,6 +445,7 @@ export function normalizeDomainDiagnose(
     hostsMappedIp:
       typeof raw?.hostsMappedIp === "string" && raw.hostsMappedIp ? raw.hostsMappedIp : undefined,
     resolvedIps: arr(raw?.resolvedIps),
+    appliedIps: arr(raw?.appliedIps),
     selectedIp: typeof raw?.selectedIp === "string" && raw.selectedIp ? raw.selectedIp : undefined,
     tcpLatencyMs: typeof raw?.tcpLatencyMs === "number" ? raw.tcpLatencyMs : undefined,
     strategies: arr(raw?.strategies),
@@ -664,13 +679,17 @@ export const desktopClient = {
   cancelJob: (jobId: string) => call<JobSnapshot>("core_cancel_job", { jobId }),
 
   upsertRule: (rule: Rule) => call<RulesResponse>("core_upsert_rule", { rule }),
-  patchRule: (id: string, patch: Record<string, unknown>) =>
+  patchRule: (id: string, patch: RulePatch) =>
     call<RulesResponse>("core_patch_rule", { id, patch }),
+  applyRuleSelection: (selection: RuleSelectionRequest) =>
+    call<RulesResponse>("core_apply_rule_selection", { selection }),
   deleteRule: (id: string) => call<RulesResponse>("core_delete_rule", { id }),
   resetRule: (id: string) => call<RulesResponse>("core_reset_rule", { id }),
   resetBuiltinRules: () => call<RulesResponse>("core_reset_builtin_rules"),
   toggleGroup: (group: string, enabled: boolean) =>
     call("core_toggle_group", { group, enabled }),
+  restoreRules: (restore: RuleRestoreRequest) =>
+    call<RuleImportResponse>("core_restore_rules", { restore }),
   importRules: (opts: RuleImportOptions) =>
     call<RuleImportResponse>("core_import_rules", {
       content: opts.content,
@@ -762,50 +781,11 @@ export const desktopClient = {
     ),
   removeGitCaTrust: () => call<GitCATrustStatus>("desktop_remove_git_ca_trust"),
   devtoolsCaStatus: () =>
-    call<DevToolsCAStatus>("desktop_devtools_ca_status").then((res) => ({
-      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
-      tools: arr(res?.tools).map((item) => ({
-        tool: typeof item?.tool === "string" ? item.tool : "",
-        envVars: arr(item?.envVars),
-        configured: Boolean(item?.configured),
-        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
-        currentValue:
-          typeof item?.currentValue === "string" && item.currentValue.trim()
-            ? item.currentValue.trim()
-            : undefined,
-        customPreserved: Boolean(item?.customPreserved),
-      })),
-    })),
+    call<DevToolsCAStatus>("desktop_devtools_ca_status").then(normalizeDevToolsCAStatus),
   applyDevtoolCa: (tool: DevToolCAId) =>
-    call<DevToolsCAStatus>("desktop_apply_devtool_ca", { tool }).then((res) => ({
-      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
-      tools: arr(res?.tools).map((item) => ({
-        tool: typeof item?.tool === "string" ? item.tool : "",
-        envVars: arr(item?.envVars),
-        configured: Boolean(item?.configured),
-        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
-        currentValue:
-          typeof item?.currentValue === "string" && item.currentValue.trim()
-            ? item.currentValue.trim()
-            : undefined,
-        customPreserved: Boolean(item?.customPreserved),
-      })),
-    })),
+    call<DevToolsCAStatus>("desktop_apply_devtool_ca", { tool }).then(normalizeDevToolsCAStatus),
   removeDevtoolCa: (tool: DevToolCAId) =>
-    call<DevToolsCAStatus>("desktop_remove_devtool_ca", { tool }).then((res) => ({
-      bundlePath: typeof res?.bundlePath === "string" ? res.bundlePath : undefined,
-      tools: arr(res?.tools).map((item) => ({
-        tool: typeof item?.tool === "string" ? item.tool : "",
-        envVars: arr(item?.envVars),
-        configured: Boolean(item?.configured),
-        managedByNetworkHelper: Boolean(item?.managedByNetworkHelper),
-        currentValue:
-          typeof item?.currentValue === "string" && item.currentValue.trim()
-            ? item.currentValue.trim()
-            : undefined,
-        customPreserved: Boolean(item?.customPreserved),
-      })),
-    })),
+    call<DevToolsCAStatus>("desktop_remove_devtool_ca", { tool }).then(normalizeDevToolsCAStatus),
   alertsTest: () =>
     call<AlertTestResponse>("core_alerts_test").then((res) => ({
       sent: Boolean(res?.sent),

@@ -103,7 +103,12 @@ if [ -L "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
   exit 1
 fi
 
+PREINSTALL_SRC="${REPO_ROOT}/scripts/macos-pkg/preinstall"
 POSTINSTALL_SRC="${REPO_ROOT}/scripts/macos-pkg/postinstall"
+if [ -L "$PREINSTALL_SRC" ] || [ ! -f "$PREINSTALL_SRC" ]; then
+  echo "Expected non-symlink preinstall script at ${PREINSTALL_SRC}" >&2
+  exit 1
+fi
 if [ -L "$POSTINSTALL_SRC" ] || [ ! -f "$POSTINSTALL_SRC" ]; then
   echo "Expected non-symlink postinstall script at ${POSTINSTALL_SRC}" >&2
   exit 1
@@ -131,8 +136,9 @@ mkdir -p "${PAYLOAD_ROOT}/Applications" "$SCRIPTS_DIR"
 
 # Copy .app bundle preserving internal symlinks and permissions cleanly.
 /usr/bin/ditto "$APP_PATH" "${PAYLOAD_ROOT}/Applications/NetworkHelper Desktop.app"
+cp "$PREINSTALL_SRC" "${SCRIPTS_DIR}/preinstall"
 cp "$POSTINSTALL_SRC" "${SCRIPTS_DIR}/postinstall"
-chmod 0755 "${SCRIPTS_DIR}/postinstall"
+chmod 0755 "${SCRIPTS_DIR}/preinstall" "${SCRIPTS_DIR}/postinstall"
 
 # Disable bundle relocation so macOS Installer always installs to /Applications/NetworkHelper Desktop.app.
 /usr/bin/pkgbuild --analyze --root "$PAYLOAD_ROOT" "$COMPONENT_PLIST"

@@ -2847,15 +2847,13 @@ fn parse_http1_response(raw: &[u8]) -> Result<RawIpcResponse, String> {
             body_bytes,
             MAX_IPC_RESPONSE_BYTES,
         )?
-    } else {
-        if let Some(expected) = content_length {
-            if body_bytes.len() < expected {
-                return Err("truncated IPC HTTP response body".into());
-            }
-            body_bytes[..expected].to_vec()
-        } else {
-            body_bytes.to_vec()
+    } else if let Some(expected) = content_length {
+        if body_bytes.len() < expected {
+            return Err("truncated IPC HTTP response body".into());
         }
+        body_bytes[..expected].to_vec()
+    } else {
+        body_bytes.to_vec()
     };
     Ok(RawIpcResponse {
         status,
@@ -2873,6 +2871,10 @@ mod tests {
         let parsed = parse_http1_response(raw).unwrap();
         assert_eq!(parsed.status, 200);
         assert_eq!(parsed.body, "{\"ok\":true}");
+        assert!(parse_http1_response(&raw[..raw.len() - 1]).is_err());
+
+        let no_length = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nready";
+        assert_eq!(parse_http1_response(no_length).unwrap().body, "ready");
 
         let chunked =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";

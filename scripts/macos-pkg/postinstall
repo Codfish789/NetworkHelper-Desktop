@@ -22,8 +22,8 @@ for safe_dir in "/Applications" "$APP_DIR" "$CONTENTS_DIR" "$MACOS_DIR"; do
 done
 
 if [ ! -d "$APP_DIR" ] || [ ! -d "$MACOS_DIR" ]; then
-  echo "Application bundle missing at ${APP_DIR}; skipping service registration." >&2
-  exit 0
+  echo "Cannot register the service. Application bundle missing at ${APP_DIR}." >&2
+  exit 1
 fi
 
 # Ensure safe permissions on the bundle directory and bundled binaries without following symlinks.
@@ -34,10 +34,12 @@ for bin in "$MACOS_DIR"/*; do
   fi
 done
 
-if [ ! -f "$SVC_BIN" ] || [ -L "$SVC_BIN" ]; then
-  echo "networkhelper-service binary absent or symlinked; skipping LaunchDaemon registration." >&2
-  exit 0
-fi
+for bin in "$SVC_BIN" "$CORE_BIN"; do
+  if [ ! -f "$bin" ] || [ -L "$bin" ] || [ ! -x "$bin" ]; then
+    echo "Missing or invalid executable for LaunchDaemon registration: $bin" >&2
+    exit 1
+  fi
+done
 
 # Strictly validate interactive console UID (positive non-root 32-bit integer, excluding nobody/sentinels).
 is_valid_console_uid() {
@@ -69,17 +71,15 @@ if is_valid_console_uid "$RAW_UID"; then
   CONSOLE_UID="$RAW_UID"
 fi
 
-INSTALL_ARGS=()
-if [ -f "$CORE_BIN" ] && [ ! -L "$CORE_BIN" ]; then
-  INSTALL_ARGS+=(--core-src "$CORE_BIN")
-fi
+INSTALL_ARGS=(--core-src "$CORE_BIN")
 if [ -n "$CONSOLE_UID" ]; then
   INSTALL_ARGS+=(--allowed-uid "$CONSOLE_UID")
 fi
 
 # Idempotently install or upgrade pinned binaries & LaunchDaemon without touching user config/state.
 if ! "$SVC_BIN" install "${INSTALL_ARGS[@]}"; then
-  echo "Warning: networkhelper-service install exited non-zero; Desktop will fall back cleanly on launch." >&2
+  echo "NetworkHelper service registration failed. Resolve the reported failure and rerun the installer." >&2
+  exit 1
 fi
 
 exit 0

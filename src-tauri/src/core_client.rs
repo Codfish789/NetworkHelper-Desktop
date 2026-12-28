@@ -1498,6 +1498,24 @@ async fn read_bounded_response_text(resp: reqwest::Response) -> Result<String, S
 
 fn format_core_http_error(status: u16, text: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(text) {
+        // The backup UI may replay a write only after Core explicitly reports
+        // a retryable rate limit. Keep the marker independent of free-form
+        // error text. All ordinary errors retain their [CODE] or HTTP prefix.
+        if status == 429
+            && val.pointer("/error/code").and_then(Value::as_str) == Some("RATE_LIMITED")
+            && val.pointer("/error/retryable").and_then(Value::as_bool) == Some(true)
+        {
+            if let Some(seconds) = val
+                .pointer("/error/details/retryAfterSec")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+            {
+                return format!(
+                    "Core HTTP 429 [RATE_LIMITED] retryable=true retryAfterSec={seconds}"
+                );
+            }
+        }
         if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {
             let code = val
                 .pointer("/error/code")
@@ -2247,6 +2265,59 @@ mod tests {
         assert!(emitter.should_emit(true));
         assert!(!emitter.should_emit(true));
         assert!(emitter.should_emit(false));
+    }
+
+    #[test]
+    fn retryable_rate_limit_marker_requires_explicit_core_fields() {
+        let marker = "Core HTTP 429 [RATE_LIMITED] retryable=true retryAfterSec=2";
+        let normal = format!("[RATE_LIMITED] {marker}");
+        let mut envelope = serde_json::json!({
+            "error": {
+                "code": "RATE_LIMITED",
+                "message": marker,
+                "retryable": true,
+                "details": { "retryAfterSec": 2 }
+            }
+        });
+        let decode = |status, body: &Value| {
+            decode_core_json_response(status, &body.to_string()).unwrap_err()
+        };
+        assert_eq!(decode(429, &envelope), marker);
+        assert_eq!(decode(503, &envelope), normal);
+        assert_eq!(
+            format_core_http_error(429, marker),
+            format!("HTTP 429: {marker}")
+        );
+
+        envelope["error"]["code"] = Value::from("VERSION_CONFLICT");
+        assert_eq!(
+            decode(429, &envelope),
+            format!("[VERSION_CONFLICT] {marker}")
+        );
+        envelope["error"]["code"] = Value::from("RATE_LIMITED");
+        envelope["error"]
+            .as_object_mut()
+            .unwrap()
+            .remove("retryable");
+        assert_eq!(decode(429, &envelope), normal);
+        for flag in [Value::from(false), Value::from("true"), Value::from(1)] {
+            envelope["error"]["retryable"] = flag;
+            assert_eq!(decode(429, &envelope), normal);
+        }
+        envelope["error"]["retryable"] = Value::Bool(true);
+        envelope["error"]["details"] = serde_json::json!({});
+        assert_eq!(decode(429, &envelope), normal);
+        for invalid in [
+            Value::Null,
+            Value::from("2"),
+            Value::from(0),
+            Value::from(-1),
+            Value::from(1.5),
+            Value::from(u64::from(u32::MAX) + 1),
+        ] {
+            envelope["error"]["details"]["retryAfterSec"] = invalid;
+            assert_eq!(decode(429, &envelope), normal);
+        }
     }
 
     #[test]

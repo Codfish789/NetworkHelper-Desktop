@@ -1,3 +1,4 @@
+import { providerIpPatch, providerSourcePatch } from "../utils/proxyConfig";
 import type {
   AlertTestResponse,
   AuditEntry,
@@ -129,6 +130,8 @@ export function applyDemoProviderIps(
   providerId: string,
   ips: string[],
 ): CoreSnapshot {
+  const probe = (s.config?.probe as Record<string, unknown> | undefined) ?? {};
+  const patch = providerIpPatch(s, providerId, ips);
   const existing = s.cloudflare.providers ?? [];
   const found = existing.some((p) => p.id === providerId);
   const nextProviders = found
@@ -146,6 +149,8 @@ export function applyDemoProviderIps(
       ];
   return {
     ...s,
+    configVersion: s.configVersion + 1,
+    config: { ...s.config, probe: { ...probe, ...patch } },
     cloudflare: {
       ...s.cloudflare,
       customIps: providerId === "cloudflare" ? ips : s.cloudflare.customIps,
@@ -161,12 +166,7 @@ export function applyDemoProviderSource(
 ): CoreSnapshot {
   const cleanUrl = sourceUrl.trim();
   const cfgProbe = (s.config?.probe as Record<string, unknown> | undefined) ?? {};
-  const prevSources =
-    cfgProbe.cdnSources && typeof cfgProbe.cdnSources === "object"
-      ? { ...(cfgProbe.cdnSources as Record<string, string>) }
-      : {};
-  if (cleanUrl) prevSources[providerId] = cleanUrl;
-  else delete prevSources[providerId];
+  const { cdnSources } = providerSourcePatch(s, providerId, cleanUrl);
 
   const existing = s.cloudflare.providers ?? [];
   const found = existing.some((p) => p.id === providerId);
@@ -193,7 +193,7 @@ export function applyDemoProviderSource(
       ...s.config,
       probe: {
         ...cfgProbe,
-        cdnSources: prevSources,
+        cdnSources,
       },
     },
     cloudflare: {

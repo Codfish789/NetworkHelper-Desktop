@@ -77,6 +77,7 @@ export interface AdvancedSettingsValues {
 }
 
 export interface ConfigGroupSubmission<T extends object> {
+  baseInstanceId?: string;
   baseVersion: number;
   baseValues: T;
   draftValues: T;
@@ -389,9 +390,15 @@ function fieldValuesEqual(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
-      if (!Object.is(a[i], b[i])) return false;
+      if (!fieldValuesEqual(a[i], b[i])) return false;
     }
     return true;
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" &&
+      !Array.isArray(a) && !Array.isArray(b)) {
+    return Object.keys(a).length === Object.keys(b).length &&
+      Object.entries(a).every(([key, value]) =>
+        Object.hasOwn(b, key) && fieldValuesEqual(value, (b as Record<string, unknown>)[key]));
   }
   return false;
 }
@@ -614,6 +621,7 @@ export interface SaveConfigGroupOptions<T extends object, TKey extends string = 
     key:
       | TKey
       | "toast.actionFailed"
+      | "rules.instanceChanged"
       | "toast.settingsConflict"
       | "toast.settingsSavedRuntimeFailed",
     vars?: Record<string, string | number>,
@@ -684,6 +692,12 @@ export async function executeConfigGroupSaveWithRebase<
   };
 
   for (let attempt = 0; attempt <= maxRebases; attempt++) {
+    const current = opts.getCurrentSnapshot();
+    if (opts.submission.baseInstanceId && current?.info.instanceId !== opts.submission.baseInstanceId) {
+      const msg = opts.translate("rules.instanceChanged");
+      opts.pushToast("error", msg);
+      throw new Error(msg);
+    }
     const diff = diffFields(curBase, curDraft);
     if (!hasDiff(diff)) {
       const latest = (await opts.fetchLatestSnapshot()) ?? opts.getCurrentSnapshot();

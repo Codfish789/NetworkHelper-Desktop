@@ -1566,8 +1566,52 @@ pub(crate) fn detect_writable_appimage_target(
     Some(path)
 }
 
-/// Atomically replaces `target_appimage` with `verified_src` using a sibling `.new` (`0755`)
-/// staging file and `.bak` backup, rolling back automatically from `.bak` if the final rename fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn cleanup_previous_appimage_update() {
+    // Only the successfully started, single-instance app may retire leftovers.
+    if let Some(target) = detect_writable_appimage_target(std::env::var_os("APPIMAGE").as_deref()) {
+        cleanup_appimage_staging(&target);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cleanup_appimage_staging(target: &Path) {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name().and_then(|s| s.to_str()))
+    else {
+        return;
+    };
+    if !matches!(
+        update_fs::verify_existing_safe_regular_file(target),
+        Ok(true)
+    ) {
+        return;
+    }
+    for suffix in ["new", "previous"] {
+        let path = parent.join(format!(".{name}.networkhelper.{suffix}"));
+        if matches!(
+            update_fs::verify_existing_safe_regular_file(&path),
+            Ok(true)
+        ) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sync_appimage_directory(parent: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
+}
+
+/// Keep the current entry point in place until a single same-directory rename
+/// publishes the entire staged file. A failed rename leaves the old app intact.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn atomic_replace_appimage_with<F>(
     verified_src: &Path,
@@ -1608,8 +1652,8 @@ where
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("invalid AppImage filename {}", target_appimage.display()))?;
 
-    let new_path = parent.join(format!(".{}.new.{}", file_name, std::process::id()));
-    let bak_path = parent.join(format!(".{}.bak.{}", file_name, std::process::id()));
+    let new_path = parent.join(format!(".{file_name}.networkhelper.new"));
+    let bak_path = parent.join(format!(".{file_name}.networkhelper.previous"));
 
     for slot in [&new_path, &bak_path] {
         if update_fs::verify_existing_safe_regular_file(slot)? {
@@ -1678,7 +1722,17 @@ where
         return Err(err);
     }
 
-    if let Err(err) = rename_fn(target_appimage, &bak_path) {
+    // Copy instead of moving or hard-linking the current app. A crash while
+    // writing the backup cannot remove or change the running executable.
+    let backup = (|| -> std::io::Result<()> {
+        let mut old = std::fs::File::open(target_appimage)?;
+        let mut backup = std::fs::File::create_new(&bak_path)?;
+        std::io::copy(&mut old, &mut backup)?;
+        backup.set_permissions(old.metadata()?.permissions())?;
+        backup.sync_all()?;
+        sync_appimage_directory(parent)
+    })();
+    if let Err(err) = backup {
         let _ = std::fs::remove_file(&new_path);
         return Err(format!(
             "backup existing AppImage {} -> {}: {}",
@@ -1689,25 +1743,19 @@ where
     }
 
     if let Err(err) = rename_fn(&new_path, target_appimage) {
-        let rollback_err = std::fs::rename(&bak_path, target_appimage).err();
-        let _ = std::fs::remove_file(&new_path);
-        return match rollback_err {
-            None => Err(format!(
-                "replace AppImage {} failed (restored previous AppImage): {}",
-                target_appimage.display(),
-                err
-            )),
-            Some(rb) => Err(format!(
-                "replace AppImage {} failed ({}) and backup restore failed ({}); backup preserved at {}",
-                target_appimage.display(),
-                err,
-                rb,
-                bak_path.display()
-            )),
-        };
+        cleanup_appimage_staging(target_appimage);
+        return Err(format!(
+            "replace AppImage {} failed (previous AppImage unchanged): {err}",
+            target_appimage.display()
+        ));
     }
-
+    if let Err(err) = sync_appimage_directory(parent) {
+        // The new path is already live. Keep the independent backup for recovery.
+        warn!(error = %err, backup = %bak_path.display(), "AppImage published but directory sync failed");
+        return Ok(());
+    }
     let _ = std::fs::remove_file(&bak_path);
+    let _ = sync_appimage_directory(parent);
     Ok(())
 }
 
@@ -2901,7 +2949,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_appimage_atomic_replacement_succeeds_and_rolls_back_on_rename_failure() {
+    fn linux_appimage_atomic_replacement_never_removes_the_live_entry_point() {
         let root = std::env::temp_dir().join(format!("nh-appimage-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -2922,26 +2970,40 @@ mod tests {
         );
         assert!(detect_writable_appimage_target(None).is_none());
 
-        // 2. Rollback test: 1st rename (target -> .bak) succeeds, 2nd rename (.new -> target) fails
-        let mut step = 0usize;
+        // 2. Both the entry point and the recoverable copy exist before publication.
+        let prior = root.join(".NetworkHelper.AppImage.networkhelper.previous");
+        let mut calls = 0;
         let err = atomic_replace_appimage_with(&src, &target, |from, to| {
-            step += 1;
-            if step == 1 {
-                std::fs::rename(from, to)
-            } else {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated final rename failure",
-                ))
-            }
+            calls += 1;
+            assert_eq!(to, target);
+            assert_eq!(std::fs::read(&target).unwrap(), b"OLD-APPIMAGE-BINARY-V1");
+            assert_eq!(std::fs::read(&prior).unwrap(), b"OLD-APPIMAGE-BINARY-V1");
+            assert_eq!(std::fs::read(from).unwrap(), b"NEW-APPIMAGE-BINARY-V2");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated rename failure",
+            ))
         })
         .unwrap_err();
-        assert!(err.contains("restored previous AppImage"), "got: {}", err);
+        assert_eq!(calls, 1);
+        assert!(err.contains("previous AppImage unchanged"), "got: {}", err);
         assert_eq!(std::fs::read(&target).unwrap(), b"OLD-APPIMAGE-BINARY-V1");
 
+        // Interrupted staging is retired on the next successful app startup.
+        std::fs::write(&prior, b"copy").unwrap();
+        super::cleanup_appimage_staging(&target);
+        assert!(!prior.exists());
+
         // 3. Happy path replaces target atomically and cleans up staging files
-        atomic_replace_appimage_with(&src, &target, |from, to| std::fs::rename(from, to))
-            .expect("atomic replace succeeds");
+        let mut observed = vec![target.exists()];
+        atomic_replace_appimage_with(&src, &target, |from, to| {
+            observed.push(target.exists());
+            std::fs::rename(from, to)?;
+            observed.push(target.exists());
+            Ok(())
+        })
+        .expect("atomic replace succeeds");
+        assert_eq!(observed, [true, true, true]);
         assert_eq!(std::fs::read(&target).unwrap(), b"NEW-APPIMAGE-BINARY-V2");
         #[cfg(unix)]
         {
@@ -2953,7 +3015,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.contains(".new.") || n.contains(".bak."))
+            .filter(|n| n.contains(".networkhelper."))
             .collect();
         assert!(
             leftover.is_empty(),

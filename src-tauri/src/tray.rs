@@ -132,6 +132,7 @@ struct TrayStatusState {
     locale: Locale,
     active: bool,
     warning: bool,
+    action_warning: bool,
     entry_count: usize,
     effective_mode: String,
 }
@@ -142,6 +143,7 @@ impl Default for TrayStatusState {
             locale: Locale::detect_system(),
             active: false,
             warning: false,
+            action_warning: false,
             entry_count: 0,
             effective_mode: String::new(),
         }
@@ -149,8 +151,12 @@ impl Default for TrayStatusState {
 }
 
 impl TrayStatusState {
+    fn clear_action_warning(&mut self) {
+        self.action_warning = false;
+    }
+
     fn badge_status(&self) -> TrayBadgeStatus {
-        if self.warning {
+        if self.warning || self.action_warning {
             TrayBadgeStatus::Warning
         } else if self.active && self.entry_count > 0 {
             TrayBadgeStatus::Active
@@ -358,6 +364,13 @@ pub fn update_tray_status(
     apply_tray_state(app, &snap)
 }
 
+fn mapping_count(snapshot: &serde_json::Value) -> usize {
+    ["/hosts/entryCount", "/hosts/dynamicEntryCount"]
+        .iter()
+        .filter_map(|key| snapshot.pointer(key)?.as_u64())
+        .fold(0u64, u64::saturating_add) as usize
+}
+
 pub(crate) fn snapshot_is_passthrough_sni(snapshot: &serde_json::Value) -> bool {
     let sni_mode = snapshot
         .pointer("/config/proxy/sniMode")
@@ -397,7 +410,7 @@ pub(crate) fn snapshot_requires_ca_trust(snapshot: &serde_json::Value) -> bool {
 pub fn reset_tray_tooltip(app: &AppHandle, locale: Locale) {
     let snap = {
         let mut guard = tray_state().write().unwrap_or_else(|e| e.into_inner());
-        guard.warning = false;
+        guard.clear_action_warning();
         guard.clone()
     };
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
@@ -420,7 +433,7 @@ pub fn notify_tray_error(app: &AppHandle, locale: Locale, action: &str, message:
         .unwrap_or(true);
     {
         let mut guard = tray_state().write().unwrap_or_else(|e| e.into_inner());
-        guard.warning = true;
+        guard.action_warning = true;
     }
     if let Some(tray) = app.tray_by_id(MAIN_TRAY_ID) {
         let _ = tray.set_tooltip(Some(locale.format_tray_error_tooltip(message)));
@@ -740,10 +753,7 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                     let entry_count = if sni_guard {
                         match c.request(Method::GET, "/api/v1/snapshot", None).await {
                             Ok(snap) => {
-                                let count = snap
-                                    .pointer("/hosts/entryCount")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0) as usize;
+                                let count = mapping_count(&snap);
                                 if snapshot_requires_ca_trust_for_sni(&snap) {
                                     info!(
                                         mode = eff_mode,
@@ -797,7 +807,7 @@ pub fn setup_tray(app: &AppHandle, core: CoreClient, service: ServiceBridge) -> 
                                 entry_count > 0,
                                 entry_count,
                                 eff_mode,
-                                Some(false),
+                                None,
                             );
                             reset_tray_tooltip(&app_handle, loc);
                             info!(mode = eff_mode, "Tray mode switched");
@@ -858,8 +868,28 @@ mod tests {
     use crate::i18n::Locale;
 
     #[test]
+    fn opening_window_clears_only_transient_warnings_and_counts_dynamic_routes() {
+        let mut state = TrayStatusState {
+            action_warning: true,
+            warning: true,
+            ..TrayStatusState::default()
+        };
+        state.clear_action_warning();
+        assert_eq!(state.badge_status(), TrayBadgeStatus::Warning);
+        state.warning = false;
+        assert_eq!(state.badge_status(), TrayBadgeStatus::Stopped);
+        let snap = serde_json::json!({"hosts":{"entryCount":0,"dynamicEntryCount":3}});
+        assert_eq!(super::mapping_count(&snap), 3);
+        assert_eq!(
+            super::mapping_count(&serde_json::json!({"hosts":{"entryCount":4}})),
+            4
+        );
+    }
+
+    #[test]
     fn concise_tray_menu_layout_uses_mode_submenu_and_dynamic_start_update() {
         let idle = TrayStatusState {
+            action_warning: false,
             locale: Locale::ZhCN,
             active: false,
             warning: false,
@@ -897,7 +927,7 @@ mod tests {
             idle_items[4],
             TrayMenuDescriptor::Item {
                 id: "restore",
-                label: "停止".into(),
+                label: "还原映射".into(),
                 enabled: true,
             }
         );
@@ -933,6 +963,7 @@ mod tests {
 
         // Active state switches status header to "Active (83)" and Start -> Update, with no Check for Updates item.
         let active = TrayStatusState {
+            action_warning: false,
             locale: Locale::EnUS,
             active: true,
             warning: false,

@@ -138,6 +138,8 @@ export interface ProxyConfig {
   extraPorts?: number[];
   blockQuic?: boolean;
   caDir?: string;
+  nssUser?: string;
+  nssDataHome?: string;
   insecureUpstream?: boolean;
   sniMode: ProxySniMode;
   allowedDomains?: string[];
@@ -185,7 +187,17 @@ export interface AlertTestResponse {
   error?: string;
 }
 
+// Core returns control endpoint metadata only. It is not part of a portable backup.
+export interface ControlConfig {
+  listen: string;
+  ipcPath?: string;
+  secretConfigured?: boolean;
+  allowExternal?: boolean;
+  allowedOrigins?: string[];
+}
+
 export interface Config {
+  control?: ControlConfig;
   schemaVersion?: number;
   language?: string;
   outboundInterface?: string;
@@ -286,6 +298,33 @@ export interface Rule {
   builtin?: boolean;
 }
 
+export interface RulePatch {
+  expectedVersion?: number;
+  clearTlsCheck?: boolean;
+  name?: string;
+  group?: string;
+  enabled?: boolean;
+  domains?: string[];
+  resolveDomains?: string[];
+  staticIPs?: string[];
+  port?: number;
+  probeUrl?: string;
+  forceCloudflare?: boolean;
+  sniMode?: Rule["sniMode"];
+  mode?: Rule["mode"];
+  preferFamily?: Rule["preferFamily"];
+  tlsCheck?: boolean | null;
+  cdnProvider?: Rule["cdnProvider"];
+  customSni?: string;
+  excludeDomains?: string[];
+  note?: string;
+}
+
+export interface RuleSelectionRequest {
+  expectedVersion: number;
+  enabledRuleIds: string[];
+}
+
 export interface RuleGroup {
   name: string;
   total: number;
@@ -296,6 +335,11 @@ export interface RulesResponse {
   version: number;
   rules: Rule[];
   groups: RuleGroup[];
+}
+
+export interface RuleRestoreRequest {
+  expectedVersion: number;
+  rules: Rule[];
 }
 
 export interface RuleImportResponse {
@@ -323,6 +367,7 @@ export interface HostsStatus {
   hasBackup: boolean;
   digest: string;
   entryCount: number;
+  dynamicEntryCount?: number;
   entries: HostsEntry[];
   lockHolder?: string;
 }
@@ -434,6 +479,7 @@ export interface DevToolCAItem {
 
 export interface DevToolsCAStatus {
   bundlePath?: string;
+  bundleStatus?: "current" | "missing" | "stale" | "unreadable" | "unknown";
   tools: DevToolCAItem[];
 }
 
@@ -700,6 +746,7 @@ export interface FlushResult {
 }
 
 export interface ApplyOutcome {
+  dynamicEntryCount?: number;
   action: string;
   success: boolean;
   partialSuccess?: boolean;
@@ -774,6 +821,7 @@ export interface DomainStrategyCheck {
 }
 
 export interface DomainDiagnoseReport {
+  appliedIps?: string[];
   domain: string;
   matchedRuleId?: string;
   matchedRuleName?: string;
@@ -934,6 +982,7 @@ export interface Subscription {
   lastHash?: string;
   ruleCount?: number;
   cachedCustomIps?: string[];
+  cachedCDNCustomIPs?: Record<string, string[]>;
   cachedIpFeeds?: string[];
   lastError?: string;
 }
@@ -1025,6 +1074,7 @@ export interface CustomScenarioPreset {
   id: string;
   name: string;
   groups: string[];
+  ruleIds?: string[];
 }
 
 export interface DesktopPreferences {

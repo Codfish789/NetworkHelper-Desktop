@@ -45,6 +45,11 @@ export const REQUIRED_RELEASE_ASSETS = [
     test: (name) => /\.dmg$/i.test(name) && isArm64(name),
   },
   {
+    id: "macos-arm64-pkg",
+    label: "macOS Apple Silicon package (*_aarch64.pkg)",
+    test: (name) => /\.pkg$/i.test(name) && isArm64(name),
+  },
+  {
     id: "macos-arm64-checksums",
     label: "SHA256SUMS-aarch64-apple-darwin.txt",
     test: (name) => name === "SHA256SUMS-aarch64-apple-darwin.txt",
@@ -53,6 +58,11 @@ export const REQUIRED_RELEASE_ASSETS = [
     id: "macos-x64-installer",
     label: "macOS Intel installer (*_x64.dmg)",
     test: (name) => /\.dmg$/i.test(name) && isX64(name),
+  },
+  {
+    id: "macos-x64-pkg",
+    label: "macOS Intel package (*_x64.pkg)",
+    test: (name) => /\.pkg$/i.test(name) && isX64(name),
   },
   {
     id: "macos-x64-checksums",
@@ -364,8 +374,10 @@ function runSelfTest() {
       { name: "NetworkHelper.Desktop_1.0.0_arm64-setup.exe", size: 1000 },
       { name: "SHA256SUMS-aarch64-pc-windows-msvc.txt", size: 100 },
       { name: "NetworkHelper.Desktop_1.0.0_aarch64.dmg", size: 1000 },
+      { name: "NetworkHelper.Desktop_1.0.0_aarch64.pkg", size: 1200 },
       { name: "SHA256SUMS-aarch64-apple-darwin.txt", size: 100 },
       { name: "NetworkHelper.Desktop_1.0.0_x64.dmg", size: 1000 },
+      { name: "NetworkHelper.Desktop_1.0.0_x64.pkg", size: 1200 },
       { name: "SHA256SUMS-x86_64-apple-darwin.txt", size: 100 },
       { name: "NetworkHelper.Desktop_1.0.0_amd64.AppImage", size: 1000 },
       { name: "NetworkHelper.Desktop_1.0.0_amd64.deb", size: 1000 },
@@ -380,8 +392,8 @@ function runSelfTest() {
   const validSums = {
     "SHA256SUMS-x86_64-pc-windows-msvc.txt": `${h("a")}  NetworkHelper Desktop_1.0.0_x64-setup.exe\n`,
     "SHA256SUMS-aarch64-pc-windows-msvc.txt": `${h("1")}  NetworkHelper Desktop_1.0.0_arm64-setup.exe\n`,
-    "SHA256SUMS-aarch64-apple-darwin.txt": `${h("b")} *./NetworkHelper.Desktop_1.0.0_aarch64.dmg\n`,
-    "SHA256SUMS-x86_64-apple-darwin.txt": `${h("2")}  NetworkHelper.Desktop_1.0.0_x64.dmg\n`,
+    "SHA256SUMS-aarch64-apple-darwin.txt": `${h("b")} *./NetworkHelper.Desktop_1.0.0_aarch64.dmg\n${h("7")}  NetworkHelper.Desktop_1.0.0_aarch64.pkg\n`,
+    "SHA256SUMS-x86_64-apple-darwin.txt": `${h("2")}  NetworkHelper.Desktop_1.0.0_x64.dmg\n${h("8")}  NetworkHelper.Desktop_1.0.0_x64.pkg\n`,
     "SHA256SUMS-x86_64-unknown-linux-gnu.txt": [
       `${h("c")}  NetworkHelper.Desktop_1.0.0_amd64.AppImage`,
       `${h("d")}  NetworkHelper.Desktop_1.0.0_amd64.deb`,
@@ -397,8 +409,14 @@ function runSelfTest() {
     checksums: validSums,
     requireChecksums: true,
   });
-  if (!okRes.ok || Object.keys(okRes.verifiedInstallers).length !== 10) {
+  if (!okRes.ok || Object.keys(okRes.verifiedInstallers).length !== 12) {
     throw new Error(`self-test expected valid release to pass: ${JSON.stringify(okRes.errors)}`);
+  }
+  for (const arch of ["aarch64", "x64"]) {
+    const assets = sampleRelease.assets.filter((asset) => !asset.name.endsWith(`_${arch}.pkg`));
+    if (verifyDraftReleaseAssets({ ...sampleRelease, assets }, sampleRelease.tagName).ok) {
+      throw new Error(`self-test did not detect missing macOS ${arch} package`);
+    }
   }
   const badSums = {
     ...validSums,

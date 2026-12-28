@@ -6,8 +6,8 @@ use crate::logging::{
     open_known_logs_dir, set_desktop_log_level, DesktopLogsSnapshot,
 };
 use crate::prefs::{
-    desktop_prefs_dir, is_native_autostart_enabled, save_preferences, save_text_file_to_downloads,
-    set_native_autostart, DesktopPreferences,
+    desktop_prefs_dir, is_native_autostart_enabled, owns_git_schannel, record_git_schannel,
+    save_preferences, save_text_file_to_downloads, set_native_autostart, DesktopPreferences,
 };
 use crate::service_bridge::{EnsureEngineReadyResult, ServiceBridge};
 use crate::tray::{update_tray_locale, update_tray_status};
@@ -694,6 +694,28 @@ pub async fn core_toggle_group(
             "/api/v1/rules/group-toggle",
             Some(serde_json::json!({ "group": group, "enabled": enabled })),
         )
+        .await
+}
+
+#[tauri::command]
+pub async fn core_apply_rule_selection(
+    state: State<'_, AppState>,
+    selection: Value,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::POST, "/api/v1/rules/selection", Some(selection))
+        .await
+}
+
+#[tauri::command]
+pub async fn core_restore_rules(
+    state: State<'_, AppState>,
+    restore: Value,
+) -> Result<Value, String> {
+    state
+        .core
+        .request(Method::POST, "/api/v1/rules/restore", Some(restore))
         .await
 }
 
@@ -1705,7 +1727,7 @@ fn evaluate_git_ca_status(
             ssl_backend: clean_backend,
             ssl_ca_info: None,
             bundle_path: None,
-            managed_by_network_helper: true,
+            managed_by_network_helper: false,
             message: message.or_else(|| {
                 if !ca_system_trusted {
                     Some(
@@ -1758,24 +1780,51 @@ fn run_git_command(args: &[&str]) -> Result<std::process::Output, GitExecError> 
 }
 
 fn query_git_global_config(key: &str) -> Result<Option<String>, GitExecError> {
-    let out = run_git_command(&["config", "--global", "--get", key])?;
-    if out.status.success() {
-        let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if val.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(val))
-        }
-    } else if out.status.code() == Some(1) {
-        // Exit code 1 from `git config --get` indicates key is unset.
-        Ok(None)
-    } else {
-        let err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(GitExecError::Failed(format!(
-            "git config --get {} failed: {}",
-            key, err_msg
-        )))
+    // --get silently hides earlier values. Use a NUL terminator so an empty
+    // setting and embedded line breaks cannot hide another user's assignment.
+    let out = run_git_command(&[
+        "config",
+        "--global",
+        "--includes",
+        "--null",
+        "--get-all",
+        key,
+    ])?;
+    parse_git_setting(key, out.status.code(), &out.stdout, &out.stderr)
+}
+
+fn parse_git_setting(
+    key: &str,
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<Option<String>, GitExecError> {
+    if code == Some(1) && stdout.is_empty() && stderr.is_empty() {
+        return Ok(None);
     }
+    if code != Some(0) || !stderr.is_empty() {
+        return Err(GitExecError::Failed(format!(
+            "git config --get-all {key} failed (exit {code:?}): {}",
+            String::from_utf8_lossy(stderr).trim()
+        )));
+    }
+    let value = std::str::from_utf8(stdout)
+        .ok()
+        .and_then(|s| s.strip_suffix('\0'))
+        .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+        .ok_or_else(|| {
+            GitExecError::Failed(format!(
+                "Preserving multiple or invalid values for Git setting {key}"
+            ))
+        })?;
+    Ok(Some(value.to_string()))
+}
+
+fn git_setting(key: &str) -> Result<Option<String>, String> {
+    query_git_global_config(key).map_err(|e| match e {
+        GitExecError::NotFound => "Git executable not found.".to_string(),
+        GitExecError::Failed(msg) => msg,
+    })
 }
 
 fn set_git_global_config(key: &str, value: &str) -> Result<(), String> {
@@ -1798,7 +1847,11 @@ fn unset_git_global_config(key: &str) -> Result<(), String> {
             GitExecError::Failed(msg) => msg,
         })?;
     if out.status.success() || out.status.code() == Some(5) {
-        // Exit code 5 means key was already unset.
+        if git_setting(key)?.is_some() {
+            return Err(format!(
+                "Git setting {key} is still set. Check included configuration files."
+            ));
+        }
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1832,18 +1885,10 @@ fn query_local_git_status_blocking(
         Err(GitExecError::Failed(msg)) => return Err(msg),
     };
 
-    let ssl_backend = match query_git_global_config("http.sslBackend") {
-        Ok(v) => v,
-        Err(GitExecError::NotFound) => None,
-        Err(GitExecError::Failed(msg)) => return Err(msg),
-    };
-    let ssl_ca_info = match query_git_global_config("http.sslCAInfo") {
-        Ok(v) => v,
-        Err(GitExecError::NotFound) => None,
-        Err(GitExecError::Failed(msg)) => return Err(msg),
-    };
+    let ssl_backend = git_setting("http.sslBackend")?;
+    let ssl_ca_info = git_setting("http.sslCAInfo")?;
 
-    Ok(evaluate_git_ca_status(
+    let mut status = evaluate_git_ca_status(
         std::env::consts::OS,
         ver_out,
         ssl_backend,
@@ -1851,7 +1896,25 @@ fn query_local_git_status_blocking(
         &managed_bundle,
         ca_system_trusted,
         message,
-    ))
+    );
+    if status.mode.as_deref() == Some("schannel") {
+        status.managed_by_network_helper = owns_git_schannel(&desktop_prefs_dir());
+    }
+    if status.mode.as_deref() == Some("bundle") {
+        status.configured = git_backend_accepts_bundle(status.ssl_backend.as_deref())?;
+    }
+    Ok(status)
+}
+
+fn git_backend_accepts_bundle(backend: Option<&str>) -> Result<bool, String> {
+    if cfg!(target_os = "windows") && backend.is_some_and(|v| v.eq_ignore_ascii_case("schannel")) {
+        let value = git_setting("http.schannelUseSSLCAInfo")?.unwrap_or_default();
+        return Ok(matches!(
+            value.to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        ));
+    }
+    Ok(true)
 }
 
 fn validate_ca_bundle_pem(pem: &str) -> Result<(), String> {
@@ -1986,9 +2049,28 @@ async fn query_core_ca_system_trusted(core: &CoreClient) -> bool {
 #[tauri::command]
 pub async fn desktop_git_ca_status(state: State<'_, AppState>) -> Result<GitCATrustStatus, String> {
     let ca_trusted = query_core_ca_system_trusted(&state.core).await;
-    tokio::task::spawn_blocking(move || query_local_git_status_blocking(ca_trusted, None))
+    let mut status =
+        tokio::task::spawn_blocking(move || query_local_git_status_blocking(ca_trusted, None))
+            .await
+            .map_err(|e| format!("git CA status task failed: {}", e))??;
+    if status.mode.as_deref() == Some("bundle") && status.configured {
+        let pem = state.core.get_text("/api/v1/ca/bundle").await.ok();
+        status.configured = tokio::task::spawn_blocking(move || {
+            bundle_status(&managed_git_ca_bundle_path(), pem.as_deref()) == BundleStatus::Current
+        })
         .await
-        .map_err(|e| format!("git CA status task failed: {}", e))?
+        .map_err(|e| format!("check Git CA bundle: {e}"))?;
+    }
+    Ok(status)
+}
+
+fn ensure_git_ca_available(bundle: &Path) -> Result<bool, String> {
+    match git_setting("http.sslCAInfo")? {
+        Some(path) if !paths_match_managed_bundle(&path, bundle, cfg!(target_os = "windows")) =>
+            Err("Preserving custom Git http.sslCAInfo. Resolve it first to use the Desktop CA bundle.".into()),
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 #[tauri::command]
@@ -2002,12 +2084,25 @@ pub async fn desktop_apply_git_ca_trust(
 
     if use_windows_schannel {
         return tokio::task::spawn_blocking(move || {
+            let _guard = CA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let managed_bundle = managed_git_ca_bundle_path();
-            set_git_global_config("http.sslBackend", "schannel")?;
-            if let Ok(Some(cur_ca_info)) = query_git_global_config("http.sslCAInfo") {
-                if paths_match_managed_bundle(&cur_ca_info, &managed_bundle, true) {
-                    let _ = unset_git_global_config("http.sslCAInfo");
+            let has_bundle = ensure_git_ca_available(&managed_bundle)?;
+            match git_setting("http.sslBackend")? {
+                Some(backend) if !backend.eq_ignore_ascii_case("schannel") => {
+                    return Err("Preserving custom Git http.sslBackend.".into())
                 }
+                Some(_) => {}
+                None => {
+                    set_git_global_config("http.sslBackend", "schannel")?;
+                    if let Err(err) = record_git_schannel(&desktop_prefs_dir(), true) {
+                        unset_git_global_config("http.sslBackend")?;
+                        return Err(err);
+                    }
+                }
+            }
+            if has_bundle {
+                unset_git_global_config("http.sslCAInfo")?;
+                remove_unused_ca_bundle(&managed_bundle);
             }
             query_local_git_status_blocking(
                 ca_trusted,
@@ -2020,7 +2115,12 @@ pub async fn desktop_apply_git_ca_trust(
 
     let pem = state.core.get_text("/api/v1/ca/bundle").await?;
     tokio::task::spawn_blocking(move || {
+        let _guard = CA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let managed_bundle = managed_git_ca_bundle_path();
+        ensure_git_ca_available(&managed_bundle)?;
+        if !git_backend_accepts_bundle(git_setting("http.sslBackend")?.as_deref())? {
+            return Err("Git SChannel uses the Windows certificate store. Trust the local CA there or configure Git to use a PEM bundle first. Existing settings preserved.".into());
+        }
         write_ca_bundle_atomic(&managed_bundle, &pem)?;
         let bundle_str = managed_bundle.to_string_lossy().to_string();
         set_git_global_config("http.sslCAInfo", &bundle_str)?;
@@ -2042,29 +2142,26 @@ pub async fn desktop_remove_git_ca_trust(
 ) -> Result<GitCATrustStatus, String> {
     let ca_trusted = query_core_ca_system_trusted(&state.core).await;
     tokio::task::spawn_blocking(move || {
+        let _guard = CA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let is_windows = cfg!(target_os = "windows");
         let managed_bundle = managed_git_ca_bundle_path();
         let mut removed_parts: Vec<&str> = Vec::new();
 
-        if let Ok(Some(cur_ca_info)) = query_git_global_config("http.sslCAInfo") {
+        let backend = git_setting("http.sslBackend")?;
+        if let Some(cur_ca_info) = git_setting("http.sslCAInfo")? {
             if paths_match_managed_bundle(&cur_ca_info, &managed_bundle, is_windows) {
                 unset_git_global_config("http.sslCAInfo")?;
                 removed_parts.push("http.sslCAInfo");
             }
         }
-        if matches!(verify_existing_safe_regular_file(&managed_bundle), Ok(true))
-            && !any_devtool_uses_managed_bundle(&managed_bundle)
-        {
-            let _ = std::fs::remove_file(&managed_bundle);
-        }
-        if is_windows {
-            if let Ok(Some(cur_backend)) = query_git_global_config("http.sslBackend") {
-                if cur_backend.trim().eq_ignore_ascii_case("schannel") {
-                    unset_git_global_config("http.sslBackend")?;
-                    removed_parts.push("http.sslBackend");
-                }
+        if is_windows && owns_git_schannel(&desktop_prefs_dir()) {
+            if backend.is_some_and(|cur| cur.eq_ignore_ascii_case("schannel")) {
+                unset_git_global_config("http.sslBackend")?;
+                removed_parts.push("http.sslBackend");
             }
+            record_git_schannel(&desktop_prefs_dir(), false)?;
         }
+        remove_unused_ca_bundle(&managed_bundle);
         let msg = if removed_parts.is_empty() {
             "No NetworkHelper-managed Git CA settings were present (custom Git settings preserved)."
                 .to_string()
@@ -2096,9 +2193,20 @@ pub struct DevToolCAItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum BundleStatus {
+    Current,
+    Missing,
+    Stale,
+    Unreadable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct DevToolsCAStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_path: Option<String>,
+    pub bundle_status: BundleStatus,
     pub tools: Vec<DevToolCAItem>,
 }
 
@@ -2129,7 +2237,7 @@ fn is_tracked_devtool_env_var(name: &str) -> bool {
 fn evaluate_devtools_ca_status(
     is_windows: bool,
     managed_bundle: &Path,
-    bundle_exists: bool,
+    bundle_status: BundleStatus,
     current_values: &std::collections::BTreeMap<String, String>,
 ) -> DevToolsCAStatus {
     let mut tools = Vec::with_capacity(DEVTOOL_SPECS.len());
@@ -2168,18 +2276,22 @@ fn evaluate_devtools_ca_status(
         tools.push(DevToolCAItem {
             tool: tool.to_string(),
             env_vars: vars.iter().map(|v| (*v).to_string()).collect(),
-            configured: all_managed,
+            configured: all_managed && bundle_status == BundleStatus::Current,
             managed_by_network_helper: tool_managed,
             current_value: first_val,
             custom_preserved,
         });
     }
-    let bundle_path = if bundle_exists || any_managed {
+    let bundle_path = if bundle_status != BundleStatus::Missing || any_managed {
         Some(managed_bundle.to_string_lossy().to_string())
     } else {
         None
     };
-    DevToolsCAStatus { bundle_path, tools }
+    DevToolsCAStatus {
+        bundle_path,
+        bundle_status,
+        tools,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2253,7 +2365,9 @@ mod win_env {
         }
         if (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || byte_len == 0 || byte_len > 65536 {
             unsafe { RegCloseKey(hkey) };
-            return Ok(None);
+            return Err(format!(
+                "Preserving unsupported user environment value for {name}"
+            ));
         }
         let word_len = (byte_len as usize).div_ceil(2);
         let mut buf = vec![0u16; word_len];
@@ -2281,11 +2395,7 @@ mod win_env {
         let val = String::from_utf16_lossy(&slice[..trimmed_len])
             .trim()
             .to_string();
-        if val.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(val))
-        }
+        Ok(Some(val))
     }
 
     pub fn set_user_env_var(name: &str, value: &str) -> Result<(), String> {
@@ -2388,153 +2498,15 @@ mod win_env {
 }
 
 #[cfg(any(unix, test))]
-const UNIX_CA_BLOCK_BEGIN: &str = "# BEGIN networkhelper-ca";
+mod ca_profiles;
 #[cfg(any(unix, test))]
-const UNIX_CA_BLOCK_END: &str = "# END networkhelper-ca";
+use ca_profiles::parse_unix_profile_ca_vars;
+#[cfg(unix)]
+use ca_profiles::{commit_profile_edits, plan_profile_edits};
+#[cfg(test)]
+use ca_profiles::{update_unix_profile_ca_block, UNIX_CA_BLOCK_BEGIN, UNIX_CA_BLOCK_END};
 #[cfg(any(unix, test))]
 const MAX_UNIX_PROFILE_BYTES: u64 = 512 * 1024;
-
-#[cfg(any(unix, test))]
-fn format_unix_export_line(key: &str, value: &str) -> Result<String, String> {
-    if !is_tracked_devtool_env_var(key) {
-        return Err(format!("refusing unmanaged environment variable '{}'", key));
-    }
-    if value.trim().is_empty() || value.chars().any(|c| c.is_control() || c == '\0') {
-        return Err("refusing empty or control-character CA bundle path".into());
-    }
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$")
-        .replace('`', "\\`");
-    Ok(format!("export {}=\"{}\"", key, escaped))
-}
-
-#[cfg(any(unix, test))]
-fn unescape_unix_export_value(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return out;
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return inner.to_string();
-    }
-    trimmed.to_string()
-}
-
-#[cfg(any(unix, test))]
-fn parse_unix_export_assignment(line: &str) -> Option<(String, String)> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("export ")?.trim_start();
-    let (key, val) = rest.split_once('=')?;
-    let k = key.trim();
-    if !is_tracked_devtool_env_var(k) {
-        return None;
-    }
-    let parsed_val = unescape_unix_export_value(val);
-    if parsed_val.is_empty() {
-        return None;
-    }
-    Some((k.to_string(), parsed_val))
-}
-
-/// Parses tracked DevTool CA `export KEY="VALUE"` lines inside the NetworkHelper managed block
-/// and outside it (to preserve unrelated custom user shell configs).
-#[cfg(any(unix, test))]
-pub(crate) fn parse_unix_profile_ca_vars(
-    content: &str,
-) -> (
-    std::collections::BTreeMap<String, String>,
-    std::collections::BTreeMap<String, String>,
-) {
-    let mut managed = std::collections::BTreeMap::new();
-    let mut external = std::collections::BTreeMap::new();
-    let mut in_block = false;
-    for line in content.lines() {
-        let t = line.trim();
-        if t == UNIX_CA_BLOCK_BEGIN {
-            in_block = true;
-            continue;
-        }
-        if t == UNIX_CA_BLOCK_END && in_block {
-            in_block = false;
-            continue;
-        }
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = parse_unix_export_assignment(t) {
-            if in_block {
-                managed.insert(k, v);
-            } else {
-                external.insert(k, v);
-            }
-        }
-    }
-    (managed, external)
-}
-
-/// Replaces or removes ONLY the `# BEGIN networkhelper-ca` .. `# END networkhelper-ca` block,
-/// leaving all unrelated profile lines verbatim.
-#[cfg(any(unix, test))]
-pub(crate) fn update_unix_profile_ca_block(
-    content: &str,
-    managed_vars: &std::collections::BTreeMap<String, String>,
-) -> Result<String, String> {
-    let mut kept_lines: Vec<&str> = Vec::new();
-    let mut in_block = false;
-    for line in content.lines() {
-        let t = line.trim();
-        if t == UNIX_CA_BLOCK_BEGIN {
-            in_block = true;
-            continue;
-        }
-        if t == UNIX_CA_BLOCK_END && in_block {
-            in_block = false;
-            continue;
-        }
-        if !in_block {
-            kept_lines.push(line);
-        }
-    }
-    while matches!(kept_lines.last(), Some(last) if last.trim().is_empty()) {
-        kept_lines.pop();
-    }
-
-    let mut out = kept_lines.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
-    }
-
-    if !managed_vars.is_empty() {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(UNIX_CA_BLOCK_BEGIN);
-        out.push('\n');
-        for (k, v) in managed_vars {
-            out.push_str(&format_unix_export_line(k, v)?);
-            out.push('\n');
-        }
-        out.push_str(UNIX_CA_BLOCK_END);
-        out.push('\n');
-    }
-    Ok(out)
-}
 
 #[cfg(any(unix, test))]
 fn read_safe_profile_text(path: &Path) -> Result<Option<String>, String> {
@@ -2622,11 +2594,18 @@ pub(crate) fn write_unix_profile_atomic(path: &Path, content: &str) -> Result<()
 
     #[cfg(unix)]
     let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // An existing profile may contain private user settings. Replacing it
+        // must not grant read access to other users.
+        let mode = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta.permissions().mode() & 0o777,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0o600,
+            Err(err) => return Err(format!("stat profile {}: {err}", path.display())),
+        };
         std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode(0o644)
+            .mode(mode)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)
             .map_err(|e| format!("create temp profile {}: {}", tmp_path.display(), e))?
@@ -2704,14 +2683,10 @@ fn unix_profile_paths(create_default: bool) -> Result<Vec<PathBuf>, String> {
         .or_else(crate::logging::unix_passwd_home_dir)
         .ok_or_else(|| "unable to resolve user home directory for shell profile".to_string())?;
     let mut paths = Vec::new();
-    let profile = home.join(".profile");
-    if create_default || profile.exists() || is_reparse_point_if_exists(&profile).unwrap_or(false) {
-        paths.push(profile);
-    }
-    for extra in [".zshrc", ".bashrc"] {
-        let cand = home.join(extra);
-        if matches!(verify_existing_safe_regular_file(&cand), Ok(true)) {
-            paths.push(cand);
+    for name in [".profile", ".zshrc", ".bashrc"] {
+        let path = home.join(name);
+        if verify_existing_safe_regular_file(&path)? || (create_default && name == ".profile") {
+            paths.push(path);
         }
     }
     Ok(paths)
@@ -2732,23 +2707,22 @@ fn read_current_devtool_env_map() -> Result<std::collections::BTreeMap<String, S
     #[cfg(unix)]
     {
         for path in unix_profile_paths(false)? {
-            if let Ok(Some(text)) = read_safe_profile_text(&path) {
-                let (managed, external) = parse_unix_profile_ca_vars(&text);
-                for (k, v) in external {
-                    map.entry(k).or_insert(v);
-                }
-                for (k, v) in managed {
-                    map.insert(k, v);
-                }
+            if let Some(text) = read_safe_profile_text(&path)? {
+                let profile = parse_unix_profile_ca_vars(&text)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                ca_profiles::merge_values(&mut map, profile.external)?;
+                ca_profiles::merge_values(&mut map, profile.managed)?;
             }
         }
-        // Also surface any live process env vars not overridden by profile files.
+        // An inherited managed value can outlive its profile block until the next
+        // login. It must not make a just-removed assignment look configured.
+        let bundle = managed_git_ca_bundle_path();
         for &(_, vars) in DEVTOOL_SPECS {
             for &var in vars {
                 if !map.contains_key(var) {
                     if let Ok(val) = std::env::var(var) {
                         let t = val.trim();
-                        if !t.is_empty() {
+                        if !t.is_empty() && !paths_match_managed_bundle(t, &bundle, false) {
                             map.insert(var.to_string(), t.to_string());
                         }
                     }
@@ -2759,31 +2733,127 @@ fn read_current_devtool_env_map() -> Result<std::collections::BTreeMap<String, S
     Ok(map)
 }
 
-fn any_devtool_uses_managed_bundle(managed_bundle: &Path) -> bool {
-    let is_windows = cfg!(target_os = "windows");
-    read_current_devtool_env_map()
-        .map(|vals| {
-            vals.values()
-                .any(|v| paths_match_managed_bundle(v, managed_bundle, is_windows))
-        })
-        .unwrap_or(false)
+// Serialize changes to the shared file, profile blocks and global Git settings.
+static CA_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+type DevEnv = std::collections::BTreeMap<String, String>;
+
+fn check_devtool_conflicts(
+    vars: &[&str],
+    current: &DevEnv,
+    bundle: &Path,
+    is_windows: bool,
+) -> Result<(), String> {
+    for &key in vars {
+        if current
+            .get(key)
+            .is_some_and(|value| !paths_match_managed_bundle(value, bundle, is_windows))
+        {
+            return Err(format!("Preserving your custom {key}. Resolve the existing CA setting before configuring this tool."));
+        }
+    }
+    Ok(())
 }
 
-fn query_devtools_ca_status_blocking() -> Result<DevToolsCAStatus, String> {
+fn can_remove_bundle(
+    path: &Path,
+    git_ca_info: Result<Option<String>, GitExecError>,
+    env: Result<DevEnv, String>,
+) -> bool {
+    let (Ok(git), Ok(values)) = (git_ca_info, env) else {
+        // A failed lookup is not evidence that the bundle is unused.
+        return false;
+    };
+    !git.iter()
+        .chain(values.values())
+        .any(|v| paths_match_managed_bundle(v, path, cfg!(target_os = "windows")))
+}
+
+fn remove_unused_ca_bundle(path: &Path) {
+    #[cfg(unix)]
+    if !matches!(unix_profile_references_bundle(path), Ok(false)) {
+        return;
+    }
+    if matches!(verify_existing_safe_regular_file(path), Ok(true))
+        && can_remove_bundle(
+            path,
+            query_git_global_config("http.sslCAInfo"),
+            read_current_devtool_env_map(),
+        )
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(unix)]
+fn unix_profile_references_bundle(path: &Path) -> Result<bool, String> {
+    // A flattened environment can hide a consumer in another login shell.
+    for profile_path in unix_profile_paths(false)? {
+        if let Some(text) = read_safe_profile_text(&profile_path)? {
+            let profile = parse_unix_profile_ca_vars(&text)?;
+            if profile
+                .managed
+                .values()
+                .chain(profile.external.values())
+                .any(|value| paths_match_managed_bundle(value, path, false))
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(DEVTOOL_SPECS
+        .iter()
+        .flat_map(|(_, vars)| vars.iter())
+        .any(|key| {
+            std::env::var(key).is_ok_and(|value| paths_match_managed_bundle(&value, path, false))
+        }))
+}
+
+fn bundle_status(path: &Path, expected: Option<&str>) -> BundleStatus {
+    use std::io::Read;
+    match verify_existing_safe_regular_file(path) {
+        Ok(false) => return BundleStatus::Missing,
+        Err(_) => return BundleStatus::Unreadable,
+        Ok(true) => {}
+    }
+    let mut pem = String::new();
+    if std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_CA_BUNDLE_BYTES as u64 + 1)
+                .read_to_string(&mut pem)
+        })
+        .is_err()
+        || validate_ca_bundle_pem(&pem).is_err()
+    {
+        return BundleStatus::Unreadable;
+    }
+    match expected {
+        None => BundleStatus::Unknown,
+        Some(current) if current == pem => BundleStatus::Current,
+        Some(_) => BundleStatus::Stale,
+    }
+}
+
+fn query_devtools_ca_status_blocking(expected: Option<&str>) -> Result<DevToolsCAStatus, String> {
     let managed_bundle = managed_git_ca_bundle_path();
-    let bundle_exists = matches!(verify_existing_safe_regular_file(&managed_bundle), Ok(true));
-    let current = read_current_devtool_env_map()?;
     Ok(evaluate_devtools_ca_status(
         cfg!(target_os = "windows"),
         &managed_bundle,
-        bundle_exists,
-        &current,
+        bundle_status(&managed_bundle, expected),
+        &read_current_devtool_env_map()?,
     ))
 }
 
 #[tauri::command]
-pub async fn desktop_devtools_ca_status() -> Result<DevToolsCAStatus, String> {
-    tokio::task::spawn_blocking(query_devtools_ca_status_blocking)
+pub async fn desktop_devtools_ca_status(
+    state: State<'_, AppState>,
+) -> Result<DevToolsCAStatus, String> {
+    let expected = if managed_git_ca_bundle_path().exists() {
+        state.core.get_text("/api/v1/ca/bundle").await.ok()
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || query_devtools_ca_status_blocking(expected.as_deref()))
         .await
         .map_err(|e| format!("devtools CA status task failed: {}", e))?
 }
@@ -2793,50 +2863,43 @@ pub async fn desktop_apply_devtool_ca(
     state: State<'_, AppState>,
     tool: String,
 ) -> Result<DevToolsCAStatus, String> {
-    let (_canonical, vars) = lookup_devtool_spec(&tool)?;
+    let (_, vars) = lookup_devtool_spec(&tool)?;
     let pem = state.core.get_text("/api/v1/ca/bundle").await?;
     tokio::task::spawn_blocking(move || -> Result<DevToolsCAStatus, String> {
+        let _guard = CA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let managed_bundle = managed_git_ca_bundle_path();
+        let env = read_current_devtool_env_map()?;
+        check_devtool_conflicts(vars, &env, &managed_bundle, cfg!(target_os = "windows"))?;
+        #[cfg(unix)]
+        let edits = plan_profile_edits(unix_profile_paths(true)?, vars, &managed_bundle, true)?;
         write_ca_bundle_atomic(&managed_bundle, &pem)?;
-        let bundle_str = managed_bundle.to_string_lossy().to_string();
 
         #[cfg(target_os = "windows")]
         {
             for &var in vars {
-                win_env::set_user_env_var(var, &bundle_str)?;
+                if !env.contains_key(var) {
+                    win_env::set_user_env_var(var, &managed_bundle.to_string_lossy())?;
+                }
             }
             win_env::broadcast_environment_change();
         }
         #[cfg(unix)]
-        {
-            let profiles = unix_profile_paths(true)?;
-            for profile in profiles {
-                let existing = read_safe_profile_text(&profile)?.unwrap_or_default();
-                let (mut managed, _) = parse_unix_profile_ca_vars(&existing);
-                for &var in vars {
-                    managed.insert(var.to_string(), bundle_str.clone());
-                }
-                let updated = update_unix_profile_ca_block(&existing, &managed)?;
-                write_unix_profile_atomic(&profile, &updated)?;
-            }
-        }
-        #[cfg(not(any(target_os = "windows", unix)))]
-        {
-            let _ = (vars, bundle_str);
-            return Err("DevTool CA environment configuration is unsupported on this OS".into());
-        }
-        query_devtools_ca_status_blocking()
+        commit_profile_edits(edits)?;
+        query_devtools_ca_status_blocking(Some(&pem))
     })
     .await
     .map_err(|e| format!("apply devtool CA task failed: {}", e))?
 }
 
 #[tauri::command]
-pub async fn desktop_remove_devtool_ca(tool: String) -> Result<DevToolsCAStatus, String> {
-    let (_canonical, vars) = lookup_devtool_spec(&tool)?;
-    tokio::task::spawn_blocking(move || -> Result<DevToolsCAStatus, String> {
+pub async fn desktop_remove_devtool_ca(
+    state: State<'_, AppState>,
+    tool: String,
+) -> Result<DevToolsCAStatus, String> {
+    let (_, vars) = lookup_devtool_spec(&tool)?;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = CA_CONFIG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let managed_bundle = managed_git_ca_bundle_path();
-
         #[cfg(target_os = "windows")]
         {
             let mut changed = false;
@@ -2854,36 +2917,18 @@ pub async fn desktop_remove_devtool_ca(tool: String) -> Result<DevToolsCAStatus,
             }
         }
         #[cfg(unix)]
-        {
-            let profiles = unix_profile_paths(false)?;
-            for profile in profiles {
-                let Some(existing) = read_safe_profile_text(&profile)? else {
-                    continue;
-                };
-                let (mut managed, _) = parse_unix_profile_ca_vars(&existing);
-                let mut changed = false;
-                for &var in vars {
-                    if let Some(val) = managed.get(var) {
-                        if paths_match_managed_bundle(val, &managed_bundle, false) {
-                            managed.remove(var);
-                            changed = true;
-                        }
-                    }
-                }
-                if changed {
-                    let updated = update_unix_profile_ca_block(&existing, &managed)?;
-                    write_unix_profile_atomic(&profile, &updated)?;
-                }
-            }
-        }
-        #[cfg(not(any(target_os = "windows", unix)))]
-        {
-            let _ = (vars, managed_bundle);
-        }
-        query_devtools_ca_status_blocking()
+        commit_profile_edits(plan_profile_edits(
+            unix_profile_paths(false)?,
+            vars,
+            &managed_bundle,
+            false,
+        )?)?;
+        remove_unused_ca_bundle(&managed_bundle);
+        Ok(())
     })
     .await
-    .map_err(|e| format!("remove devtool CA task failed: {}", e))?
+    .map_err(|e| format!("remove devtool CA task failed: {}", e))??;
+    desktop_devtools_ca_status(state).await
 }
 
 // --- Official GitHub Releases Updater commands ---
@@ -3151,7 +3196,7 @@ mod tests {
         assert!(!missing.configured);
         assert!(!missing.managed_by_network_helper);
 
-        // 2. Windows schannel + trusted OS CA => configured & managed
+        // 2. A working user/TUI SChannel setting is usable, not Desktop-owned.
         let win_sc = evaluate_git_ca_status(
             "windows",
             Some("git version 2.47.1".into()),
@@ -3164,9 +3209,9 @@ mod tests {
         assert!(win_sc.git_available);
         assert!(win_sc.configured);
         assert_eq!(win_sc.mode.as_deref(), Some("schannel"));
-        assert!(win_sc.managed_by_network_helper);
+        assert!(!win_sc.managed_by_network_helper);
 
-        // 3. Windows schannel when OS CA is NOT trusted yet => managed=true, configured=false
+        // 3. An untrusted CA must not imply ownership either.
         let win_sc_untrusted = evaluate_git_ca_status(
             "windows",
             Some("git version 2.47.1".into()),
@@ -3178,7 +3223,7 @@ mod tests {
         );
         assert!(!win_sc_untrusted.configured);
         assert_eq!(win_sc_untrusted.mode.as_deref(), Some("schannel"));
-        assert!(win_sc_untrusted.managed_by_network_helper);
+        assert!(!win_sc_untrusted.managed_by_network_helper);
 
         // 4. Managed bundle configured on Linux/macOS/Windows => mode="bundle", managed=true
         let unix_bundle =
@@ -3223,6 +3268,119 @@ mod tests {
     }
 
     #[test]
+    fn schannel_ownership_requires_a_valid_desktop_marker() {
+        let dir = std::env::temp_dir().join(format!("nh-schannel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!owns_git_schannel(&dir));
+        std::fs::write(dir.join("git-ca-state.json"), r#"{"mode":"schannel"}"#).unwrap();
+        assert!(!owns_git_schannel(&dir));
+        record_git_schannel(&dir, true).unwrap();
+        assert!(owns_git_schannel(&dir));
+        record_git_schannel(&dir, false).unwrap();
+        assert!(!owns_git_schannel(&dir));
+        assert!(dir.join("git-ca-state.json").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multi_value_and_failed_git_reads_keep_the_shared_bundle() {
+        let key = "http.sslCAInfo";
+        let path = Path::new("managed.pem");
+        for (code, stdout, stderr) in [
+            (0, b"managed.pem\0custom.pem\0".as_slice(), b"".as_slice()),
+            (0, b"custom.pem\0managed.pem\0", b""),
+            (0, b"\0managed.pem\0", b""),
+            (0, b"managed.pem\ncustom.pem\0", b""),
+            (1, b"", b"config read failed"),
+            (128, b"", b"invalid config"),
+        ] {
+            let read = parse_git_setting(key, Some(code), stdout, stderr);
+            assert!(read.is_err());
+            assert!(!can_remove_bundle(path, read, Ok(DevEnv::new())));
+        }
+        assert!(matches!(
+            parse_git_setting(key, Some(1), b"", b""),
+            Ok(None)
+        ));
+        assert!(
+            matches!(parse_git_setting(key, Some(0), b"managed.pem\0", b""), Ok(Some(v)) if v == "managed.pem")
+        );
+    }
+
+    #[test]
+    fn ca_cleanup_requires_successful_lookup_and_zero_remaining_references() {
+        let path = Path::new("managed.pem");
+        let mut env = DevEnv::from([
+            ("NODE_EXTRA_CA_CERTS".into(), "managed.pem".into()),
+            ("CARGO_HTTP_CAINFO".into(), "managed.pem".into()),
+        ]);
+        assert!(!can_remove_bundle(path, Ok(None), Ok(env.clone())));
+        env.remove("NODE_EXTRA_CA_CERTS");
+        assert!(!can_remove_bundle(path, Ok(None), Ok(env.clone())));
+        env.remove("CARGO_HTTP_CAINFO");
+        assert!(!can_remove_bundle(
+            path,
+            Ok(Some("managed.pem".into())),
+            Ok(env.clone())
+        ));
+        assert!(!can_remove_bundle(
+            path,
+            Err(GitExecError::NotFound),
+            Ok(env.clone())
+        ));
+        assert!(!can_remove_bundle(
+            path,
+            Ok(None),
+            Err("profile read failed".into())
+        ));
+        assert!(can_remove_bundle(
+            path,
+            Ok(Some("custom.pem".into())),
+            Ok(env.clone())
+        ));
+        assert!(can_remove_bundle(path, Ok(None), Ok(env)));
+    }
+
+    #[test]
+    fn devtool_bundle_freshness_partial_status_and_custom_value_preflight() {
+        let dir = std::env::temp_dir().join(format!("nh-bundle-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bundle = dir.join("ca.pem");
+        let current = "-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----";
+        let env = DevEnv::from([
+            (
+                "NODE_EXTRA_CA_CERTS".into(),
+                bundle.to_string_lossy().into_owned(),
+            ),
+            (
+                "REQUESTS_CA_BUNDLE".into(),
+                bundle.to_string_lossy().into_owned(),
+            ),
+            ("SSL_CERT_FILE".into(), "custom.pem".into()),
+        ]);
+        let python = lookup_devtool_spec("python").unwrap().1;
+        assert!(check_devtool_conflicts(python, &env, &bundle, true).is_err());
+        assert_eq!(env["SSL_CERT_FILE"], "custom.pem");
+        assert!(check_devtool_conflicts(&["NODE_EXTRA_CA_CERTS"], &env, &bundle, true).is_ok());
+        let check = || bundle_status(&bundle, Some(current));
+        assert_eq!(check(), BundleStatus::Missing);
+        assert!(!evaluate_devtools_ca_status(false, &bundle, check(), &env).tools[0].configured);
+        std::fs::write(&bundle, "invalid").unwrap();
+        assert_eq!(check(), BundleStatus::Unreadable);
+        std::fs::write(&bundle, current.replace("NEW", "OLD")).unwrap();
+        assert_eq!(check(), BundleStatus::Stale);
+        assert!(!evaluate_devtools_ca_status(false, &bundle, check(), &env).tools[0].configured);
+        std::fs::write(&bundle, current).unwrap();
+        assert_eq!(check(), BundleStatus::Current);
+        assert_eq!(bundle_status(&bundle, None), BundleStatus::Unknown);
+        let status = evaluate_devtools_ca_status(false, &bundle, check(), &env);
+        assert!(status.tools[0].configured);
+        let py = &status.tools[1];
+        assert!(!py.configured && py.managed_by_network_helper && py.custom_preserved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn devtools_ca_unix_block_merge_remove_preserves_unrelated_lines_and_evaluates_status() {
         use std::collections::BTreeMap;
 
@@ -3250,9 +3408,9 @@ mod tests {
         assert!(after_add.contains("export SSL_CERT_FILE="));
 
         // Parse back managed vars accurately
-        let (parsed_managed, parsed_external) = parse_unix_profile_ca_vars(&after_add);
-        assert_eq!(parsed_managed, vars);
-        assert!(parsed_external.is_empty());
+        let parsed = parse_unix_profile_ca_vars(&after_add).unwrap();
+        assert_eq!(parsed.managed, vars);
+        assert!(parsed.external.is_empty());
 
         // Remove Python only -> Node stays, user lines stay intact
         vars.remove("REQUESTS_CA_BUNDLE");
@@ -3278,7 +3436,7 @@ mod tests {
             r"c:/users/alice/appdata/local/networkhelper desktop/ca-bundle.pem".into(),
         );
         cur.insert("REQUESTS_CA_BUNDLE".into(), r"C:\Corp\custom-ca.pem".into());
-        let st = evaluate_devtools_ca_status(true, bundle_path, true, &cur);
+        let st = evaluate_devtools_ca_status(true, bundle_path, BundleStatus::Current, &cur);
         assert_eq!(st.tools.len(), 3);
         let node = st.tools.iter().find(|t| t.tool == "node").unwrap();
         assert!(node.configured);
@@ -3306,6 +3464,11 @@ mod tests {
         );
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            let access = || std::fs::metadata(&prof).unwrap().permissions().mode() & 0o077;
+            assert_eq!(access(), 0);
+            write_unix_profile_atomic(&prof, &after_clear).expect("replace private profile");
+            assert_eq!(access(), 0);
             let link = dir.join(".zshrc");
             std::os::unix::fs::symlink(&prof, &link).unwrap();
             assert!(write_unix_profile_atomic(&link, "evil").is_err());

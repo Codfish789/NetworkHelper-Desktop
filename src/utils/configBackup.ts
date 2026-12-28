@@ -1,18 +1,19 @@
 import type {
   CdnProviderId,
   CoreSnapshot,
+  CustomScenarioPreset,
   DesktopPreferences,
-  PreferFamily,
   ProxySniMode,
   Rule,
   RuleModeOverride,
   RulePreferFamily,
   Subscription,
 } from "../types/api";
-import { normalizeDesktopPreferences } from "../services/client";
+import { normalizeDesktopPreferences, sanitizeCustomPresets } from "../services/client";
 import {
   DNS_MAX_PRIVATE_DOMAINS,
   doLoopbackListenAddrsCollide,
+  extractListenPort,
   IP_UPDATE_MAX_ATTEMPTS,
   IP_UPDATE_MAX_BACKOFF_SEC,
   IP_UPDATE_MAX_INTERVAL_SEC,
@@ -36,6 +37,7 @@ import {
   LOG_MAX_FILE_MB,
   LOG_MIN_BACKUPS,
   LOG_MIN_FILE_MB,
+  parseProxyExtraPorts,
   PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC,
   PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC,
   SPEED_TEST_MAX_INTERVAL_SEC,
@@ -43,23 +45,39 @@ import {
 } from "./validation";
 
 export const CONFIG_BACKUP_FORMAT_VERSION = 1;
-const MAX_BACKUP_JSON_BYTES = 5 * 1024 * 1024;
+export const MAX_BACKUP_JSON_BYTES = 5 * 1024 * 1024;
+const encoder = new TextEncoder();
 
 export interface ConfigBackupBundle {
   formatVersion: 1;
+  source: "desktop";
+  customPresets: CustomScenarioPreset[];
   exportedAt: string;
   appVersion?: string;
-  desktopPrefs: DesktopPreferences;
+  desktopPrefs: Omit<DesktopPreferences, "customPresets">;
   coreConfig: Record<string, unknown>;
   customRules: Rule[];
   subscriptions: Subscription[];
 }
 
 export interface ParsedConfigBackup {
-  desktopPrefs: DesktopPreferences | null;
+  desktopPrefs: Partial<DesktopPreferences> | null;
+  customPresets?: CustomScenarioPreset[];
+  skipped: number;
   coreConfigPatch: Record<string, unknown>;
   customRules: Rule[];
   subscriptions: Subscription[];
+}
+
+/** Never save a file the Desktop and WebUI v1 importers cannot open. */
+export function stringifyConfigBackupBundle(bundle: ConfigBackupBundle): string {
+  const pretty = JSON.stringify(bundle, null, 2);
+  if (encoder.encode(pretty).length <= MAX_BACKUP_JSON_BYTES) return pretty;
+  const compact = JSON.stringify(bundle);
+  if (encoder.encode(compact).length > MAX_BACKUP_JSON_BYTES) {
+    throw new Error("Backup exceeds the 5 MiB import limit.");
+  }
+  return compact;
 }
 
 const VALID_SNI_MODES = new Set<string>([
@@ -91,23 +109,186 @@ const VALID_CDN_PROVIDERS = new Set<string>([
   "azure-frontdoor",
 ]);
 const VALID_LOG_LEVELS = new Set<string>(["debug", "info", "warn", "error"]);
-const SAFE_CORE_CONFIG_SECTIONS = [
-  "language",
-  "outboundInterface",
-  "modes",
-  "logging",
-  "probe",
-  "speed",
-  "score",
-  "hosts",
-  "proxy",
-  "dnsServer",
-  "scheduler",
-  "ipAutoUpdate",
-  "speedTestSchedule",
-  "resolvers",
-  "fallbackToSystem",
-] as const;
+// One schema handles both directions. Omit an entire invalid field since Core
+// replaces lists and maps wholesale. Only explicit [] and {} request a clear.
+type Check = (value: unknown) => boolean;
+type Fields = Record<string, Check>;
+const bool: Check = (v) => typeof v === "boolean";
+const intRange = (min = 0, max = Number.MAX_SAFE_INTEGER): Check =>
+  (value) => asIntInRange(value, min, max) !== undefined;
+const integer = intRange();
+const weight: Check = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1000;
+const text = (check: (value: string) => boolean): Check =>
+  (value) => typeof value === "string" && check(value);
+const list = (check: Check, max = Infinity): Check =>
+  (value) => Array.isArray(value) && value.length <= max && value.every(check);
+const https = text((url) => /^https:\/\/[^\s/]+(?:\/\S*)?$/i.test(url));
+const publicIPs = list(text(isRoutablePublicIP), 512);
+const publicIPsOrCIDRs = list(text(isRoutablePublicIPOrCIDR), 512);
+const scheduleInterval: Check = (v) => typeof v === "number" && isValidSchedulerInterval(v);
+
+function validProviderMap(value: unknown, sources: boolean): boolean {
+  const map = asRecord(value);
+  return !!map && Object.entries(map).every(([id, item]) => {
+    if (id !== id.trim() || !isValidCustomCdnProviderId(id)) return false;
+    if (sources) return https(item);
+    return VALID_CDN_PROVIDERS.has(id) ? publicIPs(item) : publicIPsOrCIDRs(item);
+  });
+}
+
+const SCALARS: Fields = {
+  language: text((v) => ["auto", "en-US", "zh-CN", "zh-TW", "ja-JP"].includes(v)),
+  outboundInterface: text(isValidOutboundInterface),
+  fallbackToSystem: bool,
+  resolvers: list((v) => {
+    const resolver = asRecord(v);
+    return !!resolver && typeof resolver.type === "string" &&
+      ["system", "udp", "doh", "dot"].includes(resolver.type) &&
+      (resolver.type === "system" || typeof resolver.address === "string") &&
+      Object.entries(resolver).every(([key, value]) => key === "enabled"
+        ? bool(value)
+        : ["type", "address", "name", "serverName"].includes(key) && typeof value === "string");
+  }),
+};
+
+const SECTIONS: Record<string, Fields> = {
+  modes: { hostsOptimize: bool, sniGuard: bool },
+  scheduler: {
+    refreshIntervalSec: scheduleInterval, healthCheckSec: scheduleInterval,
+    refreshOnStartup: bool, autoStart: bool,
+  },
+  hosts: {
+    mode: (v) => v === "ip" || v === "loopback",
+    loopbackIP: text(isValidLoopbackIP), dualStackLoopback: bool, flushDns: bool,
+    flushTimes: integer, backup: bool,
+  },
+  proxy: {
+    enabled: bool, listen: text(isValidLoopbackListen),
+    httpListen: text(isValidLoopbackListenOrOff),
+    forwardListen: text((v) => v === "" || isValidLoopbackListen(v)),
+    extraPorts: (v) => Array.isArray(v) && v.every(Number.isInteger) && parseProxyExtraPorts(v.join(",")).ok,
+    blockQuic: bool, sniMode: text((v) => VALID_SNI_MODES.has(v)),
+    idleTimeoutSec: integer, maxConnections: integer,
+    responseHeaderTimeoutSec: intRange(PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC, PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC),
+  },
+  logging: {
+    level: text((v) => VALID_LOG_LEVELS.has(v)),
+    maxFileMB: intRange(LOG_MIN_FILE_MB, LOG_MAX_FILE_MB),
+    maxBackups: intRange(LOG_MIN_BACKUPS, LOG_MAX_BACKUPS), fileEnabled: bool,
+  },
+  probe: {
+    timeoutMs: integer, concurrency: integer, samples: integer, rounds: integer,
+    resolveConcurrency: integer, resolveTimeoutMs: integer, resolveEarlyExitMs: integer,
+    icmp: bool, icmpTimeoutMs: integer, tlsCheck: bool, maxCandidatesPerRule: integer,
+    maxTlsProbes: integer, sniRescue: bool, maxRescueTlsProbes: integer,
+    preferFamily: text((v) => VALID_PREFER_FAMILIES.has(v)),
+    reuseWithinMinutes: integer, cloudflareOptimize: bool,
+    cloudflareSource: (v) => v === "builtin" || https(v),
+    cloudflareCacheDays: integer, cloudflareCustomIPs: publicIPs,
+    cdnCustomIPs: (v) => validProviderMap(v, false),
+    cdnSources: (v) => validProviderMap(v, true),
+  },
+  speed: { enabled: bool, seconds: integer, maxBytes: integer, probeUrl: https },
+  score: { latencyWeight: weight, speedWeight: weight },
+  dnsServer: {
+    enabled: bool, listen: text(isValidLoopbackListen), autoConfigureSystemDns: bool,
+    allowPrivateForward: bool, privateDomains: list(text(isValidPrivateDomainSuffix), DNS_MAX_PRIVATE_DOMAINS),
+  },
+  ipAutoUpdate: {
+    enabled: bool, intervalSec: intRange(IP_UPDATE_MIN_INTERVAL_SEC, IP_UPDATE_MAX_INTERVAL_SEC),
+    attemptsPerInterval: intRange(IP_UPDATE_MIN_ATTEMPTS, IP_UPDATE_MAX_ATTEMPTS),
+    retryBackoffSec: intRange(IP_UPDATE_MIN_BACKOFF_SEC, IP_UPDATE_MAX_BACKOFF_SEC),
+    refreshCloudflarePool: bool, probeOnUpdate: bool, applyOnUpdate: bool,
+    customFeedUrls: list(https, 32),
+  },
+  speedTestSchedule: {
+    enabled: bool, intervalSec: intRange(SPEED_TEST_MIN_INTERVAL_SEC, SPEED_TEST_MAX_INTERVAL_SEC),
+    applyOnSuccess: bool,
+  },
+};
+
+function containsPlaceholder(value: unknown, depth = 0): boolean {
+  if (typeof value === "string") {
+    return /\[(?:REDACTED(?::max-depth)?|HIDDEN)\]|\*{3,}|[?&]redacted(?:[&#]|$)/i.test(value) ||
+      /:\/\/[^/\s]*@|[?&](?:token|key|password|api[_-]?key|auth|access_token|signature)=/i.test(value);
+  }
+  return !!value && typeof value === "object" &&
+    (depth >= 8 || Object.values(value).some((item) => containsPlaceholder(item, depth + 1)));
+}
+
+function portableConfig(raw: Record<string, unknown>, stats = { skipped: 0 }) {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (Object.hasOwn(SCALARS, key)) {
+      if (SCALARS[key](value) && !containsPlaceholder(value)) safe[key] = value;
+      else stats.skipped++;
+      continue;
+    }
+    const section = asRecord(value);
+    if (!section || !Object.hasOwn(SECTIONS, key)) {
+      stats.skipped++;
+      continue;
+    }
+    const clean: Record<string, unknown> = {};
+    const fields = SECTIONS[key];
+    for (const [field, item] of Object.entries(section)) {
+      if (Object.hasOwn(fields, field) && fields[field](item) && !containsPlaceholder(item)) {
+        clean[field] = item;
+      } else {
+        stats.skipped++;
+      }
+    }
+    // Related values must be applied together or left intact. In particular
+    // replacing cdnCustomIPs also updates Core's legacy Cloudflare view.
+    const discard = (...names: string[]) => {
+      for (const name of names) {
+        if (Object.hasOwn(clean, name)) {
+          delete clean[name];
+          stats.skipped++;
+        }
+      }
+    };
+    if (key === "probe" && Object.hasOwn(section, "cloudflareCustomIPs") &&
+        Object.hasOwn(section, "cdnCustomIPs")) {
+      const legacy = clean.cloudflareCustomIPs;
+      const providers = asRecord(clean.cdnCustomIPs);
+      if (!Array.isArray(legacy) || !providers || (providers.cloudflare !== undefined &&
+          JSON.stringify(legacy) !== JSON.stringify(providers.cloudflare))) {
+        discard("cloudflareCustomIPs", "cdnCustomIPs");
+      } else if (legacy.length && providers.cloudflare === undefined) {
+        // The diff can elide an unchanged legacy list. Without this entry,
+        // replacing the map would then silently clear that same list in Core.
+        clean.cdnCustomIPs = { ...providers, cloudflare: legacy };
+      }
+    }
+    if (key === "proxy") {
+      const listeners = [clean.listen, clean.httpListen]
+        .filter((v): v is string => typeof v === "string");
+      if (typeof clean.listen === "string" && typeof clean.httpListen === "string" &&
+          doLoopbackListenAddrsCollide(clean.listen, clean.httpListen)) {
+        discard("listen", "httpListen");
+      }
+      const forward = clean.forwardListen;
+      if (typeof forward === "string") {
+        if (listeners.some((addr) => doLoopbackListenAddrsCollide(forward, addr))) {
+          discard("forwardListen");
+        }
+        listeners.push(forward);
+      }
+      const extraPorts = clean.extraPorts;
+      if (Array.isArray(extraPorts) && listeners.some((addr) => extraPorts.includes(extractListenPort(addr)))) {
+        discard("extraPorts");
+      }
+    }
+    if (key === "dnsServer" && clean.autoConfigureSystemDns === true &&
+        Object.hasOwn(section, "listen") &&
+        (typeof clean.listen !== "string" || !isValidSystemDnsListen(clean.listen))) {
+      discard("autoConfigureSystemDns");
+    }
+    if (Object.keys(clean).length) safe[key] = clean;
+  }
+  return safe;
+}
 
 function asRecord(val: unknown): Record<string, unknown> | null {
   return val && typeof val === "object" && !Array.isArray(val)
@@ -116,7 +297,7 @@ function asRecord(val: unknown): Record<string, unknown> | null {
 }
 
 function asIntInRange(val: unknown, min: number, max: number): number | undefined {
-  return typeof val === "number" && Number.isInteger(val) && val >= min && val <= max
+  return typeof val === "number" && Number.isSafeInteger(val) && val >= min && val <= max
     ? val
     : undefined;
 }
@@ -145,28 +326,30 @@ export function buildConfigBackupBundle(opts: {
 }): ConfigBackupBundle {
   const { snapshot, desktopPrefs, appVersion } = opts;
   const rawCfg = asRecord(snapshot.config) ?? {};
-  const coreConfig: Record<string, unknown> = {};
-  for (const key of SAFE_CORE_CONFIG_SECTIONS) {
-    if (rawCfg[key] !== undefined) {
-      coreConfig[key] = structuredClone(rawCfg[key]);
-    }
-  }
-  // Ensure modes are always captured even if snapshot.config omitted them.
-  if (!coreConfig.modes) {
-    coreConfig.modes = {
-      hostsOptimize: Boolean(snapshot.modes.hostsOptimize),
-      sniGuard: Boolean(snapshot.modes.sniGuard),
-    };
-  }
-  // Strip any sensitive or security-weakening fields from proxy section if present.
-  const proxyCfg = asRecord(coreConfig.proxy);
-  if (proxyCfg) {
-    delete proxyCfg.insecureUpstream;
-    delete proxyCfg.allowAll;
-  }
+  const { customPresets = [], ...prefs } = normalizeDesktopPreferences(desktopPrefs);
+  const probe = asRecord(rawCfg.probe);
+  const dns = asRecord(rawCfg.dnsServer);
+  const updater = asRecord(rawCfg.ipAutoUpdate);
+  // Core uses omitempty. A source with all switches off must be able to
+  // clear the corresponding overrides on a different installation.
+  const coreConfig = portableConfig({
+    ...rawCfg,
+    outboundInterface: rawCfg.outboundInterface ?? "",
+    modes: rawCfg.modes ?? snapshot.modes,
+    hosts: { dualStackLoopback: false, ...asRecord(rawCfg.hosts) },
+    proxy: { forwardListen: "", extraPorts: [], blockQuic: false, ...asRecord(rawCfg.proxy) },
+    ...(probe && {
+      probe: {
+        cloudflareCustomIPs: asRecord(probe.cdnCustomIPs)?.cloudflare ?? [],
+        cdnCustomIPs: {}, cdnSources: {}, ...probe,
+      },
+    }),
+    ...(dns && { dnsServer: { privateDomains: [], ...dns } }),
+    ...(updater && { ipAutoUpdate: { customFeedUrls: [], ...updater } }),
+  });
 
   const customRules: Rule[] = (snapshot.rules ?? [])
-    .filter((r) => !r.builtin && !r.subscriptionId)
+    .filter((r) => !r.builtin && !r.subscriptionId && !containsPlaceholder(r))
     .map((r) => {
       const cleaned: Rule = {
         id: r.id,
@@ -202,13 +385,15 @@ export function buildConfigBackupBundle(opts: {
     ...(s.expectedSha256 ? { expectedSha256: s.expectedSha256 } : {}),
     ...(s.ed25519PublicKey ? { ed25519PublicKey: s.ed25519PublicKey } : {}),
     ...(s.signature ? { signature: s.signature } : {}),
-  }));
+  })).filter((sub) => !containsPlaceholder(sub));
 
   return {
     formatVersion: CONFIG_BACKUP_FORMAT_VERSION,
+    source: "desktop",
+    customPresets,
     exportedAt: new Date().toISOString(),
     ...(appVersion ? { appVersion } : {}),
-    desktopPrefs: normalizeDesktopPreferences(desktopPrefs),
+    desktopPrefs: prefs,
     coreConfig,
     customRules,
     subscriptions,
@@ -221,236 +406,36 @@ export function buildConfigBackupBundle(opts: {
  */
 export function extractSafeCoreConfigPatch(
   rawCoreConfig: Record<string, unknown>,
+  current?: Record<string, unknown>,
+  stats = { skipped: 0 },
 ): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
-
-  if (typeof rawCoreConfig.language === "string") {
-    const lang = rawCoreConfig.language.trim();
-    if (["auto", "en-US", "zh-CN", "zh-TW", "ja-JP"].includes(lang)) {
-      patch.language = lang;
+  const fields = portableConfig(rawCoreConfig, stats);
+  for (const [key, value] of Object.entries(fields)) {
+    if (Object.hasOwn(SCALARS, key)) {
+      if (JSON.stringify(current?.[key]) !== JSON.stringify(value)) patch[key] = value;
+      continue;
     }
+
+    const before = asRecord(current?.[key]);
+    const nested: Record<string, unknown> = {};
+    for (const [field, next] of Object.entries(value as Record<string, unknown>)) {
+      // Compare individual properties, so a backup containing one nested edit
+      // does not resend unrelated settings from another client.
+      if (JSON.stringify(before?.[field]) === JSON.stringify(next)) continue;
+      const title = field[0].toUpperCase() + field.slice(1);
+      if (key === "proxy") patch["proxy" + title] = next;
+      else if (key === "logging") patch["log" + title] = next;
+      else if (key === "scheduler" || key === "modes") patch[field] = next;
+      else if (key === "hosts" && field === "mode") patch.hostsMode = next;
+      else if (key === "hosts" && field === "loopbackIP") patch.loopbackIP = next;
+      else if (key === "probe" && [
+        "cloudflareCustomIPs", "cdnCustomIPs", "cdnSources", "preferFamily", "cloudflareOptimize",
+      ].includes(field)) patch[field] = next;
+      else nested[field] = next;
+    }
+    if (Object.keys(nested).length) patch[key] = nested;
   }
-
-  if (
-    typeof rawCoreConfig.outboundInterface === "string" &&
-    isValidOutboundInterface(rawCoreConfig.outboundInterface)
-  ) {
-    patch.outboundInterface = rawCoreConfig.outboundInterface.trim();
-  }
-
-  const modes = asRecord(rawCoreConfig.modes);
-  if (modes) {
-    if (typeof modes.hostsOptimize === "boolean") patch.hostsOptimize = modes.hostsOptimize;
-    if (typeof modes.sniGuard === "boolean") patch.sniGuard = modes.sniGuard;
-  }
-
-  const hosts = asRecord(rawCoreConfig.hosts);
-  if (hosts) {
-    if (hosts.mode === "ip" || hosts.mode === "loopback") {
-      patch.hostsMode = hosts.mode;
-    }
-    if (typeof hosts.loopbackIP === "string" && isValidLoopbackIP(hosts.loopbackIP)) {
-      patch.loopbackIP = hosts.loopbackIP.trim();
-    }
-  }
-
-  const scheduler = asRecord(rawCoreConfig.scheduler);
-  if (scheduler) {
-    if (
-      typeof scheduler.refreshIntervalSec === "number" &&
-      isValidSchedulerInterval(scheduler.refreshIntervalSec)
-    ) {
-      patch.refreshIntervalSec = scheduler.refreshIntervalSec;
-    }
-    if (
-      typeof scheduler.healthCheckSec === "number" &&
-      isValidSchedulerInterval(scheduler.healthCheckSec)
-    ) {
-      patch.healthCheckSec = scheduler.healthCheckSec;
-    }
-    if (typeof scheduler.refreshOnStartup === "boolean") {
-      patch.refreshOnStartup = scheduler.refreshOnStartup;
-    }
-    if (typeof scheduler.autoStart === "boolean") {
-      patch.autoStart = scheduler.autoStart;
-    }
-  }
-
-  const proxy = asRecord(rawCoreConfig.proxy);
-  if (proxy) {
-    if (typeof proxy.sniMode === "string") {
-      const m = proxy.sniMode.trim().toLowerCase();
-      if (VALID_SNI_MODES.has(m)) patch.proxySniMode = m as ProxySniMode;
-    }
-    const listen =
-      typeof proxy.listen === "string" && isValidLoopbackListen(proxy.listen)
-        ? proxy.listen.trim()
-        : undefined;
-    const rawHttp =
-      typeof proxy.httpListen === "string" && isValidLoopbackListenOrOff(proxy.httpListen)
-        ? proxy.httpListen.trim().toLowerCase() === "off"
-          ? "off"
-          : proxy.httpListen.trim()
-        : undefined;
-    if (listen && rawHttp && !doLoopbackListenAddrsCollide(listen, rawHttp)) {
-      patch.proxyListen = listen;
-      patch.proxyHttpListen = rawHttp;
-    } else if (listen) {
-      patch.proxyListen = listen;
-    } else if (rawHttp) {
-      patch.proxyHttpListen = rawHttp;
-    }
-    const hdrTimeout = asIntInRange(
-      proxy.responseHeaderTimeoutSec,
-      PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC,
-      PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC,
-    );
-    if (hdrTimeout !== undefined) {
-      patch.proxyResponseHeaderTimeoutSec = hdrTimeout;
-    }
-  }
-
-  const probe = asRecord(rawCoreConfig.probe);
-  if (probe) {
-    if (typeof probe.cloudflareOptimize === "boolean") {
-      patch.cloudflareOptimize = probe.cloudflareOptimize;
-    }
-    const cfIps = sanitizeStringArray(probe.cloudflareCustomIPs, isRoutablePublicIP);
-    if (cfIps) {
-      patch.cloudflareCustomIPs = cfIps;
-    }
-    const cdnCustom = asRecord(probe.cdnCustomIPs);
-    if (cdnCustom) {
-      const safeMap: Record<string, string[]> = {};
-      for (const [provider, rawIps] of Object.entries(cdnCustom)) {
-        const pid = provider.trim().toLowerCase();
-        const isBuiltin = VALID_CDN_PROVIDERS.has(pid);
-        if (!isBuiltin && !isValidCustomCdnProviderId(pid)) continue;
-        const ips = sanitizeStringArray(
-          rawIps,
-          isBuiltin ? isRoutablePublicIP : isRoutablePublicIPOrCIDR,
-        );
-        if (ips && ips.length > 0) safeMap[pid] = ips;
-      }
-      if (Object.keys(safeMap).length > 0) {
-        patch.cdnCustomIPs = safeMap;
-      }
-    }
-    const cdnSources = asRecord(probe.cdnSources);
-    if (cdnSources) {
-      const safeSources: Record<string, string> = {};
-      for (const [provider, rawUrl] of Object.entries(cdnSources)) {
-        const pid = provider.trim().toLowerCase();
-        if (!VALID_CDN_PROVIDERS.has(pid) && !isValidCustomCdnProviderId(pid)) continue;
-        if (typeof rawUrl === "string" && /^https:\/\/\S+$/i.test(rawUrl.trim())) {
-          safeSources[pid] = rawUrl.trim();
-        }
-      }
-      if (Object.keys(safeSources).length > 0) {
-        patch.cdnSources = safeSources;
-      }
-    }
-    if (typeof probe.preferFamily === "string") {
-      const fam = probe.preferFamily.trim().toLowerCase();
-      if (VALID_PREFER_FAMILIES.has(fam)) {
-        patch.preferFamily = fam as PreferFamily;
-      }
-    }
-  }
-
-  const ipAuto = asRecord(rawCoreConfig.ipAutoUpdate);
-  if (ipAuto) {
-    const inner: Record<string, unknown> = {};
-    if (typeof ipAuto.enabled === "boolean") inner.enabled = ipAuto.enabled;
-    const iv = asIntInRange(
-      ipAuto.intervalSec,
-      IP_UPDATE_MIN_INTERVAL_SEC,
-      IP_UPDATE_MAX_INTERVAL_SEC,
-    );
-    if (iv !== undefined) inner.intervalSec = iv;
-    const att = asIntInRange(
-      ipAuto.attemptsPerInterval,
-      IP_UPDATE_MIN_ATTEMPTS,
-      IP_UPDATE_MAX_ATTEMPTS,
-    );
-    if (att !== undefined) inner.attemptsPerInterval = att;
-    const backoff = asIntInRange(
-      ipAuto.retryBackoffSec,
-      IP_UPDATE_MIN_BACKOFF_SEC,
-      IP_UPDATE_MAX_BACKOFF_SEC,
-    );
-    if (backoff !== undefined) inner.retryBackoffSec = backoff;
-    if (typeof ipAuto.refreshCloudflarePool === "boolean") {
-      inner.refreshCloudflarePool = ipAuto.refreshCloudflarePool;
-    }
-    if (typeof ipAuto.probeOnUpdate === "boolean") inner.probeOnUpdate = ipAuto.probeOnUpdate;
-    if (typeof ipAuto.applyOnUpdate === "boolean") inner.applyOnUpdate = ipAuto.applyOnUpdate;
-    const feeds = sanitizeStringArray(ipAuto.customFeedUrls, (u) => /^https:\/\/\S+$/i.test(u));
-    if (feeds) inner.customFeedUrls = feeds;
-    if (Object.keys(inner).length > 0) patch.ipAutoUpdate = inner;
-  }
-
-  const speedSched = asRecord(rawCoreConfig.speedTestSchedule);
-  if (speedSched) {
-    const inner: Record<string, unknown> = {};
-    if (typeof speedSched.enabled === "boolean") inner.enabled = speedSched.enabled;
-    const iv = asIntInRange(
-      speedSched.intervalSec,
-      SPEED_TEST_MIN_INTERVAL_SEC,
-      SPEED_TEST_MAX_INTERVAL_SEC,
-    );
-    if (iv !== undefined) inner.intervalSec = iv;
-    if (typeof speedSched.applyOnSuccess === "boolean") {
-      inner.applyOnSuccess = speedSched.applyOnSuccess;
-    }
-    if (Object.keys(inner).length > 0) patch.speedTestSchedule = inner;
-  }
-
-  const logging = asRecord(rawCoreConfig.logging);
-  if (logging) {
-    if (typeof logging.level === "string") {
-      const lv = logging.level.trim().toLowerCase();
-      if (VALID_LOG_LEVELS.has(lv)) patch.logLevel = lv;
-    }
-    if (typeof logging.fileEnabled === "boolean") patch.logFileEnabled = logging.fileEnabled;
-    const mb = asIntInRange(logging.maxFileMB, LOG_MIN_FILE_MB, LOG_MAX_FILE_MB);
-    if (mb !== undefined) patch.logMaxFileMB = mb;
-    const bk = asIntInRange(logging.maxBackups, LOG_MIN_BACKUPS, LOG_MAX_BACKUPS);
-    if (bk !== undefined) patch.logMaxBackups = bk;
-  }
-
-  const dnsServer = asRecord(rawCoreConfig.dnsServer);
-  if (dnsServer) {
-    const inner: Record<string, unknown> = {};
-    if (typeof dnsServer.enabled === "boolean") inner.enabled = dnsServer.enabled;
-    const dnsListen =
-      typeof dnsServer.listen === "string" && isValidLoopbackListen(dnsServer.listen)
-        ? dnsServer.listen.trim()
-        : undefined;
-    if (dnsListen) {
-      inner.listen = dnsListen;
-    }
-    if (typeof dnsServer.autoConfigureSystemDns === "boolean") {
-      if (
-        !dnsServer.autoConfigureSystemDns ||
-        isValidSystemDnsListen(dnsListen ?? "127.0.0.1:53")
-      ) {
-        inner.autoConfigureSystemDns = dnsServer.autoConfigureSystemDns;
-      }
-    }
-    if (typeof dnsServer.allowPrivateForward === "boolean") {
-      inner.allowPrivateForward = dnsServer.allowPrivateForward;
-    }
-    const privDomains = sanitizeStringArray(
-      dnsServer.privateDomains,
-      isValidPrivateDomainSuffix,
-    );
-    if (privDomains && privDomains.length <= DNS_MAX_PRIVATE_DOMAINS) {
-      inner.privateDomains = privDomains.map((d) => d.toLowerCase().replace(/\.$/, ""));
-    }
-    if (Object.keys(inner).length > 0) patch.dnsServer = inner;
-  }
-
   return patch;
 }
 
@@ -460,6 +445,22 @@ function validateBackupRule(raw: unknown): Rule | null {
   const id = typeof obj.id === "string" ? obj.id.trim() : "";
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   if (!id || id.length > 64 || !/^[A-Za-z0-9._-]+$/.test(id) || !name) return null;
+  if ((typeof obj.group === "string" && obj.group.trim() === "*") || obj.builtin || obj.subscriptionId) return null;
+  if (["group", "note", "mode", "preferFamily", "sniMode", "customSni", "cdnProvider", "probeUrl"]
+      .some((k) => obj[k] !== undefined && typeof obj[k] !== "string") ||
+      ["enabled", "forceCloudflare", "tlsCheck"].some((k) => obj[k] !== undefined && !bool(obj[k])) ||
+      (obj.port !== undefined && !intRange(0, 65535)(obj.port))) return null;
+  // A malformed exclusion or a partial domain list must never silently broaden a rule.
+  for (const [list, valid] of [
+    [obj.domains, isValidRuleDomain],
+    [obj.excludeDomains, isValidRuleDomain],
+    [obj.resolveDomains, isValidExactRuleDomain],
+    [obj.staticIPs, isRoutablePublicIP],
+  ] as const) {
+    if (list !== undefined && (!Array.isArray(list) || list.some((v) => typeof v !== "string" || !valid(v)))) {
+      return null;
+    }
+  }
   const domains = sanitizeStringArray(obj.domains, isValidRuleDomain);
   if (!domains || domains.length === 0) return null;
 
@@ -477,6 +478,7 @@ function validateBackupRule(raw: unknown): Rule | null {
   const port = asIntInRange(obj.port, 1, 65535);
   if (port !== undefined) rule.port = port;
   if (typeof obj.probeUrl === "string" && obj.probeUrl.trim()) {
+    if (!https(obj.probeUrl.trim())) return null;
     rule.probeUrl = obj.probeUrl.trim();
   }
   if (typeof obj.forceCloudflare === "boolean") {
@@ -484,26 +486,29 @@ function validateBackupRule(raw: unknown): Rule | null {
   }
   if (typeof obj.sniMode === "string") {
     const m = obj.sniMode.trim().toLowerCase();
-    if (VALID_SNI_MODES.has(m)) rule.sniMode = m as ProxySniMode;
+    if (m && !VALID_SNI_MODES.has(m)) return null;
+    if (m) rule.sniMode = m as ProxySniMode;
   }
   if (typeof obj.mode === "string") {
     const m = obj.mode.trim().toLowerCase();
-    if (VALID_RULE_MODES.has(m)) rule.mode = m as RuleModeOverride;
+    if (m && !VALID_RULE_MODES.has(m)) return null;
+    if (m) rule.mode = m as RuleModeOverride;
   }
   if (typeof obj.preferFamily === "string") {
     const fam = obj.preferFamily.trim().toLowerCase();
-    if (VALID_RULE_PREFER_FAMILIES.has(fam)) rule.preferFamily = fam as RulePreferFamily;
+    if (fam && !VALID_RULE_PREFER_FAMILIES.has(fam)) return null;
+    if (fam) rule.preferFamily = fam as RulePreferFamily;
   }
   if (typeof obj.tlsCheck === "boolean") {
     rule.tlsCheck = obj.tlsCheck;
   }
   if (typeof obj.cdnProvider === "string") {
     const prov = obj.cdnProvider.trim().toLowerCase();
-    if (VALID_CDN_PROVIDERS.has(prov) || isValidCustomCdnProviderId(prov)) {
-      rule.cdnProvider = prov as CdnProviderId;
-    }
+    if (prov && !VALID_CDN_PROVIDERS.has(prov) && !isValidCustomCdnProviderId(prov)) return null;
+    if (prov) rule.cdnProvider = prov as CdnProviderId;
   }
-  if (typeof obj.customSni === "string" && isValidExactRuleDomain(obj.customSni)) {
+  if (typeof obj.customSni === "string" && obj.customSni.trim()) {
+    if (!isValidExactRuleDomain(obj.customSni)) return null;
     rule.customSni = obj.customSni.trim().toLowerCase();
   }
   const excludeDomains = sanitizeStringArray(obj.excludeDomains, isValidRuleDomain);
@@ -521,9 +526,12 @@ function validateBackupSubscription(raw: unknown): Subscription | null {
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
   const url = typeof obj.url === "string" ? obj.url.trim() : "";
   if (!id || id.length > 64 || !/^[A-Za-z0-9._-]+$/.test(id) || !name) return null;
-  if (!/^https:\/\/\S+$/i.test(url)) return null;
-  const rawInterval = typeof obj.updateIntervalSec === "number" ? obj.updateIntervalSec : 3600;
-  const updateIntervalSec = isValidSubscriptionInterval(rawInterval) ? rawInterval : 3600;
+  if (!https(url) ||
+      ["enabled", "autoApply"].some((k) => obj[k] !== undefined && !bool(obj[k])) ||
+      ["groupPrefix", "expectedSha256", "ed25519PublicKey", "signature"]
+        .some((k) => obj[k] !== undefined && typeof obj[k] !== "string")) return null;
+  const updateIntervalSec = obj.updateIntervalSec === undefined ? 3600 : obj.updateIntervalSec;
+  if (typeof updateIntervalSec !== "number" || !isValidSubscriptionInterval(updateIntervalSec)) return null;
 
   return {
     id,
@@ -549,9 +557,10 @@ function validateBackupSubscription(raw: unknown): Subscription | null {
 
 export function parseAndValidateConfigBackup(
   rawJson: string,
+  snapshot?: Pick<CoreSnapshot, "rules" | "config">,
 ): { ok: true; data: ParsedConfigBackup } | { ok: false; error: string } {
-  if (!rawJson || rawJson.length > MAX_BACKUP_JSON_BYTES) {
-    return { ok: false, error: "Backup file is empty or exceeds 5 MB limit." };
+  if (!rawJson || encoder.encode(rawJson).length > MAX_BACKUP_JSON_BYTES) {
+    return { ok: false, error: "Backup file is empty or exceeds 5 MiB limit." };
   }
   let parsed: unknown;
   try {
@@ -559,9 +568,16 @@ export function parseAndValidateConfigBackup(
   } catch {
     return { ok: false, error: "File is not valid JSON." };
   }
-  const root = asRecord(parsed);
+  let root = asRecord(parsed);
   if (!root) {
     return { ok: false, error: "Backup root must be a JSON object." };
+  }
+  if (root.formatVersion === undefined && root.schemaVersion === 1 &&
+      asRecord(root.config) && Array.isArray(root.rules)) {
+    root = { ...root, formatVersion: 1, source: "webui", coreConfig: root.config, customRules: root.rules };
+  }
+  if (root.source !== undefined && root.source !== "desktop" && root.source !== "webui") {
+    return { ok: false, error: "Unknown backup source." };
   }
   if (root.formatVersion !== CONFIG_BACKUP_FORMAT_VERSION) {
     return {
@@ -582,40 +598,90 @@ export function parseAndValidateConfigBackup(
     return { ok: false, error: "desktopPrefs must be a JSON object." };
   }
 
-  const coreConfigObj = asRecord(root.coreConfig);
-  const coreConfigPatch = coreConfigObj ? extractSafeCoreConfigPatch(coreConfigObj) : {};
+  const desktopPrefsObj = asRecord(root.desktopPrefs);
+  const presets = root.customPresets !== undefined ? root.customPresets : desktopPrefsObj?.customPresets;
+  if (presets !== undefined && !Array.isArray(presets)) {
+    return { ok: false, error: "customPresets must be an array." };
+  }
+  if (!root.coreConfig && !root.customRules && !root.subscriptions && !presets && !desktopPrefsObj) {
+    return { ok: false, error: "No recognized backup sections." };
+  }
+  const customPresets = presets === undefined ? undefined : sanitizeCustomPresets(presets);
+  if (presets && (presets.length !== customPresets?.length ||
+      presets.some((p) => [p?.ruleIds, p?.groups].some((list) =>
+        list !== undefined && (!Array.isArray(list) ||
+          list.some((key) => typeof key !== "string" || /[\x00-\x1f\x7f]/.test(key))))))) {
+    return { ok: false, error: "Invalid preset selection or too many presets." };
+  }
+  const stats = { skipped: 0 };
+  const coreConfigPatch = extractSafeCoreConfigPatch(
+    asRecord(root.coreConfig) ?? {}, snapshot?.config, stats,
+  );
 
+  const protectedIds = new Set(
+    snapshot?.rules.filter((rule) => rule.builtin || rule.subscriptionId).map((rule) => rule.id),
+  );
   const customRules: Rule[] = [];
+  const ruleIds = new Set<string>();
   if (Array.isArray(root.customRules)) {
     for (const item of root.customRules) {
-      const valid = validateBackupRule(item);
-      if (!valid) {
-        return { ok: false, error: "One or more entries in customRules are invalid." };
+      if (item?.builtin || item?.subscriptionId || (typeof item?.id === "string" && protectedIds.has(item.id.trim())) ||
+          containsPlaceholder(item)) {
+        stats.skipped++;
+        continue;
       }
+      const valid = validateBackupRule(item);
+      if (!valid || ruleIds.has(valid.id)) {
+        return { ok: false, error: "One or more entries in customRules are invalid or duplicated." };
+      }
+      ruleIds.add(valid.id);
       customRules.push(valid);
     }
   }
 
   const subscriptions: Subscription[] = [];
+  const subscriptionIds = new Set<string>();
   if (Array.isArray(root.subscriptions)) {
     for (const item of root.subscriptions) {
-      const valid = validateBackupSubscription(item);
-      if (!valid) {
-        return { ok: false, error: "One or more entries in subscriptions are invalid." };
+      if (containsPlaceholder(item)) {
+        stats.skipped++;
+        continue;
       }
+      const valid = validateBackupSubscription(item);
+      if (!valid || subscriptionIds.has(valid.id)) {
+        return { ok: false, error: "One or more entries in subscriptions are invalid or duplicated." };
+      }
+      subscriptionIds.add(valid.id);
       subscriptions.push(valid);
     }
   }
 
-  const desktopPrefsObj = asRecord(root.desktopPrefs);
-  const desktopPrefs = desktopPrefsObj
-    ? normalizeDesktopPreferences(desktopPrefsObj as Partial<DesktopPreferences>)
-    : null;
-
+  // Partial and legacy backups must not reset preferences they never exported.
+  const prefs: Partial<DesktopPreferences> = {};
+  if (root.source !== "webui" && desktopPrefsObj) {
+    for (const key of [
+      "autostart", "startMinimized", "closeToTray", "autoCheckUpdates", "persistCore",
+      "onboardingCompleted", "desktopNotifications",
+    ] as const) {
+      if (typeof desktopPrefsObj[key] === "boolean") prefs[key] = desktopPrefsObj[key];
+      else if (desktopPrefsObj[key] !== undefined) stats.skipped++;
+    }
+    const level = desktopPrefsObj.logLevel;
+    if (typeof level === "string" && VALID_LOG_LEVELS.has(level.trim().toLowerCase())) {
+      prefs.logLevel = level.trim().toLowerCase();
+    } else if (level !== undefined) stats.skipped++;
+    if (customPresets && desktopPrefsObj.customPresets !== undefined) prefs.customPresets = customPresets;
+  }
+  const desktopPrefs = Object.keys(prefs).length ? prefs : null;
+  if (!desktopPrefs && !customPresets && !root.coreConfig && !root.customRules && !root.subscriptions) {
+    return { ok: false, error: "No recognized backup sections." };
+  }
   return {
     ok: true,
     data: {
       desktopPrefs,
+      customPresets,
+      skipped: stats.skipped,
       coreConfigPatch,
       customRules,
       subscriptions,

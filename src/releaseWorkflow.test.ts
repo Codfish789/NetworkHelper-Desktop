@@ -14,8 +14,8 @@ function makeCompleteChecksums(): Record<string, string> {
     // Include GitHub space-to-dot asset name normalization for Windows installers.
     "SHA256SUMS-x86_64-pc-windows-msvc.txt": `${"a".repeat(64)}  NetworkHelper Desktop_1.5.7_x64-setup.exe\n`,
     "SHA256SUMS-aarch64-pc-windows-msvc.txt": `${"1".repeat(64)}  NetworkHelper Desktop_1.5.7_arm64-setup.exe\n`,
-    "SHA256SUMS-aarch64-apple-darwin.txt": `${"b".repeat(64)} *./NetworkHelper.Desktop_1.5.7_aarch64.dmg\n`,
-    "SHA256SUMS-x86_64-apple-darwin.txt": `${"2".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.dmg\n`,
+    "SHA256SUMS-aarch64-apple-darwin.txt": `${"b".repeat(64)} *./NetworkHelper.Desktop_1.5.7_aarch64.dmg\n${"7".repeat(64)}  NetworkHelper.Desktop_1.5.7_aarch64.pkg\n`,
+    "SHA256SUMS-x86_64-apple-darwin.txt": `${"2".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.dmg\n${"8".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.pkg\n`,
     "SHA256SUMS-x86_64-unknown-linux-gnu.txt": [
       `${"c".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.AppImage`,
       `${"d".repeat(64)}  NetworkHelper.Desktop_1.5.7_amd64.deb`,
@@ -39,8 +39,10 @@ function makeCompleteRelease(tag = "v1.5.7") {
       { name: "NetworkHelper.Desktop_1.5.7_arm64-setup.exe", size: 17_800_000 },
       { name: "SHA256SUMS-aarch64-pc-windows-msvc.txt", size: 122 },
       { name: "NetworkHelper.Desktop_1.5.7_aarch64.dmg", size: 17_200_000 },
+      { name: "NetworkHelper.Desktop_1.5.7_aarch64.pkg", size: 19_000_000 },
       { name: "SHA256SUMS-aarch64-apple-darwin.txt", size: 118 },
       { name: "NetworkHelper.Desktop_1.5.7_x64.dmg", size: 17_600_000 },
+      { name: "NetworkHelper.Desktop_1.5.7_x64.pkg", size: 19_400_000 },
       { name: "SHA256SUMS-x86_64-apple-darwin.txt", size: 116 },
       { name: "NetworkHelper.Desktop_1.5.7_amd64.AppImage", size: 22_100_000 },
       { name: "NetworkHelper.Desktop_1.5.7_amd64.deb", size: 14_300_000 },
@@ -60,7 +62,7 @@ describe("release workflow pre-publish verification", () => {
     expect(result.ok).toBe(true);
     expect(result.errors).toEqual([]);
     expect(result.missing).toEqual([]);
-    expect(Object.keys(result.matched)).toHaveLength(16);
+    expect(Object.keys(result.matched)).toHaveLength(18);
   });
 
   it("rejects releases with missing platform artifacts, missing checksums, zero-byte files, non-draft state, or tag mismatch", () => {
@@ -172,7 +174,7 @@ describe("release workflow pre-publish verification", () => {
         },
       );
       expect(okOut).toContain("Verified draft release v1.5.7");
-      expect(okOut).toContain("10 SHA-256 checksummed installers");
+      expect(okOut).toContain("12 SHA-256 checksummed installers");
 
       // Drop RPM entry from Linux SHA256SUMS -> must fail before un-drafting.
       fs.writeFileSync(
@@ -314,31 +316,21 @@ describe("release workflow pre-publish verification", () => {
     expect(postinstallScript).toContain("networkhelper-service");
     expect(postinstallScript).toContain("--allowed-uid");
 
-    // Verify macOS .pkg checksums are strictly validated when .pkg assets are uploaded
+    expect(buildPkgScript).toContain("macos-pkg/preinstall");
     const relWithPkg = makeCompleteRelease("v1.5.7");
-    relWithPkg.assets.push(
-      { name: "NetworkHelper.Desktop_1.5.7_aarch64.pkg", size: 19_000_000 },
-      { name: "NetworkHelper.Desktop_1.5.7_x64.pkg", size: 19_400_000 },
-    );
-    const sumsMissingPkg = makeCompleteChecksums();
-    const failMissingPkg = verifyDraftReleaseAssets(relWithPkg, "v1.5.7", {
-      checksums: sumsMissingPkg,
-      requireChecksums: true,
-    });
-    expect(failMissingPkg.ok).toBe(false);
-    expect(failMissingPkg.errors.join("\n")).toContain("NetworkHelper.Desktop_1.5.7_aarch64.pkg");
-
-    const sumsWithPkg = {
-      ...sumsMissingPkg,
-      "SHA256SUMS-aarch64-apple-darwin.txt": [
-        sumsMissingPkg["SHA256SUMS-aarch64-apple-darwin.txt"].trim(),
-        `${"7".repeat(64)}  NetworkHelper.Desktop_1.5.7_aarch64.pkg`,
-      ].join("\n"),
-      "SHA256SUMS-x86_64-apple-darwin.txt": [
-        sumsMissingPkg["SHA256SUMS-x86_64-apple-darwin.txt"].trim(),
-        `${"8".repeat(64)}  NetworkHelper.Desktop_1.5.7_x64.pkg`,
-      ].join("\n"),
-    };
+    const sumsWithPkg = makeCompleteChecksums();
+    for (const [arch, target] of [["aarch64", "aarch64"], ["x64", "x86_64"]]) {
+      const name = `NetworkHelper.Desktop_1.5.7_${arch}.pkg`;
+      const partial = { ...relWithPkg, assets: relWithPkg.assets.filter((a) => a.name !== name) };
+      expect(verifyDraftReleaseAssets(partial, "v1.5.7").ok).toBe(false);
+      const file = `SHA256SUMS-${target}-apple-darwin.txt`;
+      const missing = verifyDraftReleaseAssets(relWithPkg, "v1.5.7", {
+        checksums: { ...sumsWithPkg, [file]: sumsWithPkg[file].split("\n")[0] },
+        requireChecksums: true,
+      });
+      expect(missing.ok).toBe(false);
+      expect(missing.errors.join("\n")).toContain(name);
+    }
     const passWithPkg = verifyDraftReleaseAssets(relWithPkg, "v1.5.7", {
       checksums: sumsWithPkg,
       requireChecksums: true,

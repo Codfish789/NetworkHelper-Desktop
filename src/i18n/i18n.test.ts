@@ -1,8 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { CATALOGS, normalizeLocale, translate, type LocaleCode } from "./index";
+import { loadLocale, normalizeLocale, translate, type LocaleCode } from "./index";
+import { enUS } from "./en-US";
+import { zhCN } from "./zh-CN";
+import { zhTW } from "./zh-TW";
+import { jaJP } from "./ja-JP";
+
+const CATALOGS = { "en-US": enUS, "zh-CN": zhCN, "zh-TW": zhTW, "ja-JP": jaJP };
 
 describe("i18n catalogs", () => {
   const enKeys = Object.keys(CATALOGS["en-US"]).sort();
+
+  it("loads every locale on demand and keeps previously selected languages available", async () => {
+    for (const code of Object.keys(CATALOGS) as LocaleCode[]) {
+      await loadLocale(code);
+      expect(translate(code, "nav.home")).toBe(CATALOGS[code]["nav.home"]);
+    }
+    expect(translate("zh-CN", "nav.home")).toBe(zhCN["nav.home"]);
+  });
 
   it("keeps exact key and placeholder parity across all supported locales", () => {
     const extractPlaceholders = (text: string): string[] =>

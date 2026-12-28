@@ -27,7 +27,12 @@ jobs:
       - run: npm ci
       - run: npm audit --audit-level=high
       - run: npm test
-      - run: npm run build
+      - name: Simulate macOS installer and DNS recovery using disposable files
+        run: python3 -m unittest discover -s scripts/tests
+      - run: npm run build -- --manifest
+      - name: Check page splitting and record bundle sizes
+        shell: bash
+        run: node scripts/report-bundle.mjs | tee -a "$GITHUB_STEP_SUMMARY"
 
   rust-workspace:
     strategy:

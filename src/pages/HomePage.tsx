@@ -265,7 +265,9 @@ export function HomePage({
   const hostEntries = Array.isArray(snapshot.hosts?.entries) ? snapshot.hosts.entries : [];
   const rules = Array.isArray(snapshot.rules) ? snapshot.rules : [];
   const safeBackups = Array.isArray(backups) ? backups : [];
-  const isActivated = snapshot.hosts.entryCount > 0;
+  const dynamicCount = snapshot.hosts.dynamicEntryCount ?? 0;
+  const mappingCount = snapshot.hosts.entryCount + dynamicCount;
+  const isActivated = mappingCount > 0;
   const isWorking = activeJob?.kind === "apply";
   const hasActiveJob = Boolean(activeJob);
   const proxyLockedOn = snapshot.modes.sniGuard && snapshot.proxy.running;
@@ -357,6 +359,7 @@ export function HomePage({
               {isActivated && (
                 <span className="text-[12px] text-[var(--success)] font-medium tabular-nums nh-chip-in">
                   · {t("home.entriesCount", { count: snapshot.hosts.entryCount })}
+                  {dynamicCount > 0 && <> · {t("home.dynamicCount", { count: dynamicCount })}</>}
                 </span>
               )}
             </div>
@@ -383,6 +386,7 @@ export function HomePage({
                 <Button
                   variant="danger"
                   icon={<Square className="w-3.5 h-3.5" />}
+                  title={t("home.restoreHint")}
                   loading={isBusy("stop")}
                   disabled={isBusy("optimize") || isWorking}
                   onClick={() => void handleAction("stop", onStop)}
@@ -437,10 +441,10 @@ export function HomePage({
           </div>
           <div className="flex items-baseline justify-between">
             <span
-              key={snapshot.hosts.entryCount}
+              key={mappingCount}
               className="text-[26px] font-semibold tracking-[-0.02em] text-[var(--text)] tabular-nums nh-num-pop"
             >
-              {snapshot.hosts.entryCount}
+              {mappingCount}
             </span>
             <span className="text-[12px] text-[var(--muted)] tabular-nums">
               {rules.filter((r) => r.enabled).length}/{rules.length}{" "}
@@ -546,7 +550,7 @@ export function HomePage({
         <div key={bottomTab} className="nh-tab-panel">
           {bottomTab === "mappings" ? (
           hostEntries.length === 0 ? (
-            <EmptyState icon={<Globe className="w-5 h-5" />} message={t("home.noHosts")} />
+            <EmptyState icon={<Globe className="w-5 h-5" />} message={dynamicCount > 0 ? t("home.dynamicCount", { count: dynamicCount }) : t("home.noHosts")} />
           ) : (
             <div className="divide-y divide-[var(--divider)] select-text">
               {hostEntries.map((entry) => (

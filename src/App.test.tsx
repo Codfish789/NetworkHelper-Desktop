@@ -12,7 +12,7 @@ import { buildCaRuntimeHints, isWindowsCaRuntime } from "./pages/ProxyPage";
 import { Sidebar } from "./components/layout/Sidebar";
 import { UpdateModal } from "./components/modals/UpdateModal";
 import { DEMO_SNAPSHOT } from "./services/demoData";
-import { I18nContext, translate } from "./i18n";
+import { I18nContext, loadLocale, translate } from "./i18n";
 import { createCoreLogStore } from "./state/logStore";
 import type { LogEntry } from "./types/api";
 
@@ -66,7 +66,7 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    await user.click(await screen.findByRole("button", { name: "Add Rule" }));
 
     const dialog = screen.getByRole("dialog");
     await user.type(within(dialog).getByPlaceholderText("my-service"), "   ");
@@ -84,7 +84,7 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    const saveButtons = screen.getAllByRole("button", { name: "Save" });
+    const saveButtons = (await screen.findAllByRole("button", { name: "Save" }));
     expect(saveButtons).toHaveLength(3);
     expect(saveButtons[0]).toBeDisabled();
     expect(saveButtons[1]).toBeDisabled();
@@ -118,7 +118,7 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(screen.getByRole("button", { name: "Rules" }));
 
     // First group (Developer: 1/2 enabled -> mixed checkbox) is expanded by default
-    const devGroupCheckbox = screen.getByRole("checkbox", { name: "Developer" });
+    const devGroupCheckbox = await screen.findByRole("checkbox", { name: "Developer" });
     expect(devGroupCheckbox).toHaveAttribute("aria-checked", "mixed");
     expect(screen.getByText("GitHub Core & API")).toBeInTheDocument();
 
@@ -155,7 +155,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     await user.click(screen.getByRole("button", { name: "Proxy" }));
     // CDN Edge IPs starts collapsed by default to keep Proxy clean
-    const cdnToggle = screen.getByRole("button", { name: /CDN Edge IPs/i });
+    const cdnToggle = await screen.findByRole("button", { name: /CDN Edge IPs/i });
     expect(cdnToggle).toHaveAttribute("aria-expanded", "false");
     await user.click(cdnToggle);
     expect(screen.getByText("Cloudflare Edge IP")).toBeInTheDocument();
@@ -240,7 +240,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Activity -> Diagnostics displays Speed column with MB/s and KB/s values
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    expect(screen.getByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
+    expect(await screen.findByRole("columnheader", { name: "Speed" })).toBeInTheDocument();
     expect(screen.getByText("12.16 MB/s")).toBeInTheDocument();
     expect(screen.getByText("743 KB/s")).toBeInTheDocument();
     expect(screen.getByText("23.94 MB/s")).toBeInTheDocument();
@@ -255,10 +255,10 @@ describe("NetworkHelper Desktop UI", () => {
 
     expect(await screen.findByText("Activated")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Update" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Stop" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore mappings" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Start" })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Stop" }));
+    await user.click(screen.getByRole("button", { name: "Restore mappings" }));
     expect(await screen.findByText("Not Enabled")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start" })).toBeInTheDocument();
   });
@@ -269,12 +269,12 @@ describe("NetworkHelper Desktop UI", () => {
 
     // In default combined mode (sniGuard=true), Real SNI and Remove CA must be disabled
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    expect(screen.getByRole("tab", { name: "Real" })).toBeDisabled();
+    expect(await screen.findByRole("tab", { name: "Real" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove" })).toBeDisabled();
 
     // Duplicate rule ID rejected in Rule Editor when creating a new rule
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    await user.click(await screen.findByRole("button", { name: "Add Rule" }));
     const editor = screen.getByRole("dialog");
     await user.type(within(editor).getByPlaceholderText("my-service"), "github-core");
     await user.type(within(editor).getByPlaceholderText("My Service"), "Dup GitHub");
@@ -292,7 +292,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Numeric interval inputs in Settings hold string drafts without snapping mid-edit
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    const refreshInput = screen.getByLabelText("Refresh interval (sec)");
+    const refreshInput = await screen.findByLabelText("Refresh interval (sec)");
     await user.clear(refreshInput);
     expect(refreshInput).toHaveValue(null);
     await user.type(refreshInput, "900");
@@ -308,7 +308,7 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(hostsOptTab);
     await vi.waitFor(() => expect(hostsOptTab).toHaveAttribute("aria-selected", "true"));
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("switch", { name: "SNI Guard Proxy" }));
+    await user.click(await screen.findByRole("switch", { name: "SNI Guard Proxy" }));
     await vi.waitFor(() =>
       expect(screen.getByRole("switch", { name: "SNI Guard Proxy" })).toHaveAttribute(
         "aria-checked",
@@ -349,7 +349,7 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    await user.click(screen.getByRole("tab", { name: "Logs" }));
+    await user.click(await screen.findByRole("tab", { name: "Logs" }));
 
     // Logging controls & metadata render cleanly
     expect(screen.getByRole("tablist", { name: "Log Source" })).toBeInTheDocument();
@@ -619,7 +619,7 @@ describe("NetworkHelper Desktop UI", () => {
     // 1. Strict port validation in RuleEditorModal rejects "443xyz", "abc", and "70000"
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    await user.click(await screen.findByRole("button", { name: "Add Rule" }));
     const dialog = screen.getByRole("dialog");
     await user.type(within(dialog).getByPlaceholderText("my-service"), "strict-port-test");
     await user.type(within(dialog).getByPlaceholderText("My Service"), "Strict Port");
@@ -663,6 +663,7 @@ describe("NetworkHelper Desktop UI", () => {
     }
 
     // 3. ErrorBoundary renders localized Chinese UI when nh.locale is zh-CN
+    await loadLocale("zh-CN");
     localStorage.setItem("nh.locale", "zh-CN");
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const Crash = () => {
@@ -696,7 +697,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // Manual Check for Updates lives inside Settings -> Software Updates
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(screen.getByText("Auto-checks on startup")).toBeInTheDocument();
+    expect(await screen.findByText("Auto-checks on startup")).toBeInTheDocument();
     expect(
       screen.getByRole("switch", { name: "Check for updates on startup" }),
     ).toHaveAttribute("aria-checked", "true");
@@ -1107,7 +1108,7 @@ describe("NetworkHelper Desktop UI", () => {
     // Proxy page renders PowerShell env snippets for the Windows demo CA path
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
+    await user.click(await screen.findByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
     expect(screen.getByText(/\$env:NODE_EXTRA_CA_CERTS = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:REQUESTS_CA_BUNDLE = "/)).toBeInTheDocument();
     expect(screen.getByText(/\$env:SSL_CERT_FILE = "/)).toBeInTheDocument();
@@ -1119,7 +1120,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 1. Proxy: switch to Zero-MITM passthrough — shows compact caption and unblocks CA removal even while SNI Guard is on
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("tab", { name: "Zero-MITM" }));
+    await user.click(await screen.findByRole("tab", { name: "Zero-MITM" }));
     expect(
       await screen.findByText(/Zero-MITM passthrough active/i),
     ).toBeInTheDocument();
@@ -1139,17 +1140,15 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 2. Rules: per-rule Probe is enabled even on disabled rules, and RuleEditor accepts *.example.com + URL extraction + overrides
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    const disabledRuleProbe = screen.getByRole("button", { name: "Probe Docker Hub Registry" });
+    const disabledRuleProbe = await screen.findByRole("button", { name: "Probe Docker Hub Registry" });
     expect(disabledRuleProbe).toBeEnabled();
 
     await user.click(screen.getByRole("button", { name: "Add Rule" }));
     const ruleDialog = screen.getByRole("dialog");
     await user.type(within(ruleDialog).getByLabelText("Rule ID"), "wildcard-test");
     await user.type(within(ruleDialog).getByLabelText("Display Name"), "Wildcard Test");
-    await user.type(
-      within(ruleDialog).getByLabelText(/Domains/i),
-      "https://GitHub.com/foo/bar\n*.example.com",
-    );
+    await user.click(within(ruleDialog).getByLabelText(/Domains/i));
+    await user.paste("https://GitHub.com/foo/bar\n*.example.com");
     await user.click(within(ruleDialog).getByRole("button", { name: "Advanced options" }));
     await user.selectOptions(within(ruleDialog).getByLabelText("Mode Override"), "combined");
     await user.selectOptions(
@@ -1163,8 +1162,9 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 3. Activity -> Diagnostics: Test a Domain extracts hostname from URL, shows 5 strategies & one-click remediation
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    const diagInput = screen.getByLabelText("Test a Domain");
-    await user.type(diagInput, "https://blocked.example.com/path?x=1");
+    const diagInput = await screen.findByLabelText("Test a Domain");
+    await user.click(diagInput);
+    await user.paste("https://blocked.example.com/path?x=1");
     await user.click(screen.getByRole("button", { name: "Diagnose" }));
     expect(await screen.findByText("SNI Blocked")).toBeInTheDocument();
     expect(diagInput).toHaveValue("blocked.example.com");
@@ -1175,7 +1175,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 4. Settings: Backup & Restore + Setup Guide wizard (no extra Save buttons, zero forbidden copy)
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(3);
+    expect((await screen.findAllByRole("button", { name: "Save" }))).toHaveLength(3);
     expect(screen.getByRole("button", { name: "Export Backup" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Import Backup" })).toBeInTheDocument();
 
@@ -1185,7 +1185,8 @@ describe("NetworkHelper Desktop UI", () => {
     expect(within(wizard).getByText("Environment Check")).toBeInTheDocument();
     await user.click(within(wizard).getByRole("button", { name: "Next" }));
     expect(within(wizard).getByText("Choose Your Scenario")).toBeInTheDocument();
-    await user.click(within(wizard).getByRole("radio", { name: /ACG & Media/i }));
+    // The demo catalog contains Gaming and Developer rules, but no media rules.
+    await user.click(within(wizard).getByRole("radio", { name: /Gaming/i }));
     await user.click(within(wizard).getByRole("button", { name: "Next" }));
     expect(within(wizard).getByText("Choose Protection Mode")).toBeInTheDocument();
     expect(within(wizard).getByText(/Zero-MITM Passthrough/i)).toBeInTheDocument();
@@ -1255,7 +1256,7 @@ describe("NetworkHelper Desktop UI", () => {
     render(<App />);
 
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("button", { name: /CDN Edge IPs/i }));
+    await user.click(await screen.findByRole("button", { name: /CDN Edge IPs/i }));
 
     // All 8 built-in CDN providers appear
     const providerTabs = screen.getByRole("tablist", { name: "CDN Edge IPs" });
@@ -1276,7 +1277,8 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(screen.getByRole("button", { name: "Add Custom Provider" }));
     await user.type(screen.getByPlaceholderText("Provider ID (e.g. my-cdn)"), "my-edge");
     const feedInputs = screen.getAllByPlaceholderText("https://example.com/ips.txt");
-    await user.type(feedInputs[0], "https://cdn.example.net/edge-ips.txt");
+    await user.click(feedInputs[0]);
+    await user.paste("https://cdn.example.net/edge-ips.txt");
     const addButtons = screen.getAllByRole("button", { name: "Add Custom Provider" });
     await user.click(addButtons[addButtons.length - 1]);
     expect(await within(providerTabs).findByRole("tab", { name: /my-edge/i })).toBeInTheDocument();
@@ -1285,15 +1287,15 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(screen.getByRole("button", { name: /Forward Proxy, Ports & QUIC/i }));
     const forwardInput = screen.getByLabelText("Forward HTTP/SOCKS5 listen (loopback)");
     await user.clear(forwardInput);
-    await user.type(forwardInput, "0.0.0.0:7890");
+    await user.paste("0.0.0.0:7890");
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/valid loopback host:port/i);
 
     await user.clear(forwardInput);
-    await user.type(forwardInput, "127.0.0.1:7890");
+    await user.paste("127.0.0.1:7890");
     const extraPortsInput = screen.getByLabelText("Extra loopback ports (comma-separated)");
     await user.clear(extraPortsInput);
-    await user.type(extraPortsInput, "8443, 8888");
+    await user.paste("8443, 8888");
     await user.click(screen.getByRole("switch", { name: "Block Local UDP/443 QUIC" }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText(/HTTP_PROXY.*127\.0\.0\.1:7890/)).toBeInTheDocument();
@@ -1374,7 +1376,7 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByText("VPN / TUN")).toBeInTheDocument();
   });
 
-  it("supports Phase-3 Rules productivity (status filters, sort, group datalist, multi-format import) and Settings collapsible editors + keyboard shortcuts", async () => {
+  it("supports Phase-3 Rules productivity (status filters, sort, group datalist, multi-format import) and keyboard shortcuts", async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -1419,15 +1421,20 @@ describe("NetworkHelper Desktop UI", () => {
     const diagInput = await screen.findByLabelText("Test a Domain");
     expect(document.activeElement).toBe(diagInput);
 
-    // Settings keeps all new Phase-3 sections collapsed by default (3 Save buttons), then expands them cleanly
+  });
+
+  it("keeps settings editors collapsed by default and expands them independently", async () => {
+    const user = userEvent.setup();
+    render(<App />);
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(3);
+    expect((await screen.findAllByRole("button", { name: "Save" }))).toHaveLength(3);
 
     // Expand Upstream DNS Resolvers
     await user.click(screen.getByRole("button", { name: /Upstream DNS Resolvers/i }));
     expect(screen.getByText("Cloudflare DoH")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Name"), "Quad9 DoH");
-    await user.type(screen.getByLabelText("Address"), "https://dns.quad9.net/dns-query");
+    await user.click(screen.getByLabelText("Address"));
+    await user.paste("https://dns.quad9.net/dns-query");
     await user.click(screen.getByRole("button", { name: "Add Resolver" }));
     expect(screen.getByText("Quad9 DoH")).toBeInTheDocument();
 
@@ -1460,7 +1467,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 1. Rules -> RuleEditorModal includes ECH option in SNI Strategy Override
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    await user.click(await screen.findByRole("button", { name: "Add Rule" }));
     const ruleDialog = screen.getByRole("dialog");
     await user.click(within(ruleDialog).getByRole("button", { name: "Advanced options" }));
     const sniOverrideSelect = within(ruleDialog).getByLabelText("SNI Strategy Override");
@@ -1471,7 +1478,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 2. Proxy -> ECH strategy selector + compact caption + Dev Tools & Browser CA Trust (Firefox Policy & Git CA Trust)
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    await user.click(screen.getByRole("tab", { name: "ECH" }));
+    await user.click(await screen.findByRole("tab", { name: "ECH" }));
     expect(await screen.findByText(/TLS 1\.3 ECH \(RFC 9460\) active/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Dev Tools & Browser CA Trust/i }));
@@ -1486,7 +1493,7 @@ describe("NetworkHelper Desktop UI", () => {
 
     // 3. Settings -> Advanced Settings -> Local DNS System Auto-Switch & Private/LAN Forwarding
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    await user.click(await screen.findByRole("button", { name: /Advanced Settings/i }));
     expect(
       screen.getByRole("switch", { name: "Auto-Configure System DNS" }),
     ).toBeInTheDocument();
@@ -1502,19 +1509,20 @@ describe("NetworkHelper Desktop UI", () => {
     );
   });
 
-  it("supports Phase-5 features: Outbound Interface dropdown, glob/regex rules, Custom Scenario Presets, DevTools CA Trust (Node/Python/Cargo + Git), and default-collapsed decluttered panels", async () => {
+  it("validates glob and RE2 rules and saves, applies and deletes a custom preset", async () => {
     const user = userEvent.setup();
     render(<App />);
 
     // Invariant: zero Preview Changes button on Home
     expect(screen.queryByRole("button", { name: /Preview Changes/i })).not.toBeInTheDocument();
 
-    // 1. Rules: Flexible glob + regex validation in Rule Editor & Custom Scenario Presets (save/apply/delete)
     await user.click(screen.getByRole("button", { name: "Rules" }));
-    await user.click(screen.getByRole("button", { name: "Add Rule" }));
+    await user.click(await screen.findByRole("button", { name: "Add Rule" }));
     const ruleDialog = screen.getByRole("dialog");
-    await user.type(within(ruleDialog).getByLabelText("Rule ID"), "glob-regex-rule");
-    await user.type(within(ruleDialog).getByLabelText("Display Name"), "Glob Regex Rule");
+    await user.click(within(ruleDialog).getByLabelText("Rule ID"));
+    await user.paste("glob-regex-rule");
+    await user.click(within(ruleDialog).getByLabelText("Display Name"));
+    await user.paste("Glob Regex Rule");
     await user.type(within(ruleDialog).getByLabelText(/Domains/i), "re:.*");
     await user.click(within(ruleDialog).getByRole("button", { name: "Save" }));
     expect(within(ruleDialog).getByRole("alert")).toHaveTextContent(/Invalid pattern/i);
@@ -1529,7 +1537,8 @@ describe("NetworkHelper Desktop UI", () => {
     // Save Custom Scenario Preset, click it to apply, then delete it
     await user.click(screen.getByRole("button", { name: "Save Preset" }));
     const presetDialog = screen.getByRole("dialog");
-    await user.type(within(presetDialog).getByLabelText("Preset Name"), "Work Stack");
+    await user.click(within(presetDialog).getByLabelText("Preset Name"));
+    await user.paste("Work Stack");
     await user.click(within(presetDialog).getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Preset saved")).toBeInTheDocument();
     const customPresetBtn = screen.getByRole("button", { name: "Presets: Work Stack" });
@@ -1538,10 +1547,13 @@ describe("NetworkHelper Desktop UI", () => {
     await user.click(screen.getByRole("button", { name: "Delete preset Work Stack" }));
     expect(await screen.findByText("Preset deleted")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Presets: Work Stack" })).not.toBeInTheDocument();
+  });
 
-    // 2. Proxy: secondary cards default-collapsed; unified Dev Tools CA Trust grid configures Node.js / Python / Cargo
+  it("keeps secondary proxy panels collapsed and configures and removes Node.js CA trust", async () => {
+    const user = userEvent.setup();
+    render(<App />);
     await user.click(screen.getByRole("button", { name: "Proxy" }));
-    expect(screen.getByRole("button", { name: /Forward Proxy, Ports & QUIC/i })).toHaveAttribute(
+    expect(await screen.findByRole("button", { name: /Forward Proxy, Ports & QUIC/i })).toHaveAttribute(
       "aria-expanded",
       "false",
     );
@@ -1559,10 +1571,13 @@ describe("NetworkHelper Desktop UI", () => {
     expect(screen.getByText(/Open a new terminal/i)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Remove Node.js" }));
     expect(await screen.findByText("Node.js CA trust removed")).toBeInTheDocument();
+  });
 
-    // 3. Activity -> Diagnostics: secondary tools start collapsed by default
+  it("starts with secondary diagnostic tools collapsed", async () => {
+    const user = userEvent.setup();
+    render(<App />);
     await user.click(screen.getByRole("button", { name: "Activity" }));
-    expect(screen.getByRole("button", { name: /DNS Lookup/i })).toHaveAttribute(
+    expect(await screen.findByRole("button", { name: /DNS Lookup/i })).toHaveAttribute(
       "aria-expanded",
       "false",
     );
@@ -1574,10 +1589,13 @@ describe("NetworkHelper Desktop UI", () => {
       "aria-expanded",
       "false",
     );
+  });
 
-    // 4. Settings -> Advanced Settings -> Outbound Interface dropdown with physical & tagged virtual adapters
+  it("labels virtual adapters and saves the selected physical outbound interface", async () => {
+    const user = userEvent.setup();
+    render(<App />);
     await user.click(screen.getByRole("button", { name: "Settings" }));
-    await user.click(screen.getByRole("button", { name: /Advanced Settings/i }));
+    await user.click(await screen.findByRole("button", { name: /Advanced Settings/i }));
     const ifaceSelect = (await screen.findByLabelText("Outbound Interface")) as HTMLSelectElement;
     await vi.waitFor(() => {
       const labels = Array.from(ifaceSelect.options).map((o) => o.textContent ?? "");

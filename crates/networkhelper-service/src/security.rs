@@ -955,7 +955,7 @@ pub mod unix_sec {
                 if res.is_null() {
                     return None;
                 }
-                return Some(pwd.pw_gid as u32);
+                return Some(pwd.pw_gid);
             }
             if rc == libc::ERANGE && buf_len < 1024 * 1024 {
                 buf_len *= 2;

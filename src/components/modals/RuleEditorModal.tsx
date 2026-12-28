@@ -11,6 +11,7 @@ import { useI18n } from "../../i18n";
 import { Button, Dialog, Switch } from "../ui";
 import {
   extractHostname,
+  splitDomainInput,
   isValidExactRuleDomain,
   isValidRuleDomain,
 } from "../../utils/validation";
@@ -35,7 +36,7 @@ function parseList(raw: string): string[] {
 function parseDomainList(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const token of parseList(raw)) {
+  for (const token of splitDomainInput(raw)) {
     const normalized = extractHostname(token);
     if (normalized && !seen.has(normalized)) {
       seen.add(normalized);
@@ -103,7 +104,7 @@ export function RuleEditorModal({
           : "inherit",
       );
       setCustomSni(initialRule.customSni || "");
-      setExcludeDomainsText((initialRule.excludeDomains || []).join(", "));
+      setExcludeDomainsText((initialRule.excludeDomains || []).join("\n"));
       setNote(initialRule.note || "");
       setForceCloudflare(Boolean(initialRule.forceCloudflare));
       setShowAdvanced(
@@ -147,10 +148,7 @@ export function RuleEditorModal({
   const handleDomainsPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const pasted = e.clipboardData?.getData("text") ?? "";
     if (!pasted || (!pasted.includes("://") && !pasted.includes("/"))) return;
-    const tokens = pasted
-      .split(/[\r\n,\s]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const tokens = splitDomainInput(pasted, true);
     if (tokens.length === 0) return;
     const extracted = tokens.map((tok) =>
       !/^re:/i.test(tok) && (tok.includes("://") || tok.includes("/"))
@@ -170,6 +168,10 @@ export function RuleEditorModal({
     const cleanId = id.trim();
     const cleanName = name.trim();
     const cleanDomains = parseDomainList(domainsText);
+    if (group.trim() === "*") {
+      setError(t("rules.reservedGroup"));
+      return;
+    }
     if (!cleanId || !cleanName || cleanDomains.length === 0) {
       setError(t("rules.invalidRequired"));
       return;
@@ -547,7 +549,8 @@ export function RuleEditorModal({
                 <span className="text-[12px] text-[var(--text-secondary)]">
                   {t("rules.fieldExcludeDomains")}
                 </span>
-                <input
+                <textarea
+                  rows={2}
                   value={excludeDomainsText}
                   onChange={(e) => setExcludeDomainsText(e.target.value)}
                   placeholder="auth.example.com, *.internal.example.com"

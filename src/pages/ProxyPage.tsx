@@ -44,6 +44,8 @@ import {
   parseProxyExtraPorts,
 } from "../utils/validation";
 import { useBusySet } from "../state/useBusySet";
+import { reconcileConfigConflict } from "../utils/configDraft";
+import { configuredProviderIps, configuredProviderSources, type ForwardPatch } from "../utils/proxyConfig";
 
 export type SniStrategy = ProxySniMode;
 
@@ -85,8 +87,44 @@ export function buildCaRuntimeHints(
   ];
 }
 
+// Controller callbacks are recreated when an error toast is shown. Read the
+// latest callback without turning an unrelated render into a retry loop.
+function useCaStatus<T>(
+  open: boolean,
+  load: (() => Promise<T | undefined>) | undefined,
+  revision: number,
+  fingerprint?: string,
+) {
+  const latest = useRef(load);
+  latest.current = load;
+  const [status, setStatus] = useState<T | null>(null);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    const fetchStatus = latest.current;
+    if (!open || !fetchStatus) return;
+    let cancelled = false;
+    setLoading(true);
+    setStatus(null);
+    void fetchStatus()
+      .then((next) => {
+        if (!cancelled) setStatus(next ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setStatus(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, revision, fingerprint]);
+  return [status, setStatus, loading] as const;
+}
+
 interface ProxyPageProps {
   snapshot: CoreSnapshot;
+  onDirtyChange?: (dirty: boolean) => void;
   onProxyAction: (action: "start" | "stop" | "restart") => Promise<void>;
   onChangeStrategy: (mode: SniStrategy) => Promise<void>;
   onCaAction: (action: "init" | "install" | "remove") => Promise<void>;
@@ -102,11 +140,7 @@ interface ProxyPageProps {
   onApplyDevtoolCa?: (tool: DevToolCAId) => Promise<DevToolsCAStatus | undefined>;
   onRemoveDevtoolCa?: (tool: DevToolCAId) => Promise<DevToolsCAStatus | undefined>;
   onRedirectAction: (action: "install" | "remove") => Promise<void>;
-  onSaveForwardOptions?: (opts: {
-    proxyForwardListen: string;
-    proxyExtraPorts: number[];
-    proxyBlockQuic: boolean;
-  }) => Promise<void>;
+  onSaveForwardOptions?: (opts: ForwardPatch) => Promise<void>;
   onUpdateProviderIps: (providerId: string, ips: string[]) => Promise<void>;
   onUpdateProviderSource?: (providerId: string, sourceUrl: string) => Promise<void>;
   onRefreshPool: (provider?: string) => Promise<void>;
@@ -168,32 +202,22 @@ const PROVIDER_SAMPLE_IP: Record<string, string> = Object.fromEntries(
   DEFAULT_CDN_PROVIDERS.map((p) => [p.id, p.sample]),
 );
 
-function buildProviderList(snapshot: CoreSnapshot): CDNProviderStatus[] {
-  const cfgProbe = snapshot.config?.probe as
-    | { cdnCustomIPs?: Record<string, unknown>; cdnSources?: Record<string, unknown> }
-    | undefined;
-  const customSources =
-    cfgProbe?.cdnSources && typeof cfgProbe.cdnSources === "object" ? cfgProbe.cdnSources : {};
-  const customIpsMap =
-    cfgProbe?.cdnCustomIPs && typeof cfgProbe.cdnCustomIPs === "object"
-      ? cfgProbe.cdnCustomIPs
-      : {};
+function buildProviderList(
+  snapshot: CoreSnapshot,
+  customSources: Record<string, string>,
+): CDNProviderStatus[] {
+  const customIpsMap = configuredProviderIps(snapshot);
 
   const fromCore = snapshot.cloudflare.providers ?? [];
   const list: CDNProviderStatus[] =
     fromCore.length > 0
       ? fromCore.map((p) => ({
           ...p,
-          source:
-            typeof customSources[p.id] === "string" && String(customSources[p.id]).trim()
-              ? String(customSources[p.id]).trim()
-              : typeof p.source === "string"
-                ? p.source
-                : undefined,
+          source: customSources[p.id] || (typeof p.source === "string" ? p.source : undefined),
           origin: typeof p.origin === "string" ? p.origin : undefined,
           updatedAt: typeof p.updatedAt === "string" ? p.updatedAt : undefined,
           lastError: typeof p.lastError === "string" ? p.lastError : undefined,
-          customIps: Array.isArray(p.customIps) ? p.customIps : [],
+          customIps: customIpsMap[p.id] ?? [],
           sampleIps: Array.isArray(p.sampleIps) ? p.sampleIps : [],
         }))
       : DEFAULT_CDN_PROVIDERS.map((meta) =>
@@ -201,10 +225,10 @@ function buildProviderList(snapshot: CoreSnapshot): CDNProviderStatus[] {
             ? {
                 id: meta.id,
                 name: meta.name,
-                source: snapshot.cloudflare.source || meta.defaultSource,
+                source: customSources[meta.id] || snapshot.cloudflare.source || meta.defaultSource,
                 origin: snapshot.cloudflare.origin || "builtin",
                 poolSize: snapshot.cloudflare.poolSize,
-                customIps: snapshot.cloudflare.customIps ?? [],
+                customIps: customIpsMap[meta.id] ?? [],
                 sampleIps: snapshot.cloudflare.sampleIps ?? [],
                 updatedAt: snapshot.cloudflare.updatedAt,
                 lastError: snapshot.cloudflare.lastError,
@@ -212,13 +236,10 @@ function buildProviderList(snapshot: CoreSnapshot): CDNProviderStatus[] {
             : {
                 id: meta.id,
                 name: meta.name,
-                source:
-                  typeof customSources[meta.id] === "string" && String(customSources[meta.id]).trim()
-                    ? String(customSources[meta.id]).trim()
-                    : meta.defaultSource,
+                source: customSources[meta.id] || meta.defaultSource,
                 origin: "builtin",
                 poolSize: 0,
-                customIps: [],
+                customIps: customIpsMap[meta.id] ?? [],
                 sampleIps: [],
               },
         );
@@ -231,13 +252,8 @@ function buildProviderList(snapshot: CoreSnapshot): CDNProviderStatus[] {
   for (const rawId of Array.from(extraIds).sort()) {
     const id = rawId.trim().toLowerCase();
     if (!id || existingIds.has(id) || !isValidCustomCdnProviderId(id)) continue;
-    const ips = Array.isArray(customIpsMap[rawId])
-      ? (customIpsMap[rawId] as unknown[]).map((x) => String(x ?? "").trim()).filter(Boolean)
-      : [];
-    const src =
-      typeof customSources[rawId] === "string" && String(customSources[rawId]).trim()
-        ? String(customSources[rawId]).trim()
-        : undefined;
+    const ips = customIpsMap[rawId] ?? [];
+    const src = customSources[rawId];
     list.push({
       id,
       name: id,
@@ -272,8 +288,27 @@ function readConfiguredSniMode(snapshot: CoreSnapshot): SniStrategy {
   return "auto";
 }
 
+type FieldEdit<T, V = T> = { instanceId: string; base: T; value: V };
+type ProviderEdit = {
+  instanceId: string;
+  pending?: boolean;
+  ip?: { base: string[]; value: string };
+  feed?: { base: string; value: string };
+};
+
+function validFeedUrl(url: string) {
+  if (!/^https:\/\/[^\s/]+(?:\/\S*)?$/i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return Boolean(parsed.hostname && !parsed.username && !parsed.password);
+  } catch {
+    return false;
+  }
+}
+
 export function ProxyPage({
   snapshot,
+  onDirtyChange,
   onProxyAction,
   onChangeStrategy,
   onCaAction,
@@ -297,141 +332,130 @@ export function ProxyPage({
   const { t, locale } = useI18n();
   const { isBusy, runBusy: run } = useBusySet();
   const [selectedProviderId, setSelectedProviderId] = useState("cloudflare");
-  const [newIp, setNewIp] = useState("");
+  const [providerEdits, setProviderEdits] = useState(() => new Map<string, ProviderEdit>());
   const [ipError, setIpError] = useState("");
   const [confirmRemoveCa, setConfirmRemoveCa] = useState(false);
   const [confirmRotateCa, setConfirmRotateCa] = useState(false);
   const [showCaHints, setShowCaHints] = useState(false);
   const [forwardOpen, setForwardOpen] = useState(false);
   const [cdnOpen, setCdnOpen] = useState(false);
-  const [firefoxPolicy, setFirefoxPolicy] = useState<FirefoxPolicyResponse | null>(null);
-  const [loadingFirefoxPolicy, setLoadingFirefoxPolicy] = useState(false);
+  const [caRefresh, setCaRefresh] = useState(0);
+  const [firefoxPolicy, , loadingFirefoxPolicy] = useCaStatus(
+    showCaHints, onFetchFirefoxPolicy, caRefresh, snapshot.ca.fingerprintSha256,
+  );
   const [firefoxRestartHint, setFirefoxRestartHint] = useState(false);
-  const [gitCaStatus, setGitCaStatus] = useState<GitCATrustStatus | null>(null);
-  const [loadingGitCa, setLoadingGitCa] = useState(false);
-  const [devtoolsCaStatus, setDevtoolsCaStatus] = useState<DevToolsCAStatus | null>(null);
-  const [loadingDevtoolsCa, setLoadingDevtoolsCa] = useState(false);
+  const [gitCaStatus, setGitCaStatus, loadingGitCa] = useCaStatus(
+    showCaHints, onFetchGitCaStatus, caRefresh, snapshot.ca.fingerprintSha256,
+  );
+  const [devtoolsCaStatus, setDevtoolsCaStatus, loadingDevtoolsCa] = useCaStatus(
+    showCaHints, onFetchDevtoolsCaStatus, caRefresh, snapshot.ca.fingerprintSha256,
+  );
   const [devtoolsRestartHint, setDevtoolsRestartHint] = useState(false);
   const [showAddCustomProvider, setShowAddCustomProvider] = useState(false);
-  const [customProviderId, setCustomProviderId] = useState("");
-  const [customProviderSource, setCustomProviderSource] = useState("");
+  const [customProvider, setCustomProvider] = useState<{ instanceId: string; id: string; source: string }>();
+  const customProviderId = customProvider?.id ?? "";
+  const customProviderSource = customProvider?.source ?? "";
   const [customProviderError, setCustomProviderError] = useState("");
-  const [feedUrlDraft, setFeedUrlDraft] = useState("");
   const [feedUrlError, setFeedUrlError] = useState("");
+  const instanceId = snapshot.info.instanceId;
 
-  const cfgProxyRaw = snapshot.config?.proxy as
-    | {
-        allowedDomains?: unknown;
-        forwardListen?: unknown;
-        extraPorts?: unknown;
-        blockQuic?: unknown;
-      }
-    | undefined;
-  const savedForwardListen =
-    typeof cfgProxyRaw?.forwardListen === "string"
-      ? cfgProxyRaw.forwardListen.trim()
-      : (snapshot.proxy.forwardListen?.trim() ?? "");
-  const savedExtraPorts = Array.isArray(cfgProxyRaw?.extraPorts)
-    ? (cfgProxyRaw.extraPorts as unknown[])
-        .map((n) => Number(n))
-        .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
-    : (snapshot.proxy.extraPorts ?? []);
-  const savedBlockQuic =
-    typeof cfgProxyRaw?.blockQuic === "boolean"
-      ? cfgProxyRaw.blockQuic
-      : Boolean(snapshot.proxy.blockQuic ?? false);
-
-  const [forwardListenDraft, setForwardListenDraft] = useState(savedForwardListen);
-  const [extraPortsDraft, setExtraPortsDraft] = useState(savedExtraPorts.join(", "));
-  const [blockQuicDraft, setBlockQuicDraft] = useState(savedBlockQuic);
-  const [forwardDirty, setForwardDirty] = useState(false);
+  // A configured empty field can be omitted while the old listener still runs.
+  const cfg = (snapshot.config?.proxy ?? snapshot.proxy) as Partial<CoreSnapshot["proxy"]>;
+  const savedForwardListen = cfg.forwardListen?.trim() ?? "";
+  const savedExtraPorts = Array.isArray(cfg.extraPorts) ? cfg.extraPorts : [];
+  const savedBlockQuic = cfg.blockQuic ?? false;
+  const [listenEdit, setListenEdit] = useState<FieldEdit<string>>();
+  const [portsEdit, setPortsEdit] = useState<FieldEdit<number[], string>>();
+  const [quicEdit, setQuicEdit] = useState<FieldEdit<boolean>>();
+  const forwardListenDraft = listenEdit?.value ?? savedForwardListen;
+  const extraPortsDraft = portsEdit?.value ?? savedExtraPorts.join(", ");
+  const blockQuicDraft = quicEdit?.value ?? savedBlockQuic;
+  const forwardDirty = Boolean(listenEdit || portsEdit || quicEdit);
   const [forwardError, setForwardError] = useState("");
   const providerTabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-
+  const dirty = forwardDirty || providerEdits.size > 0 || Boolean(customProvider);
   useEffect(() => {
-    if (!forwardDirty) {
-      setForwardListenDraft(savedForwardListen);
-      setExtraPortsDraft(savedExtraPorts.join(", "));
-      setBlockQuicDraft(savedBlockQuic);
-      setForwardError("");
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
+  const resetForward = () => {
+    setListenEdit(undefined);
+    setPortsEdit(undefined);
+    setQuicEdit(undefined);
+    setForwardError("");
+  };
+
+  const sources = useMemo(() => configuredProviderSources(snapshot), [snapshot]);
+  const currentProviders = useMemo(() => buildProviderList(snapshot, sources), [snapshot, sources]);
+  // Retain an open tab for uncommitted providers and for edits whose provider
+  // was deleted remotely, so its input can still be reviewed or discarded.
+  const providers = useMemo(() => {
+    const result = [...currentProviders];
+    for (const id of providerEdits.keys()) {
+      if (!currentProviders.some((p) => p.id === id)) {
+        result.push({ id, name: id, origin: "custom", poolSize: 0, customIps: [] });
+      }
     }
-  }, [forwardDirty, savedBlockQuic, savedExtraPorts.join(","), savedForwardListen]);
-
-  useEffect(() => {
-    if (!showCaHints || !onFetchFirefoxPolicy || firefoxPolicy) return;
-    let cancelled = false;
-    setLoadingFirefoxPolicy(true);
-    void onFetchFirefoxPolicy()
-      .then((res) => {
-        if (!cancelled && res) setFirefoxPolicy(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadingFirefoxPolicy(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [firefoxPolicy, onFetchFirefoxPolicy, showCaHints]);
-
-  useEffect(() => {
-    if (!showCaHints || !onFetchGitCaStatus || gitCaStatus) return;
-    let cancelled = false;
-    setLoadingGitCa(true);
-    void onFetchGitCaStatus()
-      .then((res) => {
-        if (!cancelled && res) setGitCaStatus(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadingGitCa(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [gitCaStatus, onFetchGitCaStatus, showCaHints]);
-
-  useEffect(() => {
-    if (!showCaHints || !onFetchDevtoolsCaStatus || devtoolsCaStatus) return;
-    let cancelled = false;
-    setLoadingDevtoolsCa(true);
-    void onFetchDevtoolsCaStatus()
-      .then((res) => {
-        if (!cancelled && res) setDevtoolsCaStatus(res);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLoadingDevtoolsCa(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [devtoolsCaStatus, onFetchDevtoolsCaStatus, showCaHints]);
-
-  const providers = useMemo(() => buildProviderList(snapshot), [snapshot]);
-  const activeProvider =
-    providers.find((p) => p.id === selectedProviderId) ?? providers[0];
-  const isCustomProvider = !BUILTIN_CDN_PROVIDER_IDS.has(activeProvider.id);
+    return result;
+  }, [currentProviders, providerEdits]);
+  const activeProvider = providers.find((p) => p.id === selectedProviderId) ?? providers[0];
+  const providerId = activeProvider.id;
+  const isCustomProvider = !BUILTIN_CDN_PROVIDER_IDS.has(providerId);
   const customIps = activeProvider.customIps ?? [];
   const sampleIp =
     activeProvider.sampleIps?.[0] ||
-    PROVIDER_SAMPLE_IP[activeProvider.id] ||
+    PROVIDER_SAMPLE_IP[providerId] ||
     "104.16.132.229";
   const strategy = readConfiguredSniMode(snapshot);
+  const savedActiveFeedUrl = sources[providerId] ?? "";
+  const providerEdit = providerEdits.get(providerId);
+  const feedUrlDraft = providerEdit?.feed?.value ?? savedActiveFeedUrl;
+  const newIp = providerEdit?.ip?.value ?? "";
+  const present = currentProviders.some((p) => p.id === providerId);
+  const providerConflict = providerEdit && (
+    providerEdit.instanceId !== instanceId
+      ? t("rules.instanceChanged")
+      : (providerEdit.pending ? present : !present)
+        ? t("settings.staleDraft", { fields: providerId })
+        : ""
+  );
+  const ipBase = providerEdit?.ip?.base;
+  const ipConflict = providerConflict || (
+    ipBase && (ipBase.length !== customIps.length || ipBase.some((ip, i) => ip !== customIps[i]))
+      ? t("settings.staleDraft", { fields: t("proxy.edgeIpsTitle") })
+      : ""
+  );
+  const feedConflict = providerConflict || (
+    providerEdit?.feed && providerEdit.feed.base !== savedActiveFeedUrl &&
+      feedUrlDraft.trim() !== savedActiveFeedUrl
+      ? t("settings.staleDraft", { fields: t("proxy.customProviderSourceLabel") })
+      : ""
+  );
 
-  const cfgCdnSources = (
-    snapshot.config?.probe as { cdnSources?: Record<string, string> } | undefined
-  )?.cdnSources;
-  const savedActiveFeedUrl = cfgCdnSources?.[activeProvider.id] ?? "";
-
-  useEffect(() => {
-    setFeedUrlDraft(savedActiveFeedUrl);
+  const updateProviderEdit = (changes: Partial<ProviderEdit> | null, id = providerId) => {
+    setProviderEdits((prev) => {
+      const next = new Map(prev);
+      const edit = { instanceId, ...prev.get(id), ...changes };
+      if (changes && (edit.ip || edit.feed || edit.pending)) next.set(id, edit);
+      else next.delete(id);
+      return next;
+    });
+  };
+  const selectProvider = (id: string) => {
+    setSelectedProviderId(id);
+    setIpError("");
     setFeedUrlError("");
-  }, [activeProvider.id, savedActiveFeedUrl]);
+  };
+  const closeCustomProvider = () => {
+    setShowAddCustomProvider(false);
+    setCustomProviderError("");
+    setCustomProvider(undefined);
+  };
 
   const handleAddIp = async () => {
     const clean = newIp.trim();
-    if (!clean) return;
+    if (!clean || ipConflict) return;
     const valid = isCustomProvider
       ? isRoutablePublicIPOrCIDR(clean)
       : isRoutablePublicIP(clean);
@@ -449,84 +473,121 @@ export function ProxyPage({
     const ok = await run("ips", () =>
       onUpdateProviderIps(activeProvider.id, [...customIps, clean]),
     );
-    if (ok) setNewIp("");
+    if (ok) updateProviderEdit({ ip: undefined, pending: false });
   };
 
   const handleAddCustomProvider = async () => {
+    if (customProvider?.instanceId !== instanceId) {
+      setCustomProviderError(t("rules.instanceChanged"));
+      return;
+    }
     const pid = customProviderId.trim().toLowerCase();
     if (!isValidCustomCdnProviderId(pid)) {
       setCustomProviderError(t("proxy.customProviderIdInvalid"));
       return;
     }
+    if (BUILTIN_CDN_PROVIDER_IDS.has(pid) || providers.some((p) => p.id === pid)) {
+      setCustomProviderError(t("proxy.customProviderDuplicate"));
+      return;
+    }
     const url = customProviderSource.trim();
-    if (url && !/^https:\/\/\S+$/i.test(url)) {
+    if (url && (!validFeedUrl(url) || !onUpdateProviderSource)) {
       setCustomProviderError(t("proxy.customProviderSourceInvalid"));
       return;
     }
     setCustomProviderError("");
-    const ok = await run("custom-provider", async () => {
-      if (url && onUpdateProviderSource) {
-        await onUpdateProviderSource(pid, url);
-      } else {
-        await onUpdateProviderIps(pid, []);
-      }
-    });
-    if (ok) {
-      setSelectedProviderId(pid);
-      setCustomProviderId("");
-      setCustomProviderSource("");
-      setShowAddCustomProvider(false);
+    if (url && onUpdateProviderSource) {
+      if (!(await run("custom-provider", () => onUpdateProviderSource(pid, url)))) return;
+    } else {
+      // Core removes empty provider lists. Stage the tab locally until its
+      // first IP or feed can be persisted instead of writing a deletion.
+      updateProviderEdit({ pending: true }, pid);
     }
+    selectProvider(pid);
+    closeCustomProvider();
   };
 
   const handleSaveFeedUrl = async () => {
-    if (!onUpdateProviderSource) return;
+    if (!onUpdateProviderSource || feedConflict) return;
     const url = feedUrlDraft.trim();
-    if (url && !/^https:\/\/\S+$/i.test(url)) {
+    if (url && !validFeedUrl(url)) {
       setFeedUrlError(t("proxy.customProviderSourceInvalid"));
       return;
     }
     setFeedUrlError("");
-    await run("feed-url", () => onUpdateProviderSource(activeProvider.id, url));
+    if (url === savedActiveFeedUrl ||
+        await run("feed-url", () => onUpdateProviderSource(providerId, url))) {
+      updateProviderEdit({ feed: undefined, pending: false });
+    }
   };
 
   const handleSaveForwardOptions = async () => {
     if (!onSaveForwardOptions) return;
+    if ([listenEdit, portsEdit, quicEdit].some((edit) => edit && edit.instanceId !== instanceId)) {
+      setForwardError(t("rules.instanceChanged"));
+      return;
+    }
     const rawFwd = forwardListenDraft.trim();
-    const normFwd = rawFwd.toLowerCase() === "off" ? "" : rawFwd;
-    if (normFwd && !isValidLoopbackListen(normFwd)) {
+    const parsed = parseProxyExtraPorts(extraPortsDraft);
+    if (!parsed.ok) {
+      setForwardError(t(parsed.errorKey));
+      return;
+    }
+    const plan = reconcileConfigConflict(
+      {
+        proxyForwardListen: listenEdit?.base ?? savedForwardListen,
+        proxyExtraPorts: portsEdit?.base ?? savedExtraPorts,
+        proxyBlockQuic: quicEdit?.base ?? savedBlockQuic,
+      },
+      {
+        proxyForwardListen: rawFwd.toLowerCase() === "off" ? "" : rawFwd,
+        proxyExtraPorts: parsed.ports,
+        proxyBlockQuic: blockQuicDraft,
+      },
+      {
+        proxyForwardListen: savedForwardListen,
+        proxyExtraPorts: savedExtraPorts,
+        proxyBlockQuic: savedBlockQuic,
+      },
+    );
+    if (plan.kind === "conflict") {
+      const labels = {
+        proxyForwardListen: t("proxy.forwardListenLabel"),
+        proxyExtraPorts: t("proxy.extraPortsLabel"),
+        proxyBlockQuic: t("proxy.blockQuicTitle"),
+      };
+      const fields = plan.conflictingFields.map((key) => labels[key]).join(", ");
+      setForwardError(t("settings.staleDraft", { fields }));
+      return;
+    }
+    if (plan.kind === "noop") {
+      resetForward();
+      return;
+    }
+    const { proxyForwardListen: fwd, proxyExtraPorts: ports } = plan.mergedDraft;
+    if (fwd && !isValidLoopbackListen(fwd)) {
       setForwardError(t("proxy.forwardListenInvalid"));
       return;
     }
-    if (
-      normFwd &&
-      (doLoopbackListenAddrsCollide(normFwd, snapshot.proxy.listen) ||
-        doLoopbackListenAddrsCollide(normFwd, snapshot.proxy.httpListen))
-    ) {
+    const listeners = [
+      cfg.listen ?? snapshot.proxy.listen,
+      cfg.httpListen ?? snapshot.proxy.httpListen,
+      (snapshot.config.control as { listen?: unknown } | undefined)?.listen,
+      (snapshot.config.dnsServer as { listen?: unknown } | undefined)?.listen,
+    ].filter((addr): addr is string => typeof addr === "string");
+    if (fwd && listeners.some((addr) => doLoopbackListenAddrsCollide(fwd, addr))) {
       setForwardError(t("proxy.forwardListenCollision"));
       return;
     }
-    const reserved = [
-      extractListenPort(snapshot.proxy.listen),
-      extractListenPort(snapshot.proxy.httpListen),
-      extractListenPort(normFwd),
-    ].filter((p): p is number => typeof p === "number");
-    const parsedExtra = parseProxyExtraPorts(extraPortsDraft, reserved);
-    if (!parsedExtra.ok) {
-      setForwardError(t(parsedExtra.errorKey));
+    const reserved = [...listeners, fwd].map(extractListenPort)
+      .filter((p): p is number => typeof p === "number");
+    const validated = parseProxyExtraPorts(ports.join(","), reserved);
+    if (!validated.ok) {
+      setForwardError(t(validated.errorKey));
       return;
     }
     setForwardError("");
-    const ok = await run("forward-opts", () =>
-      onSaveForwardOptions({
-        proxyForwardListen: normFwd,
-        proxyExtraPorts: parsedExtra.ports,
-        proxyBlockQuic: blockQuicDraft,
-      }),
-    );
-    if (ok) {
-      setForwardDirty(false);
-    }
+    if (await run("forward-opts", () => onSaveForwardOptions(plan.retryDiff))) resetForward();
   };
 
   const handleRemoveIp = async (ip: string) => {
@@ -557,9 +618,7 @@ export function ProxyPage({
     }
     if (nextIdx !== null) {
       e.preventDefault();
-      setSelectedProviderId(providers[nextIdx].id);
-      setNewIp("");
-      setIpError("");
+      selectProvider(providers[nextIdx].id);
       providerTabRefs.current[nextIdx]?.focus();
     }
   };
@@ -627,6 +686,16 @@ export function ProxyPage({
     (gitCaStatus?.configured ? 1 : 0) +
     (devtoolsCaStatus?.tools.filter((item) => item.configured).length ?? 0) +
     (snapshot.ca.firefoxPolicyInstalled ? 1 : 0);
+  const bundleIssue =
+    devtoolsCaStatus?.bundleStatus === "missing"
+      ? t("proxy.devToolBundleMissing")
+      : devtoolsCaStatus?.bundleStatus === "stale"
+        ? t("proxy.devToolBundleStale")
+        : devtoolsCaStatus?.bundleStatus === "unreadable" ||
+            devtoolsCaStatus?.bundleStatus === "unknown"
+          ? t("proxy.devToolReadFailed")
+          : null;
+  const repairGit = gitCaStatus?.mode === "bundle" && !gitCaStatus.configured;
   const forwardEnvSnippet = activeForwardAddr
     ? isWinRuntime
       ? `$env:HTTP_PROXY = "http://${activeForwardAddr}"; $env:HTTPS_PROXY = "http://${activeForwardAddr}"; $env:ALL_PROXY = "socks5h://${activeForwardAddr}"`
@@ -939,6 +1008,15 @@ export function ProxyPage({
               </button>
               {showCaHints && (
                 <div className="mt-2.5 space-y-2.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<RefreshCw className="w-3.5 h-3.5" />}
+                    disabled={loadingDevtoolsCa || loadingGitCa || loadingFirefoxPolicy}
+                    onClick={() => setCaRefresh((revision) => revision + 1)}
+                  >
+                    {t("proxy.devToolRefresh")}
+                  </Button>
                   {/* Unified Dev Tools CA Trust Grid (Git, Node.js, Python, Cargo) */}
                   {(onFetchGitCaStatus ||
                     onApplyGitCaTrust ||
@@ -963,7 +1041,11 @@ export function ProxyPage({
                                 <span className="text-[11.5px] font-semibold text-[var(--text)]">
                                   {t("proxy.gitCaTitle")}
                                 </span>
-                                {loadingGitCa ? null : gitCaStatus && !gitCaStatus.gitAvailable ? (
+                                {loadingGitCa ? null : onFetchGitCaStatus && !gitCaStatus ? (
+                                  <Badge tone="warn">{t("proxy.devToolReadFailed")}</Badge>
+                                ) : repairGit ? (
+                                  <Badge tone="warn">{bundleIssue ?? t("proxy.devToolReadFailed")}</Badge>
+                                ) : gitCaStatus && !gitCaStatus.gitAvailable ? (
                                   <Badge tone="neutral">{t("proxy.gitCaUnavailable")}</Badge>
                                 ) : gitCaStatus?.configured ? (
                                   <Badge tone="success" dot>
@@ -980,7 +1062,7 @@ export function ProxyPage({
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
-                              {gitCaStatus?.managedByNetworkHelper && onRemoveGitCaTrust ? (
+                              {gitCaStatus?.managedByNetworkHelper && onRemoveGitCaTrust && (
                                 <Button
                                   variant="secondary"
                                   size="sm"
@@ -995,24 +1077,30 @@ export function ProxyPage({
                                 >
                                   {t("proxy.gitCaRemoveBtn")}
                                 </Button>
-                              ) : (
-                                onApplyGitCaTrust && (
+                              )}
+                              {((!gitCaStatus?.managedByNetworkHelper && !gitCaStatus?.configured) || repairGit) && onApplyGitCaTrust && (
                                   <Button
                                     variant="primary"
                                     size="sm"
-                                    aria-label={`${t("proxy.gitCaApplyBtn")} ${t("proxy.gitCaTitle")}`}
+                                    aria-label={`${t(repairGit ? "proxy.devToolRepair" : "proxy.gitCaApplyBtn")} ${t("proxy.gitCaTitle")}`}
                                     loading={isBusy("git-ca")}
-                                    disabled={Boolean(gitCaStatus && !gitCaStatus.gitAvailable)}
+                                    disabled={loadingGitCa || Boolean(
+                                      (onFetchGitCaStatus && !gitCaStatus) ||
+                                      (gitCaStatus && !gitCaStatus.gitAvailable) ||
+                                      (gitCaStatus?.sslCAInfo && !gitCaStatus.managedByNetworkHelper)
+                                    )}
                                     onClick={() =>
                                       void run("git-ca", async () => {
-                                        const next = await onApplyGitCaTrust();
-                                        if (next) setGitCaStatus(next);
+                                        const next = await onApplyGitCaTrust(repairGit || undefined);
+                                        if (next) {
+                                          setGitCaStatus(next);
+                                          if (repairGit) setCaRefresh((revision) => revision + 1);
+                                        }
                                       })
                                     }
                                   >
-                                    {t("proxy.gitCaApplyBtn")}
+                                    {t(repairGit ? "proxy.devToolRepair" : "proxy.gitCaApplyBtn")}
                                   </Button>
-                                )
                               )}
                             </div>
                           </div>
@@ -1022,6 +1110,8 @@ export function ProxyPage({
                         {(["node", "python", "cargo"] as const).map((toolId) => {
                           const item = devtoolsCaStatus?.tools.find((x) => x.tool === toolId);
                           const label = devToolDisplayName[toolId];
+                          const needsRepair = item?.managedByNetworkHelper && !item.configured;
+                          const configureLabel = t(needsRepair ? "proxy.devToolRepair" : "proxy.devToolConfigureBtn");
                           const envLabel =
                             item?.envVars?.join(" · ") ||
                             (toolId === "node"
@@ -1039,10 +1129,14 @@ export function ProxyPage({
                                   <span className="text-[11.5px] font-semibold text-[var(--text)]">
                                     {label}
                                   </span>
-                                  {loadingDevtoolsCa ? null : item?.managedByNetworkHelper ? (
+                                  {loadingDevtoolsCa ? null : onFetchDevtoolsCaStatus && !devtoolsCaStatus ? (
+                                    <Badge tone="warn">{t("proxy.devToolReadFailed")}</Badge>
+                                  ) : item?.configured ? (
                                     <Badge tone="success" dot>
                                       {t("proxy.devToolConfigured")}
                                     </Badge>
+                                  ) : needsRepair ? (
+                                    <Badge tone="warn">{bundleIssue ?? t("proxy.devToolPartial")}</Badge>
                                   ) : item?.customPreserved ? (
                                     <Badge tone="warn">{t("proxy.devToolCustom")}</Badge>
                                   ) : (
@@ -1059,7 +1153,7 @@ export function ProxyPage({
                                 </div>
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
-                                {item?.managedByNetworkHelper && onRemoveDevtoolCa ? (
+                                {item?.managedByNetworkHelper && onRemoveDevtoolCa && (
                                   <Button
                                     variant="secondary"
                                     size="sm"
@@ -1077,12 +1171,13 @@ export function ProxyPage({
                                   >
                                     {t("proxy.devToolRemoveBtn")}
                                   </Button>
-                                ) : (
-                                  onApplyDevtoolCa && (
+                                )}
+                                {!item?.configured && !item?.customPreserved && onApplyDevtoolCa && (
                                     <Button
                                       variant="primary"
                                       size="sm"
-                                      aria-label={`${t("proxy.devToolConfigureBtn")} ${label}`}
+                                      aria-label={`${configureLabel} ${label}`}
+                                      disabled={loadingDevtoolsCa || Boolean(onFetchDevtoolsCaStatus && !devtoolsCaStatus)}
                                       loading={isBusy(`devtool-${toolId}`)}
                                       onClick={() =>
                                         void run(`devtool-${toolId}`, async () => {
@@ -1090,13 +1185,13 @@ export function ProxyPage({
                                           if (next) {
                                             setDevtoolsCaStatus(next);
                                             setDevtoolsRestartHint(true);
+                                            if (repairGit) setCaRefresh((revision) => revision + 1);
                                           }
                                         })
                                       }
                                     >
-                                      {t("proxy.devToolConfigureBtn")}
+                                      {configureLabel}
                                     </Button>
-                                  )
                                 )}
                               </div>
                             </div>
@@ -1341,9 +1436,12 @@ export function ProxyPage({
                   <input
                     aria-label={t("proxy.forwardListenLabel")}
                     value={forwardListenDraft}
+                    disabled={isBusy("forward-opts")}
                     onChange={(e) => {
-                      setForwardListenDraft(e.target.value);
-                      setForwardDirty(true);
+                      const value = e.target.value;
+                      setListenEdit(value === savedForwardListen ? undefined : {
+                        instanceId, base: savedForwardListen, ...listenEdit, value,
+                      });
                       if (forwardError) setForwardError("");
                     }}
                     placeholder={t("proxy.forwardListenPlaceholder")}
@@ -1355,9 +1453,12 @@ export function ProxyPage({
                   <input
                     aria-label={t("proxy.extraPortsLabel")}
                     value={extraPortsDraft}
+                    disabled={isBusy("forward-opts")}
                     onChange={(e) => {
-                      setExtraPortsDraft(e.target.value);
-                      setForwardDirty(true);
+                      const value = e.target.value;
+                      setPortsEdit(value === savedExtraPorts.join(", ") ? undefined : {
+                        instanceId, base: savedExtraPorts, ...portsEdit, value,
+                      });
                       if (forwardError) setForwardError("");
                     }}
                     placeholder={t("proxy.extraPortsPlaceholder")}
@@ -1378,9 +1479,11 @@ export function ProxyPage({
                 <Switch
                   checked={blockQuicDraft}
                   label={t("proxy.blockQuicTitle")}
+                  disabled={isBusy("forward-opts")}
                   onChange={(v) => {
-                    setBlockQuicDraft(v);
-                    setForwardDirty(true);
+                    setQuicEdit(v === savedBlockQuic ? undefined : {
+                      instanceId, base: savedBlockQuic, ...quicEdit, value: v,
+                    });
                     if (forwardError) setForwardError("");
                   }}
                 />
@@ -1415,6 +1518,11 @@ export function ProxyPage({
               )}
 
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--divider)]">
+                {forwardDirty && (
+                  <Button variant="ghost" size="sm" disabled={isBusy("forward-opts")} onClick={resetForward}>
+                    {t("common.discard")}
+                  </Button>
+                )}
                 <Button
                   variant="primary"
                   size="sm"
@@ -1493,8 +1601,12 @@ export function ProxyPage({
               <input
                 aria-label={t("proxy.customProviderIdPlaceholder")}
                 value={customProviderId}
+                disabled={isBusy("custom-provider")}
                 onChange={(e) => {
-                  setCustomProviderId(e.target.value);
+                  const id = e.target.value;
+                  setCustomProvider(id || customProviderSource
+                    ? { instanceId: customProvider?.instanceId ?? instanceId, id, source: customProviderSource }
+                    : undefined);
                   if (customProviderError) setCustomProviderError("");
                 }}
                 placeholder={t("proxy.customProviderIdPlaceholder")}
@@ -1503,8 +1615,12 @@ export function ProxyPage({
               <input
                 aria-label={t("proxy.customProviderSourceLabel")}
                 value={customProviderSource}
+                disabled={isBusy("custom-provider")}
                 onChange={(e) => {
-                  setCustomProviderSource(e.target.value);
+                  const source = e.target.value;
+                  setCustomProvider(source || customProviderId
+                    ? { instanceId: customProvider?.instanceId ?? instanceId, id: customProviderId, source }
+                    : undefined);
                   if (customProviderError) setCustomProviderError("");
                 }}
                 placeholder={t("proxy.customProviderSourcePlaceholder")}
@@ -1520,10 +1636,8 @@ export function ProxyPage({
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => {
-                  setShowAddCustomProvider(false);
-                  setCustomProviderError("");
-                }}
+                disabled={isBusy("custom-provider")}
+                onClick={closeCustomProvider}
               >
                 {t("common.cancel")}
               </Button>
@@ -1559,11 +1673,7 @@ export function ProxyPage({
                 role="tab"
                 aria-selected={active}
                 tabIndex={active ? 0 : -1}
-                onClick={() => {
-                  setSelectedProviderId(provider.id);
-                  setNewIp("");
-                  setIpError("");
-                }}
+                onClick={() => selectProvider(provider.id)}
                 className={`px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.96] cursor-pointer inline-flex items-center gap-1.5 border ${
                   active
                     ? "bg-[var(--primary-soft)] text-[var(--primary-text)] border-[var(--primary-soft-hover)] shadow-xs"
@@ -1612,6 +1722,19 @@ export function ProxyPage({
                 })}
               </p>
             </div>
+            {providerEdit && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={isBusy("feed-url") || isBusy("ips")}
+                onClick={() => {
+                  updateProviderEdit(null);
+                  selectProvider(providerEdit.pending ? "cloudflare" : providerId);
+                }}
+              >
+                {t("common.discard")}
+              </Button>
+            )}
             {providerSource && (
               <Button
                 variant="ghost"
@@ -1638,14 +1761,23 @@ export function ProxyPage({
             </div>
           )}
 
+          {providerConflict ? (
+            <p role="alert" className="text-[12px] text-[var(--danger)]">{providerConflict}</p>
+          ) : providerEdit?.pending && (
+            <p className="text-[12px] text-[var(--muted)]">{t("proxy.pendingProvider")}</p>
+          )}
           {onUpdateProviderSource && (
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <input
                   aria-label={t("proxy.customProviderSourceLabel")}
                   value={feedUrlDraft}
+                  disabled={isBusy("feed-url")}
                   onChange={(e) => {
-                    setFeedUrlDraft(e.target.value);
+                    const value = e.target.value;
+                    updateProviderEdit({ feed: value === savedActiveFeedUrl ? undefined : {
+                      base: providerEdit?.feed?.base ?? savedActiveFeedUrl, value,
+                    } });
                     if (feedUrlError) setFeedUrlError("");
                   }}
                   placeholder={t("proxy.customProviderSourcePlaceholder")}
@@ -1655,15 +1787,15 @@ export function ProxyPage({
                   variant="secondary"
                   size="sm"
                   loading={isBusy("feed-url")}
-                  disabled={feedUrlDraft.trim() === savedActiveFeedUrl}
+                  disabled={!providerEdit?.feed || Boolean(feedConflict)}
                   onClick={() => void handleSaveFeedUrl()}
                 >
                   {t("proxy.saveFeedUrl")}
                 </Button>
               </div>
-              {feedUrlError && (
+              {!providerConflict && (feedConflict || feedUrlError) && (
                 <p role="alert" className="text-[12px] text-[var(--danger)]">
-                  {feedUrlError}
+                  {feedConflict || feedUrlError}
                 </p>
               )}
             </div>
@@ -1673,10 +1805,12 @@ export function ProxyPage({
             <div className="flex items-center gap-2">
               <input
                 aria-label={t("proxy.providerEdgeIpTitle", { provider: activeProvider.name })}
-                aria-invalid={Boolean(ipError)}
+                aria-invalid={Boolean(ipConflict || ipError)}
                 value={newIp}
+                disabled={isBusy("ips")}
                 onChange={(e) => {
-                  setNewIp(e.target.value);
+                  const value = e.target.value;
+                  updateProviderEdit({ ip: value ? { base: ipBase ?? customIps, value } : undefined });
                   if (ipError) setIpError("");
                 }}
                 onKeyDown={(e) => {
@@ -1694,15 +1828,15 @@ export function ProxyPage({
                 size="sm"
                 icon={<Plus className="w-3.5 h-3.5" />}
                 loading={isBusy("ips")}
-                disabled={!newIp.trim() || isBusy("ips")}
+                disabled={!newIp.trim() || Boolean(ipConflict) || isBusy("ips")}
                 onClick={() => void handleAddIp()}
               >
                 {t("proxy.edgeIpsAdd")}
               </Button>
             </div>
-            {ipError && (
+            {!providerConflict && (ipConflict || ipError) && (
               <p role="alert" className="text-[12px] text-[var(--danger)]">
-                {ipError}
+                {ipConflict || ipError}
               </p>
             )}
           </div>
@@ -1721,7 +1855,7 @@ export function ProxyPage({
                   {ip}
                   <button
                     type="button"
-                    disabled={isBusy("ips")}
+                    disabled={isBusy("ips") || Boolean(providerConflict)}
                     aria-label={`${t("common.delete")} ${ip}`}
                     onClick={() => void handleRemoveIp(ip)}
                     className="text-[var(--muted)] hover:text-[var(--danger)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"

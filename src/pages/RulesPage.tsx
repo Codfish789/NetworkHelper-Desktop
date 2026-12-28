@@ -4,6 +4,7 @@ import type {
   CustomScenarioPreset,
   JobSnapshot,
   Rule,
+  RuleSelectionRequest,
   RuleImportResponse,
   Subscription,
   SubscriptionPatch,
@@ -29,7 +30,8 @@ interface RulesPageProps {
   ) => Promise<void>;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
-  onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
+  onSaveRule: (rule: Rule, original: Rule | null, openedVersion: number) => Promise<void>;
+  onApplySelection: (selection: RuleSelectionRequest) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (id: string) => Promise<void>;
   onResetRule?: (id: string) => Promise<void>;
@@ -84,6 +86,7 @@ export function RulesPage(props: RulesPageProps) {
             onProbe={props.onProbe}
             onCancelJob={props.onCancelJob}
             onSaveRule={props.onSaveRule}
+            onApplySelection={props.onApplySelection}
             onToggleRule={props.onToggleRule}
             onDeleteRule={props.onDeleteRule}
             onResetRule={props.onResetRule}

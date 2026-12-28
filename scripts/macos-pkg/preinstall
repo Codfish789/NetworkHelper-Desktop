@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Fail before replacing the app when nhctl owns the system Core and its data.
+TUI_PLIST="/Library/LaunchDaemons/org.networkhelper.core.plist"
+if [ -e "$TUI_PLIST" ] || [ -L "$TUI_PLIST" ] || /bin/launchctl print system/org.networkhelper.core >/dev/null 2>&1; then
+  echo "NetworkHelper Core is managed by nhctl. Uninstall its service first or use the Desktop .dmg in user mode." >&2
+  exit 1
+fi

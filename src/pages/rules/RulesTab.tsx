@@ -1,3 +1,5 @@
+import { capturePreset, planPreset } from "../../utils/ruleChanges";
+import { MAX_CUSTOM_PRESET_NAME_LEN, MAX_CUSTOM_PRESETS } from "../../services/client";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import {
   CheckSquare,
@@ -31,6 +33,7 @@ import type {
   CustomScenarioPreset,
   JobSnapshot,
   Rule,
+  RuleSelectionRequest,
   RuleImportResponse,
 } from "../../types/api";
 import type { RuleImportOptions } from "../../services/client";
@@ -63,7 +66,8 @@ interface RulesTabProps {
   ) => Promise<void>;
   onProbe: (ruleIds?: string[]) => Promise<void>;
   onCancelJob: (jobId: string) => Promise<void>;
-  onSaveRule: (rule: Rule, isEdit: boolean) => Promise<void>;
+  onSaveRule: (rule: Rule, original: Rule | null, openedVersion: number) => Promise<void>;
+  onApplySelection: (selection: RuleSelectionRequest) => Promise<void>;
   onToggleRule: (id: string, enabled: boolean) => Promise<void>;
   onDeleteRule: (id: string) => Promise<void>;
   onResetRule?: (id: string) => Promise<void>;
@@ -105,6 +109,7 @@ export function RulesTab({
   onProbe,
   onCancelJob,
   onSaveRule,
+  onApplySelection,
   onToggleRule,
   onDeleteRule,
   onResetRule,
@@ -121,6 +126,10 @@ export function RulesTab({
   const [sortOrder, setSortOrder] = useState<RuleSortOrder>("default");
   const [openGroups, setOpenGroups] = useState<Set<string>>(() => new Set());
   const [initializedDefaultOpen, setInitializedDefaultOpen] = useState(false);
+  const [openedVersion, setOpenedVersion] = useState(snapshot.rulesVersion);
+  const [openedInstance, setOpenedInstance] = useState(snapshot.info.instanceId);
+  const [pendingPreset, setPendingPreset] = useState<(ReturnType<typeof planPreset> & { instanceId: string }) | null>(null);
+  const [presetNotice, setPresetNotice] = useState("");
   const [editingRule, setEditingRule] = useState<Rule | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Rule | null>(null);
@@ -274,32 +283,25 @@ export function RulesTab({
     presetId: string,
     groups: ReadonlySet<string>,
     enableAll = false,
+    customIds?: readonly string[],
   ) => {
-    if (applyingPreset || rules.length === 0) return;
+    if (applyingPreset) return;
+    setPresetNotice("");
+    const preview = planPreset(rules, snapshot.rulesVersion, groups, customIds, enableAll);
+    if (!preview.selection.enabledRuleIds.length) {
+      setPresetNotice(t("rules.presetNoMatch"));
+      return;
+    }
+    if (customIds && preview.missing > 0) {
+      setPendingPreset({ ...preview, instanceId: snapshot.info.instanceId });
+      return;
+    }
+    if (!preview.enable && !preview.disable) return;
     setApplyingPreset(presetId);
     try {
-      if (enableAll) {
-        await onToggleAllRules(true);
-        return;
-      }
-      const groupStates = new Map<string, { total: number; enabled: number }>();
-      for (const r of rules) {
-        const g = r.group || "Custom";
-        const st = groupStates.get(g) ?? { total: 0, enabled: 0 };
-        st.total += 1;
-        if (r.enabled) st.enabled += 1;
-        groupStates.set(g, st);
-      }
-      for (const [groupName, st] of groupStates.entries()) {
-        const want = groups.has(groupName);
-        if (want && st.enabled < st.total) {
-          await onToggleGroup(groupName, true);
-        } else if (!want && st.enabled > 0) {
-          await onToggleGroup(groupName, false);
-        }
-      }
+      await onApplySelection(preview.selection);
     } catch {
-      // toast already displayed
+      // The application reports the Core error.
     } finally {
       setApplyingPreset(null);
     }
@@ -309,29 +311,18 @@ export function RulesTab({
     await handleApplyGroupsPreset(preset.id, preset.groups, preset.id === "all");
   };
 
-  const activeEnabledGroups = useMemo(() => {
-    const out: string[] = [];
-    const seen = new Set<string>();
-    for (const r of rules) {
-      if (!r.enabled) continue;
-      const g = (r.group || "Custom").trim();
-      if (g && !seen.has(g)) {
-        seen.add(g);
-        out.push(g);
-      }
-    }
-    return out;
-  }, [rules]);
+  const captured = useMemo(() => capturePreset(rules), [rules]);
+  const activeEnabledGroups = [...captured.groups, ...captured.ruleIds];
 
   const handleSaveCustomPreset = async () => {
     if (!onSaveCustomPresets) return;
-    const trimmedName = presetNameDraft.trim().slice(0, 32);
+    const trimmedName = Array.from(presetNameDraft.trim()).slice(0, MAX_CUSTOM_PRESET_NAME_LEN).join("");
     if (!trimmedName) return;
     if (activeEnabledGroups.length === 0) {
       setPresetError(t("rules.savePresetEmptyGroups"));
       return;
     }
-    if (customPresets.length >= 16) {
+    if (customPresets.length >= MAX_CUSTOM_PRESETS) {
       setPresetError(t("rules.savePresetLimitHint"));
       return;
     }
@@ -351,7 +342,7 @@ export function RulesTab({
     setPresetError("");
     try {
       await onSaveCustomPresets(
-        [...customPresets, { id, name: trimmedName, groups: activeEnabledGroups }],
+        [...customPresets, { id, name: trimmedName, ...captured }],
         "save",
       );
       setPresetNameDraft("");
@@ -543,6 +534,8 @@ export function RulesTab({
             size="sm"
             icon={<Plus className="w-3.5 h-3.5" />}
             onClick={() => {
+              setOpenedInstance(snapshot.info.instanceId);
+              setOpenedVersion(snapshot.rulesVersion);
               setEditingRule(null);
               setEditorOpen(true);
             }}
@@ -552,6 +545,7 @@ export function RulesTab({
         </div>
       </div>
 
+      {presetNotice && <p role="alert" className="text-[12px] text-[var(--warning)]">{presetNotice}</p>}
       {/* Scene Presets, Status Filter Chips & Sort */}
       {rules.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
@@ -580,7 +574,7 @@ export function RulesTab({
                   type="button"
                   aria-label={`${t("rules.presetsLabel")}: ${cp.name}`}
                   disabled={Boolean(applyingPreset && applyingPreset !== cp.id)}
-                  onClick={() => void handleApplyGroupsPreset(cp.id, new Set(cp.groups))}
+                  onClick={() => void handleApplyGroupsPreset(cp.id, new Set(cp.groups), false, cp.ruleIds ?? [])}
                   className="h-full px-2.5 text-[11.5px] font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50"
                 >
                   {cp.name}
@@ -605,8 +599,8 @@ export function RulesTab({
                 size="sm"
                 className="!h-7 !px-2 !text-[11.5px]"
                 icon={<Plus className="w-3 h-3" />}
-                title={customPresets.length >= 16 ? t("rules.savePresetLimitHint") : t("rules.savePresetBtn")}
-                disabled={customPresets.length >= 16 || savingPreset}
+                title={customPresets.length >= MAX_CUSTOM_PRESETS ? t("rules.savePresetLimitHint") : t("rules.savePresetBtn")}
+                disabled={customPresets.length >= MAX_CUSTOM_PRESETS || savingPreset}
                 onClick={() => {
                   setPresetNameDraft("");
                   setPresetError("");
@@ -769,7 +763,9 @@ export function RulesTab({
                               type="button"
                               aria-label={`${t("common.edit")} ${rule.name}`}
                               onClick={() => {
-                                setEditingRule(rule);
+                                setOpenedVersion(snapshot.rulesVersion);
+                              setOpenedInstance(snapshot.info.instanceId);
+                              setEditingRule(rule);
                                 setEditorOpen(true);
                               }}
                               className="p-1 rounded-md text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer shrink-0"
@@ -819,6 +815,38 @@ export function RulesTab({
         </div>
       )}
 
+      <ConfirmDialog
+        open={pendingPreset !== null}
+        title={t("rules.presetPreviewTitle")}
+        description={t("rules.presetPreview", {
+          enable: pendingPreset?.enable ?? 0,
+          disable: pendingPreset?.disable ?? 0,
+          missing: pendingPreset?.missing ?? 0,
+        })}
+        confirmLabel={t("rules.applyPreset")}
+        cancelLabel={t("common.cancel")}
+        closeLabel={t("common.close")}
+        loading={busy}
+        onClose={() => setPendingPreset(null)}
+        onConfirm={async () => {
+          if (!pendingPreset || busy) return;
+          setBusy(true);
+          try {
+            if (pendingPreset.enable || pendingPreset.disable) {
+              if (pendingPreset.instanceId !== snapshot.info.instanceId) {
+                setPresetNotice(t("rules.instanceChanged"));
+                return;
+              }
+              await onApplySelection(pendingPreset.selection);
+            }
+          } catch {
+            // The application reports the Core error. Discard the stale preview.
+          } finally {
+            setPendingPreset(null);
+            setBusy(false);
+          }
+        }}
+      />
       <RuleEditorModal
         open={editorOpen}
         initialRule={editingRule}
@@ -829,7 +857,10 @@ export function RulesTab({
           name: p.name,
         }))}
         onClose={() => setEditorOpen(false)}
-        onSave={onSaveRule}
+        onSave={async (rule) => {
+          if (openedInstance !== snapshot.info.instanceId) throw new Error(t("rules.instanceChanged"));
+          await onSaveRule(rule, editingRule, openedVersion);
+        }}
       />
 
       <ConfirmDialog
@@ -922,10 +953,9 @@ export function RulesTab({
             </span>
             <input
               aria-label={t("rules.savePresetNameLabel")}
-              maxLength={32}
               value={presetNameDraft}
               onChange={(e) => {
-                setPresetNameDraft(e.target.value);
+                setPresetNameDraft(Array.from(e.target.value).slice(0, MAX_CUSTOM_PRESET_NAME_LEN).join(""));
                 if (presetError) setPresetError("");
               }}
               onKeyDown={(e) => {

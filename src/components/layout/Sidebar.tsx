@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { NavPage, ResolvedTheme, ThemePreference } from "../../types/api";
 import { useI18n, type TranslationKey } from "../../i18n";
+import { preloadPage } from "../../pages/deferred";
 
 interface SidebarProps {
   activePage: NavPage;
@@ -126,6 +127,8 @@ export function Sidebar({
                 itemRefs.current[idx] = el;
               }}
               type="button"
+              onPointerEnter={() => preloadPage(item.id)}
+              onFocus={() => preloadPage(item.id)}
               onClick={() => onNavigate(item.id)}
               aria-current={active ? "page" : undefined}
               className={`group relative z-10 w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-all duration-200 active:scale-[0.98] cursor-pointer ${

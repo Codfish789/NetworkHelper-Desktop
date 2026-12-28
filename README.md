@@ -47,6 +47,15 @@
 
 By default, closing the main window hides the app to a minimalist system tray with a live status badge (active / warning / stopped) and compact actions (`Open`, `Start`/`Update`, `Stop`, `Mode ▸`, `Flush DNS`, `Quit`) without stopping a service-managed `NetworkHelper-Core` instance. Keyboard shortcuts (`Ctrl/Cmd+Shift+S` Start/Stop, `Ctrl/Cmd+K` jump to Rules search, `Ctrl/Cmd+Shift+D` jump to Domain Diagnostics) speed up common workflows. Launching with `--minimized` starts directly in the system tray, and optional native desktop notifications alert you to available updates or health warnings while minimized. The app automatically checks for updates on startup (configurable in Settings) and displays a download button in the bottom-left sidebar whenever a newer release is available; manual update checks live under **Settings → Software Updates**.
 
+### Editing and restoring settings
+
+- Use a matching Core build for versioned edits and atomic presets. To test sibling checkouts together, run `npm run stage:sidecars -- --core-dir ../NetworkHelper-Core` in the Desktop repository.
+- Put each `re:` expression on a separate line, including exclusions. Returning TLS verification to **Inherit** clears the override. A preset stores fully enabled groups and individual IDs for partial groups. Rules outside this selection are disabled on apply. A preset with no matches cannot be applied.
+- **Restore mappings** clears static hosts entries and dynamic DNS mappings. Proxy and DNS listeners and scheduled jobs can continue to run.
+- Desktop and WebUI exchange `networkhelper-backup.json` format version 1. Review the preview before importing. A supplied preset list replaces the current list. Protected rules and credentials are skipped. Restore credentials separately.
+- Use a matching Core build for `POST /api/v1/rules/restore`. All custom rules in a backup are saved as one versioned batch. A conflict stops the restore. Earlier settings changes remain in effect. The backup file limit is 5 MiB.
+- Developer tool trust preserves existing custom certificate paths. If a profile has damaged `networkhelper-ca` markers, repair the markers before applying or removing settings.
+
 ## Building from Source
 
 ### Prerequisites
