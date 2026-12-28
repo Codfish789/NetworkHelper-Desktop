@@ -52,13 +52,16 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf dbus-daemon
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Clippy strict check
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test full Rust workspace
         run: cargo test --workspace
+      - name: Verify single-instance handoff and cleanup on a private D-Bus
+        if: matrix.os == 'ubuntu-latest'
+        run: dbus-run-session -- cargo test --locked -p networkhelper-desktop --test dbus_errors --test instance_lock -- --ignored --test-threads=1
 
   rust-audit:
     runs-on: ubuntu-latest
