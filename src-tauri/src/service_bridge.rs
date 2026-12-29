@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{
+    AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, IntoRawHandle, OwnedHandle,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -89,26 +93,8 @@ struct CachedDigest {
 }
 
 #[cfg(target_os = "windows")]
-struct WinJobGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(target_os = "windows")]
-unsafe impl Send for WinJobGuard {}
-
-#[cfg(target_os = "windows")]
-impl Drop for WinJobGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn create_kill_on_close_job_object() -> Option<WinJobGuard> {
+fn create_kill_on_close_job_object() -> Option<OwnedHandle> {
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{
         CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -116,36 +102,32 @@ fn create_kill_on_close_job_object() -> Option<WinJobGuard> {
 
     unsafe {
         let job = CreateJobObjectW(null(), null());
-        if job == 0 {
+        if job.is_null() {
             return None;
         }
+        let job = OwnedHandle::from_raw_handle(job);
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let ok = SetInformationJobObject(
-            job,
+            job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const _,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok == 0 {
-            CloseHandle(job);
             return None;
         }
-        Some(WinJobGuard(job))
+        Some(job)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn assign_handle_to_kill_on_close_job(raw_handle: *mut std::ffi::c_void) -> Option<WinJobGuard> {
-    use windows_sys::Win32::Foundation::HANDLE;
+fn assign_handle_to_kill_on_close_job(proc_handle: BorrowedHandle<'_>) -> Option<OwnedHandle> {
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
-    let proc_handle = raw_handle as HANDLE;
-    if proc_handle == 0 {
-        return None;
-    }
     let job = create_kill_on_close_job_object()?;
-    let assigned = unsafe { AssignProcessToJobObject(job.0, proc_handle) };
+    let assigned =
+        unsafe { AssignProcessToJobObject(job.as_raw_handle(), proc_handle.as_raw_handle()) };
     if assigned == 0 {
         return None;
     }
@@ -327,7 +309,7 @@ struct ManagedSidecar {
     child: Child,
     persistent: bool,
     #[cfg(target_os = "windows")]
-    _job: Option<WinJobGuard>,
+    _job: Option<OwnedHandle>,
     #[cfg(target_os = "macos")]
     watchdog: Option<MacosWatchdogGuard>,
 }
@@ -1281,8 +1263,7 @@ impl ServiceBridge {
         let job_guard = if persist_core {
             None
         } else {
-            use std::os::windows::io::AsRawHandle;
-            let guard = assign_handle_to_kill_on_close_job(child.as_raw_handle());
+            let guard = assign_handle_to_kill_on_close_job(child.as_handle());
             if guard.is_none() {
                 warn!("Failed to bind fallback sidecar to Windows KILL_ON_JOB_CLOSE Job Object");
             }
@@ -1989,9 +1970,8 @@ pub(crate) type LocalIpcStream = tokio::net::UnixStream;
 fn verify_and_pin_elevated_sidecar_binary(bin: &Path) -> Result<std::fs::File, String> {
     use networkhelper_service_protocol::win_hardening;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -2022,19 +2002,19 @@ fn verify_and_pin_elevated_sidecar_binary(bin: &Path) -> Result<std::fs::File, S
             null(),
             OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT,
-            0,
+            std::ptr::null_mut(),
         )
     };
-    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(format!(
             "pin elevated sidecar binary {} failed: {}",
             bin.display(),
             std::io::Error::last_os_error()
         ));
     }
-    let file = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+    let file = unsafe { std::fs::File::from_raw_handle(raw) };
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(format!(
             "GetFileInformationByHandle({}) failed: {}",
             bin.display(),
@@ -2147,7 +2127,7 @@ fn probe_windows_pipe_server_process(server_pid: u32) -> WindowsPipeServerProces
 
     unsafe {
         let proc_handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_pid);
-        if proc_handle == 0 || proc_handle == INVALID_HANDLE_VALUE {
+        if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
             let err = GetLastError();
             return if err == ERROR_ACCESS_DENIED {
                 WindowsPipeServerProcessProbe::AccessDenied
@@ -2160,7 +2140,7 @@ fn probe_windows_pipe_server_process(server_pid: u32) -> WindowsPipeServerProces
         let ok_tok = OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token);
         let tok_err = if ok_tok == 0 { GetLastError() } else { 0 };
         CloseHandle(proc_handle);
-        if ok_tok == 0 || token == 0 || token == INVALID_HANDLE_VALUE {
+        if ok_tok == 0 || token.is_null() || token == INVALID_HANDLE_VALUE {
             return if tok_err == ERROR_ACCESS_DENIED {
                 WindowsPipeServerProcessProbe::AccessDenied
             } else {
@@ -2302,11 +2282,11 @@ fn query_windows_service_status_scm(
         .collect();
     unsafe {
         let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
-        if scm == 0 {
+        if scm.is_null() {
             return None;
         }
         let svc = OpenServiceW(scm, wide_name.as_ptr(), SERVICE_QUERY_STATUS);
-        if svc == 0 {
+        if svc.is_null() {
             CloseServiceHandle(scm);
             return None;
         }
@@ -2477,7 +2457,7 @@ fn verify_windows_pipe_server_process(
 
 #[cfg(target_os = "windows")]
 fn query_windows_pipe_server_identity(
-    handle: windows_sys::Win32::Foundation::HANDLE,
+    handle: BorrowedHandle<'_>,
     endpoint: &str,
 ) -> Result<(u32, String), String> {
     use std::ptr::null_mut;
@@ -2489,7 +2469,9 @@ fn query_windows_pipe_server_identity(
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 
     let mut server_pid: u32 = 0;
-    if unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) } == 0 || server_pid == 0 {
+    if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut server_pid) } == 0
+        || server_pid == 0
+    {
         return Err(format!(
             "GetNamedPipeServerProcessId({}) failed: {}",
             endpoint,
@@ -2501,7 +2483,7 @@ fn query_windows_pipe_server_identity(
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let rc = unsafe {
         GetSecurityInfo(
-            handle,
+            handle.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner_sid,
@@ -2543,9 +2525,7 @@ fn query_windows_pipe_server_identity(
 }
 
 #[cfg(target_os = "windows")]
-fn open_windows_named_pipe_client_raw(
-    endpoint: &str,
-) -> Result<windows_sys::Win32::Foundation::HANDLE, std::io::Error> {
+fn open_windows_named_pipe_client(endpoint: &str) -> Result<OwnedHandle, std::io::Error> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::null;
@@ -2572,13 +2552,13 @@ fn open_windows_named_pipe_client_raw(
             null(),
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            0,
+            std::ptr::null_mut(),
         )
     };
-    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(raw)
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 #[cfg(unix)]
@@ -2597,40 +2577,31 @@ async fn connect_local_ipc_detailed(endpoint: &str) -> Result<LocalIpcStream, Se
     #[cfg(target_os = "windows")]
     {
         use tokio::net::windows::named_pipe::NamedPipeClient;
-        use windows_sys::Win32::Foundation::CloseHandle;
 
         const ERROR_PIPE_BUSY: i32 = 231;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            match open_windows_named_pipe_client_raw(endpoint) {
-                Ok(raw_handle) => {
+            match open_windows_named_pipe_client(endpoint) {
+                Ok(pipe) => {
                     let (server_pid, owner_sid) =
-                        match query_windows_pipe_server_identity(raw_handle, endpoint) {
-                            Ok(id) => id,
-                            Err(err) => {
-                                unsafe { CloseHandle(raw_handle) };
-                                return Err(ServiceIpcError::Other(err));
-                            }
-                        };
+                        query_windows_pipe_server_identity(pipe.as_handle(), endpoint)
+                            .map_err(ServiceIpcError::Other)?;
                     let require_privileged = windows_endpoint_requires_privileged_peer(endpoint);
-                    if let Err(err) = verify_windows_pipe_server_process(
+                    verify_windows_pipe_server_process(
                         endpoint,
                         server_pid,
                         &owner_sid,
                         require_privileged,
-                    ) {
-                        unsafe { CloseHandle(raw_handle) };
-                        return Err(ServiceIpcError::Other(err));
-                    }
-                    let client = unsafe {
-                        NamedPipeClient::from_raw_handle(raw_handle as *mut std::ffi::c_void)
-                    }
-                    .map_err(|e| {
-                        ServiceIpcError::Other(format!(
-                            "attach Named Pipe client handle ({}): {}",
-                            endpoint, e
-                        ))
-                    })?;
+                    )
+                    .map_err(ServiceIpcError::Other)?;
+                    let client =
+                        unsafe { NamedPipeClient::from_raw_handle(pipe.into_raw_handle()) }
+                            .map_err(|e| {
+                                ServiceIpcError::Other(format!(
+                                    "attach Named Pipe client handle ({}): {}",
+                                    endpoint, e
+                                ))
+                            })?;
                     return Ok(client);
                 }
                 Err(e)
@@ -3043,7 +3014,7 @@ mod tests {
         let mut ret_len = 0u32;
         let ok = unsafe {
             QueryInformationJobObject(
-                job.0,
+                job.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 &mut info as *mut _ as *mut _,
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -3211,7 +3182,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use std::ptr::null_mut;
         use tokio::net::windows::named_pipe::ServerOptions;
-        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HLOCAL};
+        use windows_sys::Win32::Foundation::{LocalFree, HLOCAL};
         use windows_sys::Win32::Security::Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
         };
@@ -3257,11 +3228,12 @@ mod tests {
         unsafe { LocalFree(sd as HLOCAL) };
 
         // Client MUST connect using 0x0012019b (no FILE_CREATE_PIPE_INSTANCE) and read server PID + owner SID.
-        let raw = open_windows_named_pipe_client_raw(&pipe_name)
+        let pipe = open_windows_named_pipe_client(&pipe_name)
             .expect("client open with 0x0012019b must succeed");
-        let (server_pid, owner_sid) = query_windows_pipe_server_identity(raw, &pipe_name)
-            .expect("query pipe server identity");
-        unsafe { CloseHandle(raw) };
+        let (server_pid, owner_sid) =
+            query_windows_pipe_server_identity(pipe.as_handle(), &pipe_name)
+                .expect("query pipe server identity");
+        drop(pipe);
         assert_eq!(server_pid, std::process::id());
         assert!(owner_sid.starts_with("S-1-"));
 

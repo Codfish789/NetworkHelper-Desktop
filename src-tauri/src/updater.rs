@@ -1219,7 +1219,7 @@ mod update_fs {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::Path;
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1246,7 +1246,7 @@ mod update_fs {
             .open(path)
             .map_err(|e| format!("create update file {}: {}", path.display(), e))?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -1281,19 +1281,19 @@ mod update_fs {
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,
-                0,
+                std::ptr::null_mut(),
             )
         };
-        if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(format!(
                 "open verified installer {} failed: {}",
                 path.display(),
                 std::io::Error::last_os_error()
             ));
         }
-        let mut file = unsafe { File::from_raw_handle(raw as *mut std::ffi::c_void) };
+        let mut file = unsafe { File::from_raw_handle(raw) };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -1799,13 +1799,13 @@ fn launch_verified_installer(
 
     let hinst = unsafe {
         ShellExecuteW(
-            0,
+            std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
             params_ptr,
             dir_ptr,
             SW_SHOWNORMAL,
-        )
+        ) as isize
     };
     if hinst <= 32 {
         return Err(format!(

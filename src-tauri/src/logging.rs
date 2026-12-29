@@ -377,16 +377,15 @@ mod fs_sec {
     };
     use std::fs::{File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
     use std::path::Path;
-    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
     };
 
-    fn harden_owner_only_acl_on_handle(handle: HANDLE, is_dir: bool) {
+    fn harden_owner_only_acl_on_handle(handle: BorrowedHandle<'_>, is_dir: bool) {
         if let Some(sddl) =
             networkhelper_service_protocol::fs_util::build_windows_owner_only_sddl(is_dir)
         {
@@ -442,7 +441,7 @@ mod fs_sec {
         };
 
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -469,7 +468,7 @@ mod fs_sec {
         if admin_private {
             if has_write_dac {
                 if networkhelper_service_protocol::win_hardening::apply_admin_private_acl_on_handle(
-                    file.as_raw_handle() as HANDLE,
+                    file.as_handle(),
                     false,
                 )
                 .is_err()
@@ -483,7 +482,7 @@ mod fs_sec {
                     networkhelper_service_protocol::win_hardening::apply_admin_private_acl(path);
             }
         } else if has_write_dac {
-            harden_owner_only_acl_on_handle(file.as_raw_handle() as HANDLE, false);
+            harden_owner_only_acl_on_handle(file.as_handle(), false);
         }
         Ok((file, size))
     }
@@ -533,7 +532,7 @@ mod fs_sec {
             }
         };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -552,7 +551,7 @@ mod fs_sec {
         if admin_private {
             if has_write_dac {
                 if networkhelper_service_protocol::win_hardening::apply_admin_private_acl_on_handle(
-                    file.as_raw_handle() as HANDLE,
+                    file.as_handle(),
                     false,
                 )
                 .is_err()
@@ -566,7 +565,7 @@ mod fs_sec {
                     networkhelper_service_protocol::win_hardening::apply_admin_private_acl(path);
             }
         } else if has_write_dac {
-            harden_owner_only_acl_on_handle(file.as_raw_handle() as HANDLE, false);
+            harden_owner_only_acl_on_handle(file.as_handle(), false);
         }
         Ok(file)
     }

@@ -7,6 +7,8 @@ use networkhelper_service_protocol::{
     ServiceInfo, SERVICE_NAME, SERVICE_PROTOCOL_VERSION,
 };
 use std::io::Read;
+#[cfg(target_os = "windows")]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -30,61 +32,40 @@ pub enum SupervisorError {
 }
 
 #[cfg(target_os = "windows")]
-struct WinJobGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(target_os = "windows")]
-unsafe impl Send for WinJobGuard {}
-
-#[cfg(target_os = "windows")]
-impl Drop for WinJobGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn assign_handle_to_kill_on_close_job(
-    raw_handle: Option<*mut std::ffi::c_void>,
-) -> Option<WinJobGuard> {
+fn assign_handle_to_kill_on_close_job(raw_handle: Option<RawHandle>) -> Option<OwnedHandle> {
     use std::ptr::null;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
-    let proc_handle = raw_handle? as HANDLE;
-    if proc_handle == 0 {
+    let proc_handle = raw_handle?;
+    if proc_handle.is_null() {
         return None;
     }
     unsafe {
         let job = CreateJobObjectW(null(), null());
-        if job == 0 {
+        if job.is_null() {
             return None;
         }
+        let job = OwnedHandle::from_raw_handle(job);
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let ok = SetInformationJobObject(
-            job,
+            job.as_raw_handle(),
             JobObjectExtendedLimitInformation,
             &info as *const _ as *const _,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok == 0 {
-            CloseHandle(job);
             return None;
         }
-        let assigned = AssignProcessToJobObject(job, proc_handle);
+        let assigned = AssignProcessToJobObject(job.as_raw_handle(), proc_handle);
         if assigned == 0 {
-            CloseHandle(job);
             return None;
         }
-        Some(WinJobGuard(job))
+        Some(job)
     }
 }
 
@@ -93,7 +74,7 @@ struct ManagedChild {
     pid: Option<u32>,
     started_at: Instant,
     #[cfg(target_os = "windows")]
-    _job: Option<WinJobGuard>,
+    _job: Option<OwnedHandle>,
 }
 
 #[derive(Clone)]
@@ -884,9 +865,7 @@ fn open_verified_windows_shutdown_pipe(
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
     use tokio::net::windows::named_pipe::NamedPipeClient;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, ERROR_SUCCESS, HLOCAL, INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
     };
@@ -911,10 +890,10 @@ fn open_verified_windows_shutdown_pipe(
             null(),
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            0,
+            null_mut(),
         )
     };
-    if raw == 0 || raw == INVALID_HANDLE_VALUE {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         return Err(format!(
             "CreateFileW({}) failed: {}",
             ipc_path,
@@ -922,10 +901,10 @@ fn open_verified_windows_shutdown_pipe(
         ));
     }
 
+    let pipe = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut server_pid: u32 = 0;
-    if unsafe { GetNamedPipeServerProcessId(raw, &mut server_pid) } == 0 {
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_pid) } == 0 {
         let err = std::io::Error::last_os_error();
-        unsafe { CloseHandle(raw) };
         return Err(format!(
             "GetNamedPipeServerProcessId({}) failed: {}",
             ipc_path, err
@@ -936,7 +915,7 @@ fn open_verified_windows_shutdown_pipe(
     let mut sd: PSECURITY_DESCRIPTOR = null_mut();
     let rc = unsafe {
         GetSecurityInfo(
-            raw,
+            pipe.as_raw_handle(),
             SE_KERNEL_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner_sid,
@@ -950,7 +929,6 @@ fn open_verified_windows_shutdown_pipe(
         if !sd.is_null() {
             unsafe { LocalFree(sd as HLOCAL) };
         }
-        unsafe { CloseHandle(raw) };
         return Err(format!(
             "GetSecurityInfo(OWNER, {}) failed with Win32 error {}",
             ipc_path, rc
@@ -974,19 +952,15 @@ fn open_verified_windows_shutdown_pipe(
         out
     };
     let Some(owner_str) = owner_str else {
-        unsafe { CloseHandle(raw) };
         return Err(format!(
             "unable to decode Named Pipe owner SID on {}",
             ipc_path
         ));
     };
 
-    if let Err(reason) = verify_windows_shutdown_pipe_peer(server_pid, expected_pid, &owner_str) {
-        unsafe { CloseHandle(raw) };
-        return Err(reason);
-    }
+    verify_windows_shutdown_pipe_peer(server_pid, expected_pid, &owner_str)?;
 
-    unsafe { NamedPipeClient::from_raw_handle(raw as *mut std::ffi::c_void) }
+    unsafe { NamedPipeClient::from_raw_handle(pipe.into_raw_handle()) }
         .map_err(|e| format!("attach verified shutdown pipe handle ({}): {}", ipc_path, e))
 }
 
@@ -1497,9 +1471,14 @@ mod tests {
         let srv_task = tokio::spawn(async move {
             server.connect().await.expect("accept client");
             let mut buf = [0u8; 512];
-            match tokio::time::timeout(Duration::from_secs(1), server.read(&mut buf)).await {
-                Ok(Ok(n)) => buf[..n].to_vec(),
-                Ok(Err(_)) | Err(_) => Vec::new(),
+            // A rejected client must close its handle. A silent but still-open pipe is a leak.
+            match tokio::time::timeout(Duration::from_secs(5), server.read(&mut buf))
+                .await
+                .expect("rejected client kept the pipe open")
+            {
+                Ok(n) => buf[..n].to_vec(),
+                Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Vec::new(),
+                Err(err) => panic!("read rejected client pipe: {err}"),
             }
         });
 
