@@ -30,8 +30,7 @@ pub use networkhelper_service_protocol::log_util::{
 pub(crate) fn open_secure_log_file(path: &Path) -> Result<(File, u64), String> {
     use crate::security::win;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::HANDLE;
+    use std::os::windows::io::{AsHandle, AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_APPEND_DATA,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -83,7 +82,7 @@ pub(crate) fn open_secure_log_file(path: &Path) -> Result<(File, u64), String> {
     };
 
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(format!(
             "GetFileInformationByHandle({}) failed: {}",
             path.display(),
@@ -108,9 +107,7 @@ pub(crate) fn open_secure_log_file(path: &Path) -> Result<(File, u64), String> {
     }
     if elevated {
         if has_security_access {
-            if win::apply_admin_private_acl_on_handle(file.as_raw_handle() as HANDLE, false)
-                .is_err()
-            {
+            if win::apply_admin_private_acl_on_handle(file.as_handle(), false).is_err() {
                 let _ = win::apply_admin_private_acl(path);
             }
         } else {

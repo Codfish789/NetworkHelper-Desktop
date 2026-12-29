@@ -409,7 +409,6 @@ impl CoreClient {
             {
                 use std::os::windows::fs::OpenOptionsExt;
                 use std::os::windows::io::AsRawHandle;
-                use windows_sys::Win32::Foundation::HANDLE;
                 use windows_sys::Win32::Storage::FileSystem::{
                     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
                     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -424,9 +423,7 @@ impl CoreClient {
                     .open(path)
                     .ok()?;
                 let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-                if unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) }
-                    == 0
-                {
+                if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
                     return None;
                 }
                 if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0

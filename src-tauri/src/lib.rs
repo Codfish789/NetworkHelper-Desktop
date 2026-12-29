@@ -30,7 +30,12 @@ fn show_fatal_startup_error(msg: &str) {
         .chain(std::iter::once(0))
         .collect();
     unsafe {
-        MessageBoxW(0, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 

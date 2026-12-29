@@ -1455,7 +1455,7 @@ fn copy_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
 fn send_native_os_notification(title: String, body: String) -> Result<bool, String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU32, Ordering};
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
@@ -1486,12 +1486,12 @@ fn send_native_os_notification(title: String, body: String) -> Result<bool, Stri
                     0,
                     0,
                     HWND_MESSAGE,
-                    0,
-                    0,
+                    null_mut(),
+                    null_mut(),
                     null(),
                 )
             };
-            if hwnd == 0 {
+            if hwnd.is_null() {
                 return;
             }
             let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -1499,7 +1499,7 @@ fn send_native_os_notification(title: String, body: String) -> Result<bool, Stri
             nid.hWnd = hwnd;
             nid.uID = uid;
             nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
-            nid.hIcon = unsafe { LoadIconW(0, IDI_APPLICATION) };
+            nid.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
             nid.dwInfoFlags = NIIF_INFO;
             copy_wide_fixed(&mut nid.szTip, "NetworkHelper Desktop");
             copy_wide_fixed(&mut nid.szInfoTitle, &title);
@@ -2321,7 +2321,7 @@ mod win_env {
     pub fn query_user_env_var(name: &str) -> Result<Option<String>, String> {
         let subkey = to_wide_null(ENV_SUBKEY);
         let value_name = to_wide_null(name);
-        let mut hkey: HKEY = 0;
+        let mut hkey: HKEY = null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -2334,7 +2334,7 @@ mod win_env {
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
-        if rc != ERROR_SUCCESS || hkey == 0 {
+        if rc != ERROR_SUCCESS || hkey.is_null() {
             return Err(format!(
                 "failed to open HKCU\\Environment (Win32 error {})",
                 rc
@@ -2404,7 +2404,7 @@ mod win_env {
         let wide_val = to_wide_null(value);
         let byte_len = u32::try_from(wide_val.len() * std::mem::size_of::<u16>())
             .map_err(|_| "environment variable value too large".to_string())?;
-        let mut hkey: HKEY = 0;
+        let mut hkey: HKEY = null_mut();
         let rc = unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -2418,7 +2418,7 @@ mod win_env {
                 null_mut(),
             )
         };
-        if rc != ERROR_SUCCESS || hkey == 0 {
+        if rc != ERROR_SUCCESS || hkey.is_null() {
             return Err(format!(
                 "failed to open HKCU\\Environment for write (Win32 error {})",
                 rc
@@ -2447,7 +2447,7 @@ mod win_env {
     pub fn delete_user_env_var(name: &str) -> Result<bool, String> {
         let subkey = to_wide_null(ENV_SUBKEY);
         let value_name = to_wide_null(name);
-        let mut hkey: HKEY = 0;
+        let mut hkey: HKEY = null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -2460,7 +2460,7 @@ mod win_env {
         if rc == ERROR_FILE_NOT_FOUND {
             return Ok(false);
         }
-        if rc != ERROR_SUCCESS || hkey == 0 {
+        if rc != ERROR_SUCCESS || hkey.is_null() {
             return Err(format!(
                 "failed to open HKCU\\Environment for delete (Win32 error {})",
                 rc

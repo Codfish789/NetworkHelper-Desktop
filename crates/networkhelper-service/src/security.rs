@@ -148,13 +148,13 @@ pub mod win {
     };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
     use std::time::{SystemTime, UNIX_EPOCH};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
-        ERROR_SUCCESS, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+        ERROR_SUCCESS, HLOCAL, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -251,7 +251,7 @@ pub mod win {
     pub fn query_named_pipe_client_info(
         pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
     ) -> Option<PeerProcessInfo> {
-        let handle = pipe.as_raw_handle() as HANDLE;
+        let handle = pipe.as_raw_handle();
         let mut pid: u32 = 0;
         let ok = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
         if ok == 0 || pid == 0 {
@@ -272,7 +272,7 @@ pub mod win {
     fn query_process_image_path(pid: u32) -> Option<PathBuf> {
         unsafe {
             let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc_handle == 0 || proc_handle == INVALID_HANDLE_VALUE {
+            if proc_handle.is_null() || proc_handle == INVALID_HANDLE_VALUE {
                 return None;
             }
             let mut buf = vec![0u16; 1024];
@@ -292,18 +292,6 @@ pub mod win {
     }
 
     const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-
-    struct OwnedHandle(HANDLE);
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
 
     pub enum ReadonlyOpenError {
         Io(std::io::Error),
@@ -337,19 +325,19 @@ pub mod win {
                 null(),
                 OPEN_EXISTING,
                 flags,
-                0,
+                null_mut(),
             )
         };
-        if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(format!(
                 "CreateFileW({}) failed: {}",
                 path.display(),
                 std::io::Error::last_os_error()
             ));
         }
-        let guard = OwnedHandle(raw);
+        let guard = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(guard.0, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(guard.as_raw_handle(), &mut info) } == 0 {
             return Err(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -397,15 +385,15 @@ pub mod win {
                 null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,
-                0,
+                null_mut(),
             )
         };
-        if raw == 0 || raw == INVALID_HANDLE_VALUE {
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(ReadonlyOpenError::Io(std::io::Error::last_os_error()));
         }
-        let file = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+        let file = unsafe { std::fs::File::from_raw_handle(raw) };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
             return Err(ReadonlyOpenError::Io(std::io::Error::last_os_error()));
         }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -583,7 +571,10 @@ pub mod win {
     }
 
     /// Applies privileged owner + protected `SY`/`BA` DACL directly onto an already-open verified handle.
-    pub fn apply_admin_private_acl_on_handle(handle: HANDLE, is_dir: bool) -> Result<(), String> {
+    pub fn apply_admin_private_acl_on_handle(
+        handle: BorrowedHandle<'_>,
+        is_dir: bool,
+    ) -> Result<(), String> {
         networkhelper_service_protocol::win_hardening::apply_admin_private_acl_on_handle(
             handle, is_dir,
         )
@@ -719,7 +710,7 @@ pub mod win {
         let mut sd: PSECURITY_DESCRIPTOR = null_mut();
         let rc = unsafe {
             GetSecurityInfo(
-                handle.0,
+                handle.as_raw_handle(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner_sid,

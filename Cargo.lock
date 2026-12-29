@@ -1928,7 +1928,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
  "zbus",
 ]
 
@@ -1951,7 +1951,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "windows-service",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1960,7 +1960,7 @@ version = "1.11.1"
 dependencies = [
  "libc",
  "serde",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -238,7 +238,6 @@ fn open_new_regular_file(path: &Path) -> Result<File, OpenNewError> {
     let file = {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Storage::FileSystem::{
             GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -257,7 +256,7 @@ fn open_new_regular_file(path: &Path) -> Result<File, OpenNewError> {
                 }
             })?;
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) } == 0 {
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
             return Err(OpenNewError::Other(format!(
                 "GetFileInformationByHandle({}) failed: {}",
                 path.display(),
@@ -658,7 +657,7 @@ pub fn is_native_autostart_enabled() -> bool {
         };
         let subkey = to_wide_null(WINDOWS_RUN_SUBKEY);
         let value_name = to_wide_null(WINDOWS_RUN_VALUE_NAME);
-        let mut hkey: HKEY = 0;
+        let mut hkey: HKEY = null_mut();
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
@@ -668,7 +667,7 @@ pub fn is_native_autostart_enabled() -> bool {
                 &mut hkey,
             )
         };
-        if rc != ERROR_SUCCESS || hkey == 0 {
+        if rc != ERROR_SUCCESS || hkey.is_null() {
             return false;
         }
         let mut reg_type: u32 = 0;
@@ -722,7 +721,7 @@ pub fn set_native_autostart(enabled: bool, start_minimized: bool) -> Result<(), 
             let wide_cmd = to_wide_null(&cmd);
             let byte_len = u32::try_from(wide_cmd.len() * std::mem::size_of::<u16>())
                 .map_err(|_| "autostart registry value too large".to_string())?;
-            let mut hkey: HKEY = 0;
+            let mut hkey: HKEY = null_mut();
             let rc = unsafe {
                 RegCreateKeyExW(
                     HKEY_CURRENT_USER,
@@ -736,7 +735,7 @@ pub fn set_native_autostart(enabled: bool, start_minimized: bool) -> Result<(), 
                     null_mut(),
                 )
             };
-            if rc != ERROR_SUCCESS || hkey == 0 {
+            if rc != ERROR_SUCCESS || hkey.is_null() {
                 return Err(format!(
                     "failed to open HKCU Run registry key (Win32 error {})",
                     rc
@@ -761,7 +760,7 @@ pub fn set_native_autostart(enabled: bool, start_minimized: bool) -> Result<(), 
             }
             Ok(())
         } else {
-            let mut hkey: HKEY = 0;
+            let mut hkey: HKEY = null_mut();
             let rc = unsafe {
                 RegOpenKeyExW(
                     HKEY_CURRENT_USER,
@@ -774,7 +773,7 @@ pub fn set_native_autostart(enabled: bool, start_minimized: bool) -> Result<(), 
             if rc == ERROR_FILE_NOT_FOUND {
                 return Ok(());
             }
-            if rc != ERROR_SUCCESS || hkey == 0 {
+            if rc != ERROR_SUCCESS || hkey.is_null() {
                 return Err(format!(
                     "failed to open HKCU Run registry key (Win32 error {})",
                     rc

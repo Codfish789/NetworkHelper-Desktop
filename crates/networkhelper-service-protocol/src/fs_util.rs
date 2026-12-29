@@ -115,8 +115,9 @@ pub fn harden_owner_only_path(path: &Path, is_dir: bool) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
-        use std::ptr::null;
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -142,21 +143,25 @@ pub fn harden_owner_only_path(path: &Path, is_dir: bool) {
                 null(),
                 OPEN_EXISTING,
                 flags,
-                0,
+                null_mut(),
             )
         };
-        if handle == 0 || handle == INVALID_HANDLE_VALUE {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return;
         }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        let ok = unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) };
         if ok != 0 && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
             if let Some(sddl) = build_windows_owner_only_sddl(is_dir) {
-                let _ =
-                    crate::win_hardening::apply_sddl_on_handle(handle, &sddl, false, "owner-only");
+                let _ = crate::win_hardening::apply_sddl_on_handle(
+                    handle.as_handle(),
+                    &sddl,
+                    false,
+                    "owner-only",
+                );
             }
         }
-        unsafe { CloseHandle(handle) };
     }
     #[cfg(unix)]
     {

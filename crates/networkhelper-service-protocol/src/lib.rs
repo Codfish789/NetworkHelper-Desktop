@@ -182,8 +182,14 @@ fn query_windows_known_folder(folder_id: &windows_sys::core::GUID) -> Option<Pat
     use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
     let mut raw: *mut u16 = std::ptr::null_mut();
-    let hr =
-        unsafe { SHGetKnownFolderPath(folder_id as *const _, KF_FLAG_DEFAULT as u32, 0, &mut raw) };
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            folder_id,
+            KF_FLAG_DEFAULT as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
     if hr != 0 || raw.is_null() {
         if !raw.is_null() {
             unsafe { CoTaskMemFree(raw as *const _) };
